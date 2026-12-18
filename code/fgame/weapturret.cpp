@@ -544,6 +544,18 @@ void TurretGun::PlaceTurret(Event *ev)
     }
 
     flags |= FL_THINK;
+
+    // Load the view model with the map and keep it. P_CreateViewModel would
+    // otherwise add it during play for every client, and the server clears it
+    // again whenever nobody is using it, so this repeated on each mount.
+    char viewmodel[MAX_STRING_TOKENS];
+
+    COM_StripExtension(model.c_str(), viewmodel, sizeof(viewmodel));
+    strcat(viewmodel, "_viewmodel.tik");
+
+    if (gi.modeltiki(viewmodel)) {
+        CacheResource(viewmodel);
+    }
 }
 
 void TurretGun::ThinkIdle(void)
@@ -1753,13 +1765,18 @@ void TurretGun::P_CreateViewModel(void)
 
     m_pViewModel->NewAnim("idle");
 
+    // Changed in Reloaded
+    //  The owner's number set, not ORed in: singleClient is a client number, and ORing it into the
+    //  last owner's (never cleared) hid the turret from someone else, a spectator perhaps, and not
+    //  from the owner from the second one on
+
     // Make the world model invisible to the owner
     edict->r.svFlags |= SVF_NOTSINGLECLIENT;
-    edict->r.singleClient |= owner->edict->s.number;
+    edict->r.singleClient = owner->edict->s.number;
 
     // Make the viewmodel visible only to the owner
     m_pViewModel->edict->r.svFlags |= SVF_SINGLECLIENT;
-    m_pViewModel->edict->r.singleClient |= owner->edict->s.number;
+    m_pViewModel->edict->r.singleClient = owner->edict->s.number;
 }
 
 void TurretGun::P_DeleteViewModel(void)

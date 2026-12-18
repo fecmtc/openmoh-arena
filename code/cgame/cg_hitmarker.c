@@ -1,220 +1,175 @@
 /*
 ===========================================================================
 Copyright (C) 2026 Project: Omaha
+Copyright (C) 2026 the OpenMoHAA team
 
-This file is part of Project: Omaha source code.
+This file is part of OpenMoHAA source code.
 
-Project: Omaha builds upon OpenMoHAA / ioquake3 / F.A.K.K. foundations.
-Project: Omaha source code is free software; you can redistribute it
+OpenMoHAA source code is free software; you can redistribute it
 and/or modify it under the terms of the GNU General Public License as
 published by the Free Software Foundation; either version 2 of the License,
 or (at your option) any later version.
 
-Project: Omaha source code is distributed in the hope that it will be
+OpenMoHAA source code is distributed in the hope that it will be
 useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
 MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 GNU General Public License for more details.
 
 You should have received a copy of the GNU General Public License
-along with Project: Omaha source code; if not, see COPYING.txt in the
-source tree, or write to the Free Software Foundation, Inc.,
-51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+along with OpenMoHAA source code; if not, write to the Free Software
+Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 
-#include "cg_hitmarker.h"
+// cg_hitmarker.c: the hitmarker (Added; Project: Omaha's). When the server says the local player hit someone (its
+// hit and kill notifications, the stock dings' CGM_NOTIFY_HIT and CGM_NOTIFY_KILL), a white X round the crosshair
+// fades out in a quarter second (cg_hitmarker), and a sound of the player's choice plays in place of the ding
+// (cg_hitmarker_sound): each on its own, the stock ding only with both off (a silent file in all three games' data).
+// Nothing is sent: it works on any server that sends the notifications (some send only kills).
+//
+// Omaha's X: four diagonal strokes of squares 2 pixels wide, from 6 to 14 pixels out from the middle along them,
+// the squares overlapping (blended one over another). Here sizes are pixels at 1080 lines scaled with the screen's
+// height, and every square is on whole pixels a pixel further out than the last, as the crosshair is laid out
+// (CG_UpdateCrosshair): the X mirrors itself to the pixel round the crosshair's middle (CG_CrosshairMiddle) at
+// any size (Omaha's squares at fractions of a pixel could fall a pixel apart on either side)
 
 #include "cg_local.h"
 
-#include <math.h>
+#define HITMARKER_MS     250
+#define HITMARKER_ALPHA  0.5f  // at the hit, fading to 0
+#define HITMARKER_INNER  6.0f  // a stroke's ends from the middle, pixels at 1080 lines
+#define HITMARKER_OUTER  14.0f
+#define HITMARKER_THICK  2.0f
+#define HITMARKER_VOLUME 2.0f  // the stock dings'
+#define HITMARKER_BOXES  256   // four strokes of squares
 
-/* Display window after a hit the server reported. */
-#define HITMARKER_DURATION_MS  250
-#define HITMARKER_SOUND_VOLUME 2.0f /* Same as retail dm_hit_notify. */
-#define HITMARKER_OPACITY      0.5f /* Peak alpha; fade still runs to 0. */
-#define HITMARKER_INNER_PX     6.0f
-#define HITMARKER_OUTER_PX     14.0f
-#define HITMARKER_THICKNESS    2.0f
-
-static cvar_t *cg_hitmarker;
-static cvar_t *cg_hitmarker_sound;
-
-static int s_hitTime;
+static cvar_t     *cg_hitmarker;
+static cvar_t     *cg_hitmarker_sound;
+static int         hitTime;          // cg.time of the last hit, 0 none showing
+static sfxHandle_t hitSound;         // 0: none
+static int         hitSoundMod = -1; // cg_hitmarker_sound's modificationCount when it was registered
 
 void CG_Hitmarker_RegisterCvars(void)
 {
-	const int flags = CVAR_ARCHIVE;
-
-	// Changed in MoH Arena: hitmarkers are off until the player turns them on
-	cg_hitmarker = cgi.Cvar_Get("cg_hitmarker", "0", flags); /* Changed in Omaha */
-	cg_hitmarker_sound = cgi.Cvar_Get("cg_hitmarker_sound", "classic", flags); /* Changed in Omaha */
+    cg_hitmarker       = cgi.Cvar_Get("cg_hitmarker", "0", CVAR_ARCHIVE);
+    // a file of sound/prom/hitmarkers/ (thump, classic, beep), or none: both off by default
+    cg_hitmarker_sound = cgi.Cvar_Get("cg_hitmarker_sound", "none", CVAR_ARCHIVE);
 }
 
-qboolean CG_Hitmarker_Enabled(void)
+/*
+====================
+CG_Hitmarker_RegisterSound
+
+At a map's load, and when cg_hitmarker_sound changes. A file name only (the archived setting can't reach outside
+the folder), ".wav" may be left out; a name that isn't there plays thump
+====================
+*/
+void CG_Hitmarker_RegisterSound(void)
 {
-	return (cg_hitmarker && cg_hitmarker->integer) ? qtrue : qfalse;
+    char        name[MAX_QPATH];
+    const char *path;
+    size_t      len;
+
+    hitSoundMod = cg_hitmarker_sound->modificationCount;
+    hitSound    = 0;
+
+    Q_strncpyz(name, cg_hitmarker_sound->string, sizeof(name));
+    if (!name[0] || strchr(name, '/') || strchr(name, '\\') || strstr(name, "..")) {
+        Q_strncpyz(name, "thump", sizeof(name));
+    }
+    len = strlen(name);
+    if (len > 4 && !Q_stricmp(name + len - 4, ".wav")) {
+        name[len - 4] = 0;
+    }
+    if (!Q_stricmp(name, "none")) {
+        return;
+    }
+
+    // Fixed: looked for first, as a sound not there registers as sound/default.wav (Omaha's fell back only if it failed)
+    path = va("sound/prom/hitmarkers/%s.wav", name);
+    if (cgi.FS_ReadFile(path, NULL, qtrue) == -1) {
+        path = "sound/prom/hitmarkers/thump.wav";
+    }
+    hitSound = cgi.S_RegisterSound(path, qfalse);
 }
 
-qboolean CG_Hitmarker_SuppressRetailNotify(void)
+/*
+====================
+CG_Hitmarker_Hit
+
+The server's hit or kill notification for the local player: the X if it's on, the sound unless it's none. False
+when both are off, for the stock ding
+====================
+*/
+qboolean CG_Hitmarker_Hit(void)
 {
-	return CG_Hitmarker_Enabled();
+    if (cg_hitmarker_sound->modificationCount != hitSoundMod) {
+        CG_Hitmarker_RegisterSound();
+    }
+    if (!cg_hitmarker->integer && !hitSound) {
+        return qfalse;
+    }
+
+    if (cg_hitmarker->integer) {
+        hitTime = cg.time;
+    }
+    if (hitSound) {
+        // on the local channel of the player's own entity, as the stock ding (Omaha: CHAN_MENU could be placed
+        // out of hearing, and ENTITYNUM_NONE find no free channel while 2D sounds are busy)
+        cgi.S_StartSound(
+            NULL, cg.snap->ps.clientNum, CHAN_LOCAL, hitSound, HITMARKER_VOLUME, -1.0f, 1.0f, -1.0f, qfalse
+        );
+    }
+    return qtrue;
 }
 
-/* Changed in Omaha: CHAN_LOCAL like retail dm_hit_notify — S_StartLocalSound uses CHAN_MENU and can spatialize to silence. */
-static void CG_Hitmarker_PlaySound(void)
+/*
+====================
+CG_Hitmarker_Draw
+
+Under the crosshair, shown where it would be (with the HUD, out of intermissions) whether or not it is
+====================
+*/
+void CG_Hitmarker_Draw(void)
 {
-	char        path[MAX_QPATH];
-	char        name[MAX_QPATH];
-	sfxHandle_t handle;
-	int         entNum;
-	size_t      len;
+    static const float dirs[4][2] = {
+        {1, 1},
+        {1, -1},
+        {-1, 1},
+        {-1, -1}
+    };
+    float  boxes[HITMARKER_BOXES][4];
+    vec4_t color;
+    float  scale, thick, x, y;
+    int    age, from, to, n, i, k;
 
-	if (cg_hitmarker_sound && cg_hitmarker_sound->string[0]) {
-		Q_strncpyz(name, cg_hitmarker_sound->string, sizeof(name));
-	} else {
-		Q_strncpyz(name, "hitmarker", sizeof(name));
-	}
-	/* Basename only — reject path traversal from the archived cvar. */
-	if (strchr(name, '/') || strchr(name, '\\') || strstr(name, "..")) {
-		Q_strncpyz(name, "hitmarker", sizeof(name));
-	}
-	len = strlen(name);
-	if (len > 4 && !Q_stricmp(name + len - 4, ".wav")) {
-		name[len - 4] = '\0';
-	}
-	if (!name[0]) {
-		Q_strncpyz(name, "hitmarker", sizeof(name));
-	}
-	/* Changed in Omaha: cyclic "None" disables hitmarker sound. */
-	if (!Q_stricmp(name, "none")) {
-		return;
-	}
+    if (!hitTime || !cg_hitmarker->integer || !cg_hud->integer || !cg.snap
+        || (cg.snap->ps.pm_flags & (PMF_NO_HUD | PMF_INTERMISSION))) {
+        return;
+    }
+    age = cg.time - hitTime;
+    if (age < 0 || age >= HITMARKER_MS) {
+        hitTime = 0;
+        return;
+    }
 
-	Com_sprintf(path, sizeof(path), "sound/prom/hitmarkers/%s.wav", name);
-	handle = cgi.S_RegisterSound(path, qfalse);
-	if (!handle) {
-		handle = cgi.S_RegisterSound("sound/prom/hitmarkers/hitmarker.wav", qfalse);
-	}
-	/* clientNum + CHAN_LOCAL: always reclaimable; ENTITYNUM_NONE can fail PickChannel when 2D is busy. */
-	entNum = cg.snap ? cg.snap->ps.clientNum : 0;
-	cgi.S_StartSound(NULL, entNum, CHAN_LOCAL, handle, HITMARKER_SOUND_VOLUME, -1.0f, 1.0f, -1.0f, qfalse);
-}
+    // the squares' centres from the middle, across and down, in whole pixels
+    scale = cgs.glconfig.vidHeight / 1080.0f;
+    thick = Q_max(floorf(HITMARKER_THICK * scale + 0.5f), 1.0f);
+    from  = (int)(HITMARKER_INNER * scale * 0.70710678f + 0.5f);
+    to    = Q_min((int)(HITMARKER_OUTER * scale * 0.70710678f + 0.5f), from + HITMARKER_BOXES / 4 - 1);
+    // a square's corner on a whole pixel (half a pixel from the crosshair's middle at most, when the crosshair's
+    // lines are an odd number of pixels thick and the X's an even number, or the other way round)
+    CG_CrosshairMiddle(&x, &y);
+    x = floorf(x - thick * 0.5f + 0.5f);
+    y = floorf(y - thick * 0.5f + 0.5f);
 
-void CG_Hitmarker_Trigger(void)
-{
-	if (!CG_Hitmarker_Enabled()) {
-		return;
-	}
+    for (n = 0, k = 0; k < 4; k++) {
+        for (i = from; i <= to; i++, n++) {
+            VectorSet4(boxes[n], x + dirs[k][0] * i, y + dirs[k][1] * i, thick, thick);
+        }
+    }
 
-	s_hitTime = cg.time;
-	CG_Hitmarker_PlaySound();
-}
-
-void CG_Hitmarker_OnNotify(qboolean isKill)
-{
-	(void)isKill;
-
-	if (!CG_Hitmarker_Enabled()) {
-		return;
-	}
-
-	CG_Hitmarker_Trigger();
-}
-
-static void CG_Hitmarker_DrawSegment(
-	float cx, float cy, float ux, float uy, float inner, float outer, float thickness, float alpha
-)
-{
-	float  len;
-	int    steps;
-	int    i;
-	vec4_t color;
-
-	len = outer - inner;
-	if (len <= 0.0f || thickness <= 0.0f || alpha <= 0.0f) {
-		return;
-	}
-
-	steps = (int)(len + 0.5f);
-	if (steps < 1) {
-		steps = 1;
-	}
-
-	color[0] = 1.0f;
-	color[1] = 1.0f;
-	color[2] = 1.0f;
-	color[3] = alpha;
-
-	cgi.R_SetColor(color);
-	for (i = 0; i <= steps; i++) {
-		float t = inner + (len * (float)i) / (float)steps;
-		float x = cx + ux * t - thickness * 0.5f;
-		float y = cy + uy * t - thickness * 0.5f;
-
-		cgi.R_DrawBox(x, y, thickness, thickness);
-	}
-	cgi.R_SetColor(NULL);
-}
-
-void CG_DrawHitmarker(void)
-{
-	float cx, cy;
-	float scale;
-	float inner, outer, thickness;
-	float alpha;
-	float invSqrt2;
-	int   age;
-
-	if (!CG_Hitmarker_Enabled()) {
-		return;
-	}
-
-	if (!cg_hud || !cg_hud->integer) {
-		return;
-	}
-
-	if (!cg.snap) {
-		return;
-	}
-
-	if ((cg.snap->ps.pm_flags & PMF_NO_HUD) || (cg.snap->ps.pm_flags & PMF_INTERMISSION)) {
-		return;
-	}
-
-	if (!s_hitTime) {
-		return;
-	}
-
-	age = cg.time - s_hitTime;
-	if (age < 0 || age >= HITMARKER_DURATION_MS) {
-		s_hitTime = 0;
-		return;
-	}
-
-	alpha = HITMARKER_OPACITY * (1.0f - ((float)age / (float)HITMARKER_DURATION_MS));
-	if (alpha <= 0.0f) {
-		return;
-	}
-
-	scale = cgs.uiHiResScale[1];
-	if (scale <= 0.0f) {
-		scale = 1.0f;
-	}
-
-	inner = HITMARKER_INNER_PX * scale;
-	outer = HITMARKER_OUTER_PX * scale;
-	thickness = HITMARKER_THICKNESS * scale;
-	if (thickness < 1.0f) {
-		thickness = 1.0f;
-	}
-
-	// Changed in MoH Arena: always in the middle, where the crosshair is drawn
-	cx = floorf(cgs.glconfig.vidWidth * 0.5f);
-	cy = floorf(cgs.glconfig.vidHeight * 0.5f);
-
-	invSqrt2 = 0.70710678f;
-	CG_Hitmarker_DrawSegment(cx, cy, invSqrt2, invSqrt2, inner, outer, thickness, alpha);
-	CG_Hitmarker_DrawSegment(cx, cy, invSqrt2, -invSqrt2, inner, outer, thickness, alpha);
-	CG_Hitmarker_DrawSegment(cx, cy, -invSqrt2, invSqrt2, inner, outer, thickness, alpha);
-	CG_Hitmarker_DrawSegment(cx, cy, -invSqrt2, -invSqrt2, inner, outer, thickness, alpha);
+    VectorSet4(color, 1, 1, 1, HITMARKER_ALPHA * (1.0f - (float)age / HITMARKER_MS));
+    cgi.R_DrawBoxes((const float(*)[4])boxes, n, color);
 }

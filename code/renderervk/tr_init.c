@@ -77,6 +77,7 @@ cvar_t	*r_drawworld;
 cvar_t	*r_speeds;
 cvar_t	*r_fullbright;
 cvar_t	*r_novis;
+cvar_t	*r_fatpvs;
 cvar_t	*r_nocull;
 cvar_t	*r_showcull;
 cvar_t	*r_facePlaneCull;
@@ -274,7 +275,6 @@ cvar_t* r_aviMotionJpegQuality;
 cvar_t* r_screenshotJpegQuality;
 
 cvar_t* r_developer;
-cvar_t* r_fps;
 
 static char infostring[8192];
 
@@ -484,31 +484,21 @@ typedef enum {
 
 typedef struct {
 	shotType_t	type;
-	int			x, y, width, height;
+	qboolean	announce;
+	int			width, height;
 	char		fileName[MAX_OSPATH];
 	char		message[MAX_OSPATH + 64];
 } pendingShot_t;
+
+typedef struct {
+	int commandId;
+	pendingShot_t shot;
+} screenshotCommand_t;
 
 #define MAX_PENDING_SHOTS	8
 
 static pendingShot_t	pendingShots[MAX_PENDING_SHOTS];
 static int				numPendingShots;
-
-static pendingShot_t *R_AddPendingShot( shotType_t type, const char *fileName ) {
-	pendingShot_t *shot;
-
-	if ( numPendingShots == MAX_PENDING_SHOTS ) {
-		ri.Printf( PRINT_ALL, "Too many screenshots in one frame, %s skipped\n", fileName ? fileName : "levelshot" );
-		return NULL;
-	}
-	shot = &pendingShots[numPendingShots++];
-	Com_Memset( shot, 0, sizeof( *shot ) );
-	shot->type = type;
-	if ( fileName ) {
-		Q_strncpyz( shot->fileName, fileName, sizeof( shot->fileName ) );
-	}
-	return shot;
-}
 
 // on the back end, at the end of the frame: the readbacks of its shots
 void RB_TakePendingScreenshots( void ) {
@@ -521,7 +511,7 @@ void RB_TakePendingScreenshots( void ) {
 			// sampled down from the whole frame
 			vk_read_pixels_async( 0, 0, glConfig.vidWidth, glConfig.vidHeight, READ_RGB8, READBACK_SHOT, shot, sizeof( *shot ) );
 		} else {
-			vk_read_pixels_async( shot->x, shot->y, shot->width, shot->height, READ_RGB8, READBACK_SHOT, shot, sizeof( *shot ) );
+			vk_read_pixels_async( 0, 0, shot->width, shot->height, READ_RGB8, READBACK_SHOT, shot, sizeof( *shot ) );
 		}
 	}
 	numPendingShots = 0;
@@ -533,23 +523,15 @@ RB_TakeScreenshotCmd
 ==================
 */
 const void *RB_TakeScreenshotCmd( const void *data ) {
-	const screenshotCommand_t	*cmd;
-	pendingShot_t *shot;
-	shotType_t type;
-
-	cmd = (const screenshotCommand_t *)data;
+	const screenshotCommand_t *cmd = data;
 
 	// HDR output: this frame is saved as SDR
 	vk_sdr_frame();
 
-	type = (shotType_t)cmd->type;
-	shot = R_AddPendingShot( type, cmd->fileName );
-	if ( shot ) {
-		shot->x = cmd->x;
-		shot->y = cmd->y;
-		shot->width = cmd->width;
-		shot->height = cmd->height;
-		Q_strncpyz( shot->message, cmd->message, sizeof( shot->message ) );
+	if ( numPendingShots == MAX_PENDING_SHOTS ) {
+		ri.Printf( PRINT_ALL, "Too many screenshots in one frame, %s skipped\n", cmd->shot.fileName );
+	} else {
+		pendingShots[numPendingShots++] = cmd->shot;
 	}
 
 	return (const void *)(cmd + 1);
@@ -557,93 +539,26 @@ const void *RB_TakeScreenshotCmd( const void *data ) {
 
 /*
 ==================
-R_TakeScreenshot
+R_QueueShot
 ==================
 */
 // the command holds its file name and message (the render thread may run
 // it while the next frame's commands are queued)
-static void R_QueueShot( shotType_t type, int x, int y, int width, int height, const char *name, const char *message ) {
+static void R_QueueShot( shotType_t type, int width, int height, const char *name, const char *message, qboolean announce ) {
 	screenshotCommand_t	*cmd;
 
 	cmd = R_GetCommandBuffer( sizeof( *cmd ) );
 	if ( !cmd ) {
 		return;
 	}
+	backEndData->screenshotQueued = qtrue;
 	cmd->commandId = RC_SCREENSHOT;
-	cmd->type = type;
-	cmd->x = x;
-	cmd->y = y;
-	cmd->width = width;
-	cmd->height = height;
-	Q_strncpyz( cmd->fileName, name, sizeof( cmd->fileName ) );
-	Q_strncpyz( cmd->message, message ? message : "", sizeof( cmd->message ) );
-}
-
-static void R_QueueScreenshot( int x, int y, int width, int height, char *name, qboolean jpeg, qboolean png, const char *message ) {
-	R_QueueShot( png ? SHOT_PNG : jpeg ? SHOT_JPEG : SHOT_TGA, x, y, width, height, name, message );
-}
-
-void R_TakeScreenshot( int x, int y, int width, int height, char *name, qboolean jpeg, const char *message ) {
-	R_QueueScreenshot( x, y, width, height, name, jpeg, qfalse, message );
-}
-
-/* 
-================== 
-R_ScreenshotFilename
-================== 
-*/  
-void R_ScreenshotFilenameJPEG( int lastNumber, char *fileName ) {
-	int		a,b,c,d;
-
-	if ( lastNumber < 0 || lastNumber > 9999 ) {
-		Com_sprintf( fileName, MAX_OSPATH, "screenshots/shot9999.jpg" );
-		return;
-	}
-
-	a = lastNumber / 1000;
-	lastNumber -= a*1000;
-	b = lastNumber / 100;
-	lastNumber -= b*100;
-	c = lastNumber / 10;
-	lastNumber -= c*10;
-	d = lastNumber;
-
-	Com_sprintf( fileName, MAX_OSPATH, "screenshots/shot%i%i%i%i.jpg"
-		, a, b, c, d );
-}
-
-/*
-==================
-R_ScreenshotFilenamePNG
-==================
-*/
-void R_ScreenshotFilenamePNG( int lastNumber, char *fileName ) {
-	int		a,b,c,d;
-
-	if ( lastNumber < 0 || lastNumber > 9999 ) {
-		Com_sprintf( fileName, MAX_OSPATH, "screenshots/shot9999.png" );
-		return;
-	}
-
-	a = lastNumber / 1000;
-	lastNumber -= a*1000;
-	b = lastNumber / 100;
-	lastNumber -= b*100;
-	c = lastNumber / 10;
-	lastNumber -= c*10;
-	d = lastNumber;
-
-	Com_sprintf( fileName, MAX_OSPATH, "screenshots/shot%i%i%i%i.png"
-		, a, b, c, d );
-}
-
-/*
-====================
-R_ResampledScreenShot
-====================
-*/
-void R_ResampledScreenShot(const char* filename, int destwidth, int destheight) {
-	R_QueueShot( SHOT_RESAMPLED, 0, 0, destwidth, destheight, filename, NULL );
+	cmd->shot.type = type;
+	cmd->shot.announce = announce;
+	cmd->shot.width = width;
+	cmd->shot.height = height;
+	Q_strncpyz( cmd->shot.fileName, name, sizeof( cmd->shot.fileName ) );
+	Q_strncpyz( cmd->shot.message, message ? message : "", sizeof( cmd->shot.message ) );
 }
 
 /*
@@ -654,7 +569,7 @@ levelshots are specialized 128*128 thumbnails for
 the menu system, sampled down from full screen distorted images
 ====================
 */
-void R_LevelShot( void ) {
+static void R_LevelShot( void ) {
 	char checkname[MAX_OSPATH];
 
 	if ( !tr.world ) {
@@ -662,7 +577,44 @@ void R_LevelShot( void ) {
 		return;
 	}
 	Com_sprintf( checkname, sizeof( checkname ), "levelshots/%s.tga", tr.world->baseName );
-	R_QueueShot( SHOT_LEVELSHOT, 0, 0, 0, 0, checkname, NULL );
+	R_QueueShot( SHOT_LEVELSHOT, 0, 0, checkname, NULL, qtrue );
+}
+
+// Keep independent counters so queued captures can't reuse the same
+// name before the asynchronous writer creates the file.
+static void R_ScreenShotFile( shotType_t type, const char *ext, int *next ) {
+	char name[MAX_OSPATH];
+	const char *arg = ri.Cmd_Argv( 1 );
+	qboolean silent = !strcmp( arg, "silent" );
+
+	if ( ri.Cmd_Argc() == 2 && !silent ) {
+		Com_sprintf( name, sizeof( name ), "screenshots/%s.%s", arg, ext );
+	} else {
+		do {
+			if ( *next > 9999 ) {
+				ri.Printf( PRINT_ALL, "ScreenShot: Couldn't create a file\n" );
+				return;
+			}
+			Com_sprintf( name, sizeof( name ), "screenshots/shot%04d.%s", (*next)++, ext );
+		} while ( ri.FS_FileExists( name ) );
+	}
+	R_QueueShot( type, glConfig.vidWidth, glConfig.vidHeight, name, NULL, !silent );
+}
+
+static void R_ScreenShotJPEG_f( void ) {
+	static int next;
+
+	if ( !strcmp( ri.Cmd_Argv( 1 ), "levelshot" ) ) {
+		R_LevelShot();
+		return;
+	}
+	R_ScreenShotFile( SHOT_JPEG, "jpg", &next );
+}
+
+static void R_ScreenShotPNG_f( void ) {
+	static int next;
+
+	R_ScreenShotFile( SHOT_PNG, "png", &next );
 }
 
 /* 
@@ -682,7 +634,7 @@ and a shot given a path (with a '/') or a size, the savegame picture that
 saveshot takes (<save>.tga at 256x256, shown by the load menu)
 ================== 
 */  
-void R_ScreenShot_f(void) {
+static void R_ScreenShot_f(void) {
 	char	checkname[MAX_OSPATH];
 	const char	*name;
 	int		width, height;
@@ -715,113 +667,9 @@ void R_ScreenShot_f(void) {
 		char message[MAX_OSPATH + 64];
 
 		Com_sprintf(message, sizeof(message), "centerprint \"%s %s\"\n", ri.LV_ConvertString("Wrote"), checkname);
-		R_TakeScreenshot(0, 0, glConfig.vidWidth, glConfig.vidHeight, checkname, qfalse, message);
+		R_QueueShot( SHOT_TGA, glConfig.vidWidth, glConfig.vidHeight, checkname, message, qfalse );
 	} else {
-		R_ResampledScreenShot(checkname, width, height);
-	}
-}
-
-/*
-==================
-RB_TakeScreenshot
-==================
-*/
-void R_ScreenShotJPEG_f (void) {
-	char		checkname[MAX_OSPATH];
-	static	int	lastNumber = -1;
-	qboolean	silent;
-
-	if ( !strcmp( ri.Cmd_Argv(1), "levelshot" ) ) {
-		R_LevelShot();
-		return;
-	}
-
-	if ( !strcmp( ri.Cmd_Argv(1), "silent" ) ) {
-		silent = qtrue;
-	} else {
-		silent = qfalse;
-	}
-
-	if ( ri.Cmd_Argc() == 2 && !silent ) {
-		// explicit filename
-		Com_sprintf( checkname, MAX_OSPATH, "screenshots/%s.jpg", ri.Cmd_Argv( 1 ) );
-	} else {
-		// scan for a free filename
-
-		// if we have saved a previous screenshot, don't scan
-		// again, because recording demo avis can involve
-		// thousands of shots
-		if ( lastNumber == -1 ) {
-			lastNumber = 0;
-		}
-		// scan for a free number
-		for ( ; lastNumber <= 9999 ; lastNumber++ ) {
-			R_ScreenshotFilenameJPEG( lastNumber, checkname );
-
-	  if (!ri.FS_FileExists( checkname ))
-	  {
-		break; // file doesn't exist
-	  }
-		}
-
-		if ( lastNumber == 10000 ) {
-			ri.Printf (PRINT_ALL, "ScreenShot: Couldn't create a file\n"); 
-			return;
- 		}
-
-		lastNumber++;
-	}
-
-	R_TakeScreenshot( 0, 0, glConfig.vidWidth, glConfig.vidHeight, checkname, qtrue, NULL );
-
-	if ( !silent ) {
-		ri.Printf (PRINT_ALL, "Wrote %s\n", checkname);
-	}
-} 
-
-/*
-==================
-R_ScreenShotPNG_f
-==================
-*/
-void R_ScreenShotPNG_f (void) {
-	char		checkname[MAX_OSPATH];
-	static	int	lastNumber = -1;
-	qboolean	silent;
-
-	if ( !strcmp( ri.Cmd_Argv(1), "silent" ) ) {
-		silent = qtrue;
-	} else {
-		silent = qfalse;
-	}
-
-	if ( ri.Cmd_Argc() == 2 && !silent ) {
-		Com_sprintf( checkname, MAX_OSPATH, "screenshots/%s.png", ri.Cmd_Argv( 1 ) );
-	} else {
-		if ( lastNumber == -1 ) {
-			lastNumber = 0;
-		}
-		for ( ; lastNumber <= 9999 ; lastNumber++ ) {
-			R_ScreenshotFilenamePNG( lastNumber, checkname );
-
-			if (!ri.FS_FileExists( checkname ))
-			{
-				break;
-			}
-		}
-
-		if ( lastNumber == 10000 ) {
-			ri.Printf (PRINT_ALL, "ScreenShot: Couldn't create a file\n");
-			return;
-		}
-
-		lastNumber++;
-	}
-
-	R_QueueScreenshot( 0, 0, glConfig.vidWidth, glConfig.vidHeight, checkname, qfalse, qtrue, NULL );
-
-	if ( !silent ) {
-		ri.Printf (PRINT_ALL, "Wrote %s\n", checkname);
+		R_QueueShot( SHOT_RESAMPLED, width, height, checkname, NULL, qfalse );
 	}
 }
 
@@ -1068,7 +916,9 @@ static void R_RunReadbackJob( readbackJob_t *job ) {
 		break;
 	}
 	if ( file && length ) {
-		ri.FS_Write( file, length, job->file );
+		if ( ri.FS_Write( file, length, job->file ) == length ) {
+			job->length = length;
+		}
 	}
 	free( file );
 	free( pixels );
@@ -1137,12 +987,16 @@ static void R_CollectReadbackJobs( qboolean wait ) {
 		case READBACK_SHOT:
 			if ( job->file ) {
 				ri.FS_CloseFile( job->file );
-				if ( job->u.shot.type == SHOT_LEVELSHOT ) {
+			}
+			if ( job->length ) {
+				if ( job->u.shot.announce ) {
 					ri.Printf( PRINT_ALL, "Wrote %s\n", job->u.shot.fileName );
 				}
 				if ( job->u.shot.message[0] ) {
 					ri.Cmd_ExecuteText( EXEC_APPEND, job->u.shot.message );
 				}
+			} else {
+				ri.Printf( PRINT_ALL, "Could not write %s\n", job->u.shot.fileName );
 			}
 			break;
 		case READBACK_VIDEO:
@@ -1153,7 +1007,7 @@ static void R_CollectReadbackJobs( qboolean wait ) {
 			job->data = NULL;
 			break;
 		case READBACK_OVERDRAW:
-			backEnd.pc.c_overDraw += job->sum;
+			tr.pc.c_overDraw += job->sum;
 			break;
 		}
 		vk_readback_free( job->handle );
@@ -1725,6 +1579,8 @@ void R_Register( void )
 	r_nocull = ri.Cvar_Get ("r_nocull", "0", CVAR_CHEAT);
 	r_showcull = ri.Cvar_Get("r_showcull", "0", CVAR_CHEAT);
 	r_novis = ri.Cvar_Get ("r_novis", "0", CVAR_CHEAT);
+	// Added: see R_MarkLeaves
+	r_fatpvs = ri.Cvar_Get ("r_fatpvs", "32", CVAR_ARCHIVE);
 	r_showcluster = ri.Cvar_Get ("r_showcluster", "0", CVAR_CHEAT);
 	r_speeds = ri.Cvar_Get ("r_speeds", "0", CVAR_CHEAT);
 	r_verbose = ri.Cvar_Get( "r_verbose", "0", CVAR_CHEAT );
@@ -1743,7 +1599,15 @@ void R_Register( void )
 	r_lockpvs = ri.Cvar_Get ("r_lockpvs", "0", CVAR_CHEAT);
 	r_noportals = ri.Cvar_Get ("r_noportals", "0", CVAR_CHEAT);
 	r_entlightmap = ri.Cvar_Get("r_entlightmap", "0", CVAR_CHEAT);
-	r_fastentlight = ri.Cvar_Get("r_fastentlight", "0", CVAR_ARCHIVE);
+	// Changed: 1 by default, the models lit from the light grid (brighter, flat): 0's spherical lights leave players and
+	// guns dark in shade (a look choice, not for speed). Saved configs hold the old default 0, so the first start turns
+	// a 0 into 1 once; r_fastentlightChecked remembers it, and a 0 picked after that stays (a +set r_fastentlight 0 at a
+	// config's first start needs +set r_fastentlightChecked 1 too)
+	r_fastentlight = ri.Cvar_Get("r_fastentlight", "1", CVAR_ARCHIVE);
+	if (!ri.Cvar_Get("r_fastentlightChecked", "0", CVAR_ARCHIVE)->integer) {
+		ri.Cvar_Set("r_fastentlight", "1");
+		ri.Cvar_Set("r_fastentlightChecked", "1");
+	}
 	r_entlight_scale = ri.Cvar_Get("r_entlight_scale", "1.3", CVAR_CHEAT);
 	r_entlight_errbound = ri.Cvar_Get("r_entlight_errbound", "6", CVAR_ARCHIVE);
 	r_entlight_cubelevel = ri.Cvar_Get("r_entlight_cubelevel", "0", CVAR_ARCHIVE);
@@ -1794,7 +1658,6 @@ void R_Register( void )
 	r_alpha_foliage2 = ri.Cvar_Get("r_alpha_foliage2", "0.75", CVAR_CHEAT);
 	r_blendtrees = ri.Cvar_Get("r_blendtrees", "0", CVAR_LATCH);
 	r_blendbushes = ri.Cvar_Get("r_blendbushes", "0", CVAR_LATCH);
-	r_fps = ri.Cvar_Get("fps", "0", 0);
 	r_loadjpg = ri.Cvar_Get("r_loadjpg", "1", CVAR_LATCH);
 	r_loadftx = ri.Cvar_Get("r_loadftx", "0", CVAR_LATCH);
 
@@ -1933,6 +1796,7 @@ void R_Init( void ) {
 		data->terrainIndexes = (glIndex_t*)((char*)data->terrainChanges + sizeof(terrainSlotChange_t) * MAX_TERRAIN_CHANGES);
 		data->skelBones = (skelBoneCache_t*)((char*)data->terrainIndexes + sizeof(glIndex_t) * MAX_TERRAIN_FRAME_INDEXES);
 		data->skelMorphs = (int*)((char*)data->skelBones + sizeof(skelBoneCache_t) * MAX_SKELBONES);
+		Com_Memset( data->terrainOverflow, 0, sizeof( data->terrainOverflow ) );
 		data->staticModels = NULL;
 		data->staticModelData = NULL;
 		backEndDataArray[i] = data;
@@ -1963,6 +1827,18 @@ void R_Init( void ) {
 	ri.Printf( PRINT_ALL, "----- finished R_Init -----\n" );
 }
 
+static void R_FreeBackEndData( backEndData_t *data ) {
+	if ( !data ) {
+		return;
+	}
+	for ( size_t i = 0; i < ARRAY_LEN( data->terrainOverflow ); i++ ) {
+		if ( data->terrainOverflow[i] ) {
+			ri.Free( data->terrainOverflow[i] );
+		}
+	}
+	ri.Free( data );
+}
+
 /*
 ===============
 RE_Shutdown
@@ -1982,16 +1858,35 @@ void RE_Shutdown( qboolean destroyWindow ) {
 	ri.Cmd_RemoveCommand ("gfxinfo");
 	ri.Cmd_RemoveCommand( "modelist" );
 	ri.Cmd_RemoveCommand( "shaderstate" );
+	ri.Cmd_RemoveCommand( "farplane_info" );
+	ri.Cmd_RemoveCommand( "r_infostaticmodels" );
+	ri.Cmd_RemoveCommand( "r_infoworldtris" );
+	ri.Cmd_RemoveCommand( "ter_crater" );
 
 
-	if ( tr.registered ) {
+	if ( tr.registered && !vk_failed() ) {
 		R_IssuePendingRenderCommands();
-		// the screenshots and video frames still in flight are written
+	}
+	R_StopRenderThread();
+	if ( numPendingShots ) {
+		ri.Printf( PRINT_ALL, "Skipped %d screenshots without a rendered frame\n", numPendingShots );
+		numPendingShots = 0;
+	}
+	if ( destroyWindow ) {
+		vk_prepare_shutdown();
+		if ( vk_shutdown_pending() ) {
+			// Finish the CPU jobs already handed off. The window, loader
+			// and callbacks must outlive the unproven device graph.
+			R_StopReadbackWriter();
+			tr.registered = qfalse;
+			ri.Printf( PRINT_ALL, "Vulkan: shutdown incomplete, restart the game\n" );
+			return;
+		}
+	}
+	if ( tr.registered ) {
 		R_FlushReadbacks();
 		R_DeleteTextures();
 	}
-	// the render thread has run its last list (R_IssuePendingRenderCommands)
-	R_StopRenderThread();
 
 	R_FreeStaticGeometry();
 	R_ClearSkinData();
@@ -2016,8 +1911,17 @@ void RE_Shutdown( qboolean destroyWindow ) {
 
 	// what tess holds doesn't outlive the renderer
 	R_Forget2DBatch();
+	R_2DListsShutdown();
+	R_ShutdownShaders();
 
 	tr.registered = qfalse;
+
+	// the frames' data (R_Init)
+	if ( backEndDataArray[1] != backEndDataArray[0] ) {
+		R_FreeBackEndData( backEndDataArray[1] );
+	}
+	R_FreeBackEndData( backEndDataArray[0] );
+	backEndDataArray[0] = backEndDataArray[1] = NULL;
 }
 
 //extern qboolean scr_initialized;
@@ -2052,6 +1956,9 @@ void RE_BeginRegistration(glconfig_t* glconfigOut) {
 
 	R_PrebuildReset();
 	R_SetupShaders();
+	// the fonts' shaders again, here: r_smp's render thread draws kept 2D
+	// lists' strings
+	R_ReloadFontShaders();
 	R_InitLensFlare();
 	R_LevelMarksInit();
 
@@ -2117,6 +2024,16 @@ void RB_SetRenderTime( int t, int refdefTime ) {
 	R_UpdateGhostTextures( refdefTime );
 }
 
+#ifdef USE_RENDERER_DLOPEN
+Q_EXPORT
+#endif
+refStatus_t QDECL GetRefStatus( void ) {
+	if ( vk_shutdown_pending() ) {
+		return REF_RETAINED;
+	}
+	return tr.registered && backEndData->screenshotQueued ? REF_SCREENSHOT_QUEUED : REF_READY;
+}
+
 /*
 @@@@@@@@@@@@@@@@@@@@@
 GetRefAPI
@@ -2131,6 +2048,9 @@ refexport_t *GetRefAPI ( int apiVersion, refimport_t *rimp ) {
 
 	static refexport_t	re;
 
+	if ( vk_shutdown_pending() ) {
+		return NULL;
+	}
 	ri = *rimp;
 
 	Com_Memset( &re, 0, sizeof( re ) );
@@ -2208,8 +2128,6 @@ refexport_t *GetRefAPI ( int apiVersion, refimport_t *rimp ) {
 
     re.GetRenderEntity = RE_GetRenderEntity;
 
-	re.SavePerformanceCounters = R_SavePerformanceCounters;
-
 	re.R_Model_GetHandle = R_Model_GetHandle;
 	re.SetColor = Draw_SetColor;
 	re.DrawStretchPic = Draw_StretchPic;
@@ -2229,6 +2147,7 @@ refexport_t *GetRefAPI ( int apiVersion, refimport_t *rimp ) {
 	re.GetFontHeight = R_GetFontHeight;
 	re.GetFontStringWidth = R_GetFontStringWidth;
 	re.SwipeBegin = RE_SwipeBegin;
+	re.SwipePoint = RE_SwipePoint;
 	re.SwipeEnd = RE_SwipeEnd;
 	re.SetRenderTime = RE_SetRenderTime;
 	re.Noise = R_NoiseGet4f;
@@ -2253,6 +2172,16 @@ refexport_t *GetRefAPI ( int apiVersion, refimport_t *rimp ) {
     re.FreeRawImage = R_FreeRawImage;
 
 	re.Set2DInitialShaderTime = Set2DInitialShaderTime;
+	re.RegisterImage2D = RE_RegisterImage2D;
+	re.Begin2DList = RE_Begin2DList;
+	re.End2DList = RE_End2DList;
+	re.Draw2DList = RE_Draw2DList;
+	re.Free2DList = RE_Free2DList;
+	re.DrawPolygon2D = DrawPolygon2D;
+	re.RegisterTexture2D = RE_RegisterTexture2D;
+	re.RegisterMask2D = RE_RegisterMask2D;
+	re.RegisterRadar2D = RE_RegisterRadar2D;
+	re.Radar2DHeight = RE_Radar2DHeight;
 
 	return VK_FrameLogExports( &re );
 }

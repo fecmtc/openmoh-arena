@@ -36,18 +36,12 @@ class View3D : public UIWidget
 public:
     CLASS_PROTOTYPE(View3D);
 
-    /* Added in Omaha: Phase 1 — skip UIWidget::Display set2D before 3D (Draw sets 2D after). */
-    void Display(const UIRect2D& drawframe, float parent_alpha) override;
-
 protected:
     void Draw(void) override;
     void DrawLetterbox(void);
     void DrawFades(void);
     void Draw2D(void);
     void DrawFPS(void);
-    void DrawProf(void);
-    void PrintSound(int channel, const char *name, float vol, int rvol, float pitch, float base, int& line);
-    void DrawSoundOverlay(void);
     void CenterPrint(void);
     void LocationPrint(void);
     void OnActivate(Event *ev);
@@ -55,7 +49,6 @@ protected:
     void DrawSubtitleOverlay(void);
 
     // Added in 2.0
-    void DrawNetProfile(void);
 
 public:
     View3D();
@@ -67,13 +60,4 @@ public:
     void         InitSubtitle(void);
     void         FrameInitialized(void) override;
     virtual void Pressed(Event *ev);
-};
-
-class ConsoleView : public UIWidget
-{
-public:
-    CLASS_PROTOTYPE(ConsoleView);
-
-protected:
-    void Draw(void) override;
 };

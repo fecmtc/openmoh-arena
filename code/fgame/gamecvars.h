@@ -90,6 +90,7 @@ extern cvar_t *sv_maplist;
 extern cvar_t *sv_nextmap;
 extern cvar_t *sv_runspeed;
 extern cvar_t *sv_walkspeedmult;
+extern cvar_t *sv_walkspeed;
 extern cvar_t *sv_dmspeedmult;
 extern cvar_t *sv_crouchspeedmult;
 
@@ -124,6 +125,7 @@ extern cvar_t *g_spiffyvelocity_z;
 extern cvar_t *g_playermodel;
 extern cvar_t *g_statefile;
 extern cvar_t *g_showbullettrace;
+extern cvar_t *sv_anyskin;
 extern cvar_t *s_debugmusic;
 extern cvar_t *g_showautoaim;
 extern cvar_t *g_debugtargets;
@@ -329,6 +331,7 @@ extern cvar_t *g_bot_manualmove;
 
 extern cvar_t *g_rankedserver;
 extern cvar_t *g_spectatefollow_firstperson;
+extern cvar_t *g_spectatefollow_stockbob;
 
 /**
  * @brief When enabled, the legs animation continues from its current time between animations instead of restarting.

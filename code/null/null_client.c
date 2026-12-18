@@ -65,6 +65,9 @@ void CL_Disconnect() {
 void CL_AbnormalDisconnect() {
 }
 
+void SCR_AbortUpdate( void ) {
+}
+
 void CL_MapLoading( qboolean flush, const char *pszMapName ) {
 }
 
@@ -100,9 +103,6 @@ void CL_FlushMemory( void ) {
 void CL_StartHunkUsers( qboolean rendererOnly ) {
 }
 
-void CL_ShutdownAll(qboolean shutdownRef) {
-}
-
 qboolean CL_CDKeyValidate( const char *key, const char *checksum ) { return qtrue; }
 
 void UI_ClearResource( void ) {
@@ -123,10 +123,6 @@ void Key_GetKeysForCommand( const char *command, int *key1, int *key2 ) {
 }
 
 void SCR_DebugGraph( float value ) {
-}
-
-qboolean CL_FinishedIntro( void ) {
-	return qtrue;
 }
 
 int R_CountTextureMemory() {

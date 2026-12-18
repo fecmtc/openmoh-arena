@@ -134,52 +134,18 @@ enum animPrefix_e {
     WPREFIX_PIAT
 };
 
-// Added in MoH Arena: the weapon and the action of the hands. The own view has them in its player state; a
-//  first-person spectator has the followed player's, worked out in cg_spectate_fp.c.
-static int CG_VMWeaponClass(void)
-{
-    if (CG_SpectateFP_DrawArms()) {
-        return CG_SpectateFP_ArmsWeaponClass();
-    }
-
-    return cg.snap->ps.stats[STAT_EQUIPPED_WEAPON];
-}
-
-static const char *CG_VMWeaponName(void)
-{
-    if (CG_SpectateFP_DrawArms()) {
-        return CG_SpectateFP_ArmsWeaponName();
-    }
-
-    return CG_ConfigString(CS_WEAPONS + cg.snap->ps.activeItems[1]);
-}
-
-static int CG_VMAnim(void)
-{
-    if (CG_SpectateFP_DrawArms()) {
-        return CG_SpectateFP_ArmsAnim();
-    }
-
-    return cg.snap->ps.iViewModelAnim;
-}
-
-static int CG_VMAnimChanged(void)
-{
-    if (CG_SpectateFP_DrawArms()) {
-        return CG_SpectateFP_ArmsAnimCount();
-    }
-
-    return cg.snap->ps.iViewModelAnimChanged;
-}
+// Added in Reloaded
+//  the gun's offset (crouched, in the air, moving) put where it sits at once, not eased there: someone
+//  newly watched through their eyes (see CG_ViewModelAnimation)
+static qboolean vm_bSnapPosOffset;
 
 int CG_GetVMAnimPrefixIndex()
 {
     const char *szWeaponName;
     int         iWeaponClass;
 
-    // Changed in MoH Arena: through CG_VMWeaponClass and CG_VMWeaponName
-    iWeaponClass = CG_VMWeaponClass();
-    szWeaponName = CG_VMWeaponName();
+    iWeaponClass = cg.snap->ps.stats[STAT_EQUIPPED_WEAPON];
+    szWeaponName = CG_ConfigString(CS_WEAPONS + cg.snap->ps.activeItems[1]);
 
     if (iWeaponClass & WEAPON_CLASS_ANY_ITEM) {
         if (!Q_stricmp(szWeaponName, "Papers")) {
@@ -378,20 +344,22 @@ void CG_ViewModelAnimation(refEntity_t *pModel)
     dtiki_t    *pTiki;
     qboolean    bAnimChanged;
     qboolean    bWeaponChanged;
+    float       fAnimStart; // Added in Reloaded
+    qboolean    bNewView; // Added in Reloaded
 
     fCrossblendFrac = 0.0;
     bAnimChanged    = qfalse;
     bWeaponChanged  = qfalse; // Added in OPM
+    fAnimStart      = 0;
     pTiki           = pModel->tiki;
 
-    // Changed in MoH Arena: the weapon and the action through CG_VMWeaponClass and the three beside it
-    if (cgi.anim->g_iLastEquippedWeaponStat == CG_VMWeaponClass()
-        && !strcmp(cgi.anim->g_szLastActiveItem, CG_VMWeaponName())) {
+    if (cgi.anim->g_iLastEquippedWeaponStat == cg.snap->ps.stats[STAT_EQUIPPED_WEAPON]
+        && !strcmp(cgi.anim->g_szLastActiveItem, CG_ConfigString(CS_WEAPONS + cg.snap->ps.activeItems[1]))) {
         iAnimPrefixIndex = cgi.anim->g_iLastAnimPrefixIndex;
     } else {
         iAnimPrefixIndex                    = CG_GetVMAnimPrefixIndex();
-        cgi.anim->g_iLastEquippedWeaponStat = CG_VMWeaponClass();
-        Q_strncpyz(cgi.anim->g_szLastActiveItem, CG_VMWeaponName(), sizeof(cgi.anim->g_szLastActiveItem));
+        cgi.anim->g_iLastEquippedWeaponStat = cg.snap->ps.stats[STAT_EQUIPPED_WEAPON];
+        Q_strncpyz(cgi.anim->g_szLastActiveItem, CG_ConfigString(CS_WEAPONS + cg.snap->ps.activeItems[1]), sizeof(cgi.anim->g_szLastActiveItem));
         cgi.anim->g_iLastAnimPrefixIndex = iAnimPrefixIndex;
 
         bAnimChanged   = qtrue;
@@ -412,10 +380,21 @@ void CG_ViewModelAnimation(refEntity_t *pModel)
         cgi.anim->g_iLastVMAnim                                        = 0;
     }
 
-    if (CG_VMAnimChanged() != cgi.anim->g_iLastVMAnimChanged) {
+    if (cg.snap->ps.iViewModelAnimChanged != cgi.anim->g_iLastVMAnimChanged) {
         bAnimChanged                   = qtrue;
-        cgi.anim->g_iLastVMAnim        = CG_VMAnim();
-        cgi.anim->g_iLastVMAnimChanged = CG_VMAnimChanged();
+        cgi.anim->g_iLastVMAnim        = cg.snap->ps.iViewModelAnim;
+        cgi.anim->g_iLastVMAnimChanged = cg.snap->ps.iViewModelAnimChanged;
+
+        // Added in Reloaded
+        //  a followed player watched through their eyes: one of their animations seen first part way
+        //  through (just started watching them) starts there, in step with their gun and what they hold;
+        //  someone newly watched takes theirs at once, as for a new weapon (no blend from the last one's
+        //  pose), and their gun where it sits for them (see CG_CalcViewModelMovement)
+        fAnimStart = CG_FollowEyes_VMAnimStart(cg.snap->ps.iViewModelAnimChanged, &bNewView);
+        if (bNewView) {
+            bWeaponChanged    = qtrue;
+            vm_bSnapPosOffset = qtrue;
+        }
     }
 
     if (bAnimChanged) {
@@ -500,7 +479,7 @@ void CG_ViewModelAnimation(refEntity_t *pModel)
             cgi.DPrintf("Warning: Couldn't find view model animation %s\n", szAnimName);
         }
 
-        cgi.anim->g_VMFrameInfo[cgi.anim->g_iCurrentVMAnimSlot].time   = 0.0;
+        cgi.anim->g_VMFrameInfo[cgi.anim->g_iCurrentVMAnimSlot].time   = fAnimStart;
         cgi.anim->g_VMFrameInfo[cgi.anim->g_iCurrentVMAnimSlot].weight = 1.0;
         cgi.anim->g_iCurrentVMDuration                                 = 0;
 
@@ -592,29 +571,6 @@ void CG_ViewModelAnimation(refEntity_t *pModel)
 
 void CG_CalcViewModelMovement(float fViewBobPhase, float fViewBobAmp, vec_t *vVelocity, vec_t *vMovement)
 {
-    // Changed in MoH Arena: the work is in CG_CalcViewModelMovementFor, which takes the player's state as
-    //  arguments, so that a first-person spectator can ask for the followed player's
-    CG_CalcViewModelMovementFor(
-        fViewBobPhase,
-        fViewBobAmp,
-        vVelocity,
-        vMovement,
-        cg.predicted_player_state.walking ? qtrue : qfalse,
-        cg.predicted_player_state.viewheight == CROUCH_EYE_HEIGHT ? qtrue : qfalse,
-        cg.predicted_player_state.fLeanAngle
-    );
-}
-
-void CG_CalcViewModelMovementFor(
-    float    fViewBobPhase,
-    float    fViewBobAmp,
-    vec_t   *vVelocity,
-    vec_t   *vMovement,
-    qboolean bWalking,
-    qboolean bCrouching,
-    float    fLeanAngle
-)
-{
     int    i;
     float  fPhase, fDelta;
     vec3_t vTargOfs;
@@ -624,11 +580,13 @@ void CG_CalcViewModelMovementFor(
     vMovement[0] = fPhase * vm_sway_front->value;
     vMovement[1] = fPhase;
 
-    fPhase       = sin(fViewBobPhase - 0.94 + fViewBobPhase - 0.94 + M_PI);
-    vMovement[2] = (sin((fViewBobPhase - 0.94) * 4.0 + M_PI / 2) * 0.125 + fPhase) * fViewBobAmp * vm_sway_up->value;
+    // stock 1.11's phase offset is 0.9424778f (cgamex86.dll 0x300775cc)
+    fPhase       = sin(fViewBobPhase - 0.9424778f + fViewBobPhase - 0.9424778f + M_PI);
+    vMovement[2] = (sin((fViewBobPhase - 0.9424778f) * 4.0 + M_PI / 2) * 0.125 + fPhase) * fViewBobAmp
+                 * vm_sway_up->value;
 
-    if (bWalking) {
-        if (bCrouching) {
+    if (cg.predicted_player_state.walking) {
+        if (cg.predicted_player_state.viewheight == CROUCH_EYE_HEIGHT) {
             if (cgi.anim->g_iLastAnimPrefixIndex == WPREFIX_BAZOOKA
                 || cgi.anim->g_iLastAnimPrefixIndex == WPREFIX_PANZERSCHRECK) {
                 vTargOfs[0] = vm_offset_rocketcrouch_front->value;
@@ -652,20 +610,28 @@ void CG_CalcViewModelMovementFor(
         vTargOfs[2] = vm_offset_air_up->value;
     }
 
-    if (bWalking) {
+    if (cg.predicted_player_state.walking) {
         fDelta = VectorLength(vVelocity) - vm_offset_vel_base->value;
         if (fDelta > 0.0) {
             if (fDelta > 250.0 - vm_offset_vel_base->value) {
                 fDelta = 250.0 - vm_offset_vel_base->value;
             }
 
-            fPhase = fDelta / (250.0 - vm_offset_vel_base->value);
+            // scaled by the player's cg_viewmodel_movedrop (1: the game's own)
+            fPhase = fDelta / (250.0 - vm_offset_vel_base->value) * CG_ViewModelMoveDrop();
             vTargOfs[0] += fPhase * vm_offset_vel_front->value;
             vTargOfs[1] += fPhase * vm_offset_vel_side->value;
             vTargOfs[2] += fPhase * vm_offset_vel_up->value;
         }
     } else if (vVelocity[2]) {
         vTargOfs[2] -= vVelocity[2] * vm_offset_upvel->value;
+    }
+
+    // Added in Reloaded
+    //  someone newly watched through their eyes: their gun where it sits for them at once
+    if (vm_bSnapPosOffset) {
+        VectorCopy(vTargOfs, cgi.anim->g_vCurrentVMPosOffset);
+        vm_bSnapPosOffset = qfalse;
     }
 
     for (i = 0; i < 3; i++) {
@@ -684,8 +650,8 @@ void CG_CalcViewModelMovementFor(
     }
 
     VectorAdd(vMovement, cgi.anim->g_vCurrentVMPosOffset, vMovement);
-    if (fLeanAngle) {
-        vMovement[2] -= fabs(fLeanAngle) * vm_lean_lower->value;
+    if (cg.predicted_player_state.fLeanAngle) {
+        vMovement[2] -= fabs(cg.predicted_player_state.fLeanAngle) * vm_lean_lower->value;
     }
 
     if (VectorNormalize2(vMovement, vNorm) > vm_offset_max->value) {

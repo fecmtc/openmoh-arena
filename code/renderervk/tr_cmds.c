@@ -21,73 +21,63 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 #include "tr_local.h"
 
-static backEndCounters_t pc_save;
-
-/*
-=====================
-R_SavePerformanceCounters
-=====================
-*/
-void R_SavePerformanceCounters(void) {
-    memcpy(&pc_save, &backEnd.pc, sizeof(pc_save));
-}
-
 /*
 =====================
 R_PerformanceCounters
 =====================
 */
-void R_PerformanceCounters( void ) {
-	if (r_fps->integer) {
-		ri.SetPerformanceCounters(
-			backEnd.pc.c_totalIndexes / 3,
-			backEnd.pc.c_vertexes,
-			R_SumOfUsedImages(),
-			pc_save.c_totalIndexes / 3,
-			pc_save.c_vertexes,
-			backEnd.pc.c_characterlights
-			);
-	}
-	if ( !r_speeds->integer ) {
-		// clear the counters even if we aren't printing
-		Com_Memset( &tr.pc, 0, sizeof( tr.pc ) );
-		Com_Memset( &backEnd.pc, 0, sizeof( backEnd.pc ) );
-		return;
-	}
+// Read only while the back end is idle. With SMP the latest finished
+// swap is the previous one. Keep the corresponding front-end totals.
+static int reportedMsec;
 
+void R_PerformanceCounters( void ) {
+	static frontEndCounters_t previous;
+	const frontEndCounters_t *front = glConfig.smpActive ? &previous : &tr.pc;
+	const backEndCounters_t *done = &backEnd.completed;
+
+	reportedMsec = done->msec;
+	backEnd.countTexels = r_speeds->integer == 1;
 	if (r_speeds->integer == 1) {
 		ri.Printf (PRINT_ALL, "%i/%i shaders/surfs %i leafs %i verts %i/%i tris %.2f mtex %.2f dc\n",
-			backEnd.pc.c_shaders, backEnd.pc.c_surfaces, tr.pc.c_leafs, backEnd.pc.c_vertexes, 
-			backEnd.pc.c_indexes/3, backEnd.pc.c_totalIndexes/3, 
-			R_SumOfUsedImages()/(1000000.0f), backEnd.pc.c_overDraw / (float)(glConfig.vidWidth * glConfig.vidHeight) ); 
+			done->c_shaders, done->c_surfaces, front->c_leafs, done->c_vertexes,
+			done->c_indexes/3, done->c_totalIndexes/3,
+			done->texels/(1000000.0f), tr.pc.c_overDraw / (float)(glConfig.vidWidth * glConfig.vidHeight) );
 	} else if (r_speeds->integer == 2) {
 		ri.Printf (PRINT_ALL, "(patch) %i sin %i sclip  %i sout %i bin %i bclip %i bout\n",
-			tr.pc.c_sphere_cull_patch_in, tr.pc.c_sphere_cull_patch_clip, tr.pc.c_sphere_cull_patch_out, 
-			tr.pc.c_box_cull_patch_in, tr.pc.c_box_cull_patch_clip, tr.pc.c_box_cull_patch_out );
+			front->c_sphere_cull_patch_in, front->c_sphere_cull_patch_clip, front->c_sphere_cull_patch_out,
+			front->c_box_cull_patch_in, front->c_box_cull_patch_clip, front->c_box_cull_patch_out );
 		ri.Printf (PRINT_ALL, "(md3) %i sin %i sclip  %i sout %i bin %i bclip %i bout\n",
-			tr.pc.c_sphere_cull_md3_in, tr.pc.c_sphere_cull_md3_clip, tr.pc.c_sphere_cull_md3_out, 
-			tr.pc.c_box_cull_md3_in, tr.pc.c_box_cull_md3_clip, tr.pc.c_box_cull_md3_out );
+			front->c_sphere_cull_md3_in, front->c_sphere_cull_md3_clip, front->c_sphere_cull_md3_out,
+			front->c_box_cull_md3_in, front->c_box_cull_md3_clip, front->c_box_cull_md3_out );
 	} else if (r_speeds->integer == 3) {
 		ri.Printf (PRINT_ALL, "viewcluster: %i\n", tr.viewCluster );
 	} else if (r_speeds->integer == 4) {
-		if ( backEnd.pc.c_dlightVertexes ) {
-			ri.Printf (PRINT_ALL, "dlight srf:%i  culled:%i  verts:%i  tris:%i\n", 
-				tr.pc.c_dlightSurfaces, tr.pc.c_dlightSurfacesCulled,
-				backEnd.pc.c_dlightVertexes, backEnd.pc.c_dlightIndexes / 3 );
+		if ( done->c_dlightVertexes ) {
+			ri.Printf (PRINT_ALL, "dlight srf:%i  culled:%i  verts:%i  tris:%i\n",
+				front->c_dlightSurfaces, front->c_dlightSurfacesCulled,
+				done->c_dlightVertexes, done->c_dlightIndexes / 3 );
 		}
-	} 
+	}
 	else if (r_speeds->integer == 5 )
 	{
 		ri.Printf( PRINT_ALL, "zFar: %.0f\n", tr.viewParms.zFar );
 	}
 	else if (r_speeds->integer == 6 )
 	{
-		ri.Printf( PRINT_ALL, "flare adds:%i tests:%i renders:%i\n", 
-			backEnd.pc.c_flareAdds, backEnd.pc.c_flareTests, backEnd.pc.c_flareRenders );
+		ri.Printf( PRINT_ALL, "flare adds:%i tests:%i renders:%i\n",
+			done->c_flareAdds, done->c_flareTests, done->c_flareRenders );
+	}
+	else if (r_speeds->integer == 7 )
+	{
+		// the frame's draws, those of 2D (the HUD, the UI, the console) apart
+		ri.Printf( PRINT_ALL, "draws:%i 2d draws:%i 2d verts:%i token:%llu\n",
+			done->c_draws, done->c_draws2D, done->c_vertexes2D, (unsigned long long)done->token );
 	}
 
+	if ( glConfig.smpActive && r_speeds->integer ) {
+		previous = tr.pc;
+	}
 	Com_Memset( &tr.pc, 0, sizeof( tr.pc ) );
-	Com_Memset( &backEnd.pc, 0, sizeof( backEnd.pc ) );
 }
 
 
@@ -113,20 +103,10 @@ void R_IssueRenderCommands( qboolean runPerformanceCounters ) {
 	// clear it out, in case this is a sync and not a buffer flip
 	cmdList->used = 0;
 
-	if ( runPerformanceCounters ) {
-		R_PerformanceCounters();
-	}
-
 	// actually start the commands going
 	if ( !r_skipBackEnd->integer ) {
 		// let it start on the new batch
 		if ( glConfig.smpActive ) {
-			// a list with a screenshot, a video frame or the overdraw
-			// readback uses the engine's temporary memory and files on the
-			// thread: the front end waits for it (R_QueueScreenshot)
-			qboolean wait = backEndData->syncAfterIssue;
-
-			backEndData->syncAfterIssue = qfalse;
 			if ( runPerformanceCounters ) {
 				// the frame's list (RE_EndFrame), and the waits before the
 				// next frame's input
@@ -134,12 +114,18 @@ void R_IssueRenderCommands( qboolean runPerformanceCounters ) {
 			} else {
 				R_IssueRenderCommandsThreaded( cmdList->cmds );
 			}
-			if ( wait ) {
-				R_SyncRenderThread();
-			}
 		} else {
 			RB_ExecuteRenderCommands( cmdList->cmds );
+			if ( runPerformanceCounters ) {
+				R_PerformanceCounters();
+			}
 		}
+	} else if ( runPerformanceCounters ) {
+		// No handoff waited for the previous list. Finish it before
+		// R_2DListsEndFrame can free any of its cached 2D lists.
+		R_FrontEndSync();
+		reportedMsec = 0;
+		Com_Memset( &tr.pc, 0, sizeof( tr.pc ) );
 	}
 }
 
@@ -401,6 +387,13 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 	}
 	// the screenshots, video frames and overdraw sums the GPU has done
 	R_ProcessReadbacks();
+	// r_hdrOutputActive and a refused calibration (Omaha's)
+	vk_output_publish();
+	// the window's size for this frame, read here on the main thread (r_smp:
+	// the render thread makes the swapchain)
+	vk_update_window();
+	// GPU skinning turned on since the frame before
+	R_SkinBeginFrame();
 
 	// the UI also draws between frames (when a menu is pushed): drawn before
 	// the frame begins, as each of those draws was
@@ -572,7 +565,7 @@ RE_EndFrame
 Returns the number of msec spent in the back end
 =============
 */
-void RE_EndFrame( int *frontEndMsec, int *backEndMsec ) {
+static ID_INLINE void R_EndFrame( int *frontEndMsec, int *backEndMsec, renderCommand_t swap ) {
 	swapBuffersCommand_t	*cmd;
 
 	if ( !tr.registered ) {
@@ -582,12 +575,20 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec ) {
 	if ( !cmd ) {
 		return;
 	}
-	cmd->commandId = RC_SWAP_BUFFERS;
+	cmd->commandId = swap;
 	cmd->inputUs = vk_probe_input_time();
 	cmd->frameToken = ri.FrameToken();
 
 	R_IssueRenderCommands( qtrue );
+	// the window's part of the frame's end (VKimp_EndFrame: the gamma ramp
+	// with the focus, a fullscreen toggle) here, on the main thread: SDL's
+	// window calls and the input IN_Restart reopens are the main thread's.
+	// Without a back end (r_skipBackEnd) no frame was presented, as before
+	if ( !r_skipBackEnd->integer ) {
+		VKimp_EndFrame();
+	}
 	vk_probe_frame_end();
+	R_2DListsEndFrame();
 
 	R_InitNextFrame();
 
@@ -596,11 +597,16 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec ) {
 	}
 	tr.frontEndMsec = 0;
 	if ( backEndMsec ) {
-		*backEndMsec = glConfig.smpActive ? R_RenderThreadBackEndMsec() : backEnd.pc.msec;
+		*backEndMsec = reportedMsec;
 	}
-	if ( !glConfig.smpActive ) {
-		backEnd.pc.msec = 0;
-	}
+}
+
+void RE_EndFrame( int *frontEndMsec, int *backEndMsec ) {
+	R_EndFrame( frontEndMsec, backEndMsec, RC_SWAP_BUFFERS );
+}
+
+void R_EndFrameLogged( int *frontEndMsec, int *backEndMsec ) {
+	R_EndFrame( frontEndMsec, backEndMsec, RC_FRAMELOG_SWAP );
 }
 
 /*

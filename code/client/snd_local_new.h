@@ -35,6 +35,7 @@ extern cvar_t *s_loadas8bit;
 extern cvar_t *s_separation;
 extern cvar_t *s_musicVolume;
 extern cvar_t *s_ambientVolume;
+extern cvar_t *s_cinematic;
 extern cvar_t *s_soundtrackCache;
 extern cvar_t *s_loadBuffers;
 
@@ -180,6 +181,12 @@ enum sfx_flags_t {
     // Added in Omaha: streamed combat VO force-load (s_pain_hrtf) was tried once
     SFX_FLAG_PROMOTE_DONE   = 32,
     SFX_FLAG_PROMOTE_FAILED = 64,
+    // Added in the Metal port
+    SFX_FLAG_STREAM_FAILED = 128, // the stream couldn't be opened; not searched for again until the next registration
+    // Added in MoHAA Reloaded: one of the maps' cinematic sounds (S_IsCinematicSound), set with the name
+    SFX_FLAG_CINEMATIC = 256,
+    // Added in MoHAA Reloaded: registered silent, the file not read yet (S_ReadUnread)
+    SFX_FLAG_UNREAD = 512,
 };
 
 enum loopsound_flags_t {
@@ -213,7 +220,6 @@ void load_sfx_info();
 //
 
 sfx_t *S_FindName(const char *name, int sequenceNumber);
-void   S_DefaultSound(sfx_t *sfx);
 
 void S_LoadData(soundsystemsavegame_t *pSave);
 void S_SaveData(soundsystemsavegame_t *pSave);
@@ -229,9 +235,10 @@ qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean fo
 //
 // Driver-specific functions
 //
-// Changed in Omaha: the driver is the sound host selected at S_Init (snd_host.h)
+// Changed in Omaha: the driver is the sound host (snd_host.h)
 #include "snd_host.h"
 
+// Changed in MoH Arena: S_Host_Init picks the host from s_backend (OpenAL by default) and starts it
 #define S_Driver_Init                   S_Host_Init
 #define S_Driver_Shutdown               s_sndHost->Shutdown
 #define S_Driver_StartSound             s_sndHost->StartSound

@@ -22,10 +22,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "snd_local.h"
 #include "cl_ui.h"
-#include "client.h"
-
-#include <stdio.h>
-#include <string.h>
 
 byte *data_p;
 byte *iff_end;
@@ -187,30 +183,6 @@ void FindChunk(const char *name)
 {
     last_chunk = iff_data;
     FindNextChunk(name);
-}
-
-/*
-==============
-DumpChunks
-==============
-*/
-void DumpChunks()
-{
-    char str[5];
-
-    str[4] = 0;
-
-    data_p = iff_data;
-    do {
-        memcpy(str, data_p, 4);
-        data_p += 4;
-
-        iff_chunk_len = GetLittleLong();
-
-        Com_Printf("0x%p : %s (%d)\n", data_p - 4, str, iff_chunk_len);
-
-        data_p += (iff_chunk_len + 1) & ~1;
-    } while (data_p < (byte *)iff_end);
 }
 
 /*

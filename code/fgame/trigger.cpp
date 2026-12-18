@@ -1857,7 +1857,10 @@ void TriggerChangeLevel::ChangeLevel(Event *ev)
 
     // if noexit, do a ton of damage to other
     if (DM_FLAG(DF_SAME_LEVEL) && other != world) {
-        other->Damage(this, other, 10 * other->max_health, other->origin, vec_zero, vec_zero, 1000, 0, MOD_CRUSH);
+        // This event is posted, so the activator may have left the server
+        if (other) {
+            other->Damage(this, other, 10 * other->max_health, other->origin, vec_zero, vec_zero, 1000, 0, MOD_CRUSH);
+        }
         return;
     }
 
@@ -2054,6 +2057,11 @@ void TriggerHurt::Hurt(Event *ev)
     Entity *other;
 
     other = ev->GetEntity(1);
+
+    // This event is posted, so the activator may have left the server
+    if (!other) {
+        return;
+    }
 
     if ((damage != 0) && !other->deadflag && !(other->flags & FL_GODMODE)) {
         other->Damage(
@@ -2283,46 +2291,22 @@ void TriggerCameraUse::TriggerCamera(Event *ev)
 /*****************************************************************************/
 /*QUAKED trigger_exit (1 0 0) ?
 
-When the player touches this, an exit icon will be displayed in his hud.
-This is to inform him that he is near an exit.
+A plain trigger now. It showed an exit sign in the HUD (Heavy Metal
+F.A.K.K.2's; none of the three games' maps has one): kept so that a map with
+one still loads.
 
 "triggerable" turn trigger on
 "nottriggerable" turn trigger off
 
 ******************************************************************************/
 
-Event EV_TriggerExit_TurnExitOff
-(
-    "_turnexitoff",
-    EV_DEFAULT,
-    NULL,
-    NULL,
-    "Internal event that turns the exit sign off.",
-    EV_NORMAL
-);
-
 CLASS_DECLARATION(Trigger, TriggerExit, "trigger_exit") {
-    {&EV_Trigger_Effect,          &TriggerExit::DisplayExitSign},
-    {&EV_TriggerExit_TurnExitOff, &TriggerExit::TurnExitSignOff},
-    {NULL,                        NULL                         }
+    {NULL, NULL}
 };
 
 TriggerExit::TriggerExit()
 {
     wait = 1;
-}
-
-void TriggerExit::TurnExitSignOff(Event *ev)
-{
-    level.near_exit = false;
-}
-
-void TriggerExit::DisplayExitSign(Event *ev)
-{
-    level.near_exit = qtrue;
-
-    CancelEventsOfType(EV_TriggerExit_TurnExitOff);
-    PostEvent(EV_TriggerExit_TurnExitOff, 1.1f);
 }
 
 /*****************************************************************************/
@@ -2766,7 +2750,7 @@ void TriggerReverb::ChangeReverb(Event *ev)
     Entity *other;
 
     other = ev->GetEntity(1);
-    if (other->isClient()) {
+    if (other && other->isClient()) {
         Player *client;
 
         client = (Player *)other;
@@ -2780,7 +2764,7 @@ void TriggerReverb::AltChangeReverb(Event *ev)
     Entity *other;
 
     other = ev->GetEntity(1);
-    if (other->isClient()) {
+    if (other && other->isClient()) {
         Player *client;
 
         client = (Player *)other;
@@ -2951,7 +2935,7 @@ void TriggerGivePowerup::GivePowerup(Event *ev)
     Sentient *sen;
     str       powerup_name_str;
 
-    if (!other->IsSubclassOfSentient()) {
+    if (!other || !other->IsSubclassOfSentient()) {
         // ignore non-sentient entities
         return;
     }
@@ -3064,6 +3048,11 @@ void TriggerNoDamage::TakeNoDamage(Event *ev)
 {
     Entity *ent = ev->GetEntity(1);
     Event  *newev;
+
+    // This event is posted, so the activator may have left the server
+    if (!ent) {
+        return;
+    }
 
     ent->ProcessEvent(EV_NoDamage);
     ent->CancelEventsOfType(EV_TakeDamage);

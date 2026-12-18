@@ -80,9 +80,29 @@ const char *VK_ResultString( VkResult result ) {
 	}
 }
 
+qboolean vk_failed( void ) {
+	return vk.failure != VK_SUCCESS;
+}
+
+// On the main thread only. If the input wait also failed, shutdown
+// already owns the error and must still be able to join the worker.
+void vk_fatal_error( int result, const char *operation ) {
+	if ( !vk_failed() ) {
+		vk.failure = (VkResult)result;
+		ri.Error( ERR_FATAL, "Vulkan: %s failed: %s", operation, VK_ResultString( vk.failure ) );
+	} else if ( result == VK_ERROR_DEVICE_LOST ) {
+		// Shutdown already owns the first error. Do not drain a device
+		// the render thread has since reported lost.
+		vk.failure = VK_ERROR_DEVICE_LOST;
+	}
+}
+
 void VK_Check( VkResult result, const char *what ) {
 	if ( result < 0 ) {
-		ri.Error( ERR_FATAL, "Vulkan: %s failed: %s", what, VK_ResultString( result ) );
+		if ( R_OnRenderThread() ) {
+			R_AbortRenderThread( result, what );
+		}
+		vk_fatal_error( result, what );
 	}
 }
 
@@ -264,7 +284,7 @@ static void VK_CreateInstance( void ) {
 	// HDR output (r_hdrOutput, vk_output.c): the HDR10 and scRGB color spaces
 	// of the surface formats
 	vko.enabled = qfalse;
-	vko.sdrPass = VK_OutputSdrPassWanted();
+	vko.hdrLook = VK_OutputSdrPassWanted();
 	if ( VK_OutputWanted() ) {
 		if ( VK_HasExtension( available, numAvailable, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME ) ) {
 			VK_AddExtension( extensions, &numExtensions, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME );
@@ -273,6 +293,10 @@ static void VK_CreateInstance( void ) {
 			ri.Printf( PRINT_ALL, S_COLOR_YELLOW "HDR output: off, the Vulkan loader has no %s\n", VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME );
 		}
 	}
+	// an SDR swapchain always has the output pass (Omaha's 843a74c0: it was
+	// r_hdrOutput 2's only), so r_contrast and r_vibrance apply at once
+	// (vk_output.c)
+	vko.sdrPass = !vko.enabled;
 
 	// validation layer
 	numLayers = 0;
@@ -529,7 +553,7 @@ static void VK_CreateLogicalDevice( void ) {
 	VkPhysicalDevicePresentIdFeaturesKHR presentIdFeatures;
 	VkPhysicalDevicePresentWaitFeaturesKHR presentWaitFeatures;
 	qboolean portability;
-	const char *lineExtension, *swapchainExtension;
+	const char *lineExtension, *swapchainExtension, *calibrationExtension;
 	VkDeviceQueueCreateInfo queueInfos[2];
 	VkDeviceCreateInfo createInfo;
 	VkExtensionProperties *available;
@@ -727,9 +751,17 @@ static void VK_CreateLogicalDevice( void ) {
 	// (r_vkLatency): the device's and the clock SDL's performance counter
 	// reads (CLOCK_MONOTONIC_RAW on Linux, QueryPerformanceCounter on Windows)
 	vk.calibrationDomain = VK_TIME_DOMAIN_MAX_ENUM_KHR;
-	if ( qvkGetPhysicalDeviceCalibrateableTimeDomainsKHR && vk.timestampValidBits ) {
+	calibrationExtension = NULL;
+	if ( vk.timestampValidBits ) {
+		// each extension's own entry point, the one its driver has. The
+		// loader hands out the KHR one whatever the driver has, and on a driver
+		// with only the EXT extension (Intel's for its 6th to 10th generation
+		// graphics, 31.0.101.2140 on Windows) calling it ends the program in
+		// the loader ("ICD associated with VkPhysicalDevice does not support
+		// GetPhysicalDeviceCalibrateableTimeDomainsKHR"), at start-up
 		const char *name = VK_HasExtension( available, numAvailable, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME ) ? VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME
 			: VK_HasExtension( available, numAvailable, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME ) ? VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : NULL;
+		PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR getDomains = NULL;
 		VkTimeDomainKHR domains[8];
 		uint32_t numDomains = ARRAY_LEN( domains ), d;
 		qboolean device = qfalse;
@@ -738,7 +770,12 @@ static void VK_CreateLogicalDevice( void ) {
 #else
 		VkTimeDomainKHR wanted = VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR;
 #endif
-		if ( name && qvkGetPhysicalDeviceCalibrateableTimeDomainsKHR( vk.physicalDevice, &numDomains, domains ) >= VK_SUCCESS ) {
+		if ( name && !strcmp( name, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME ) ) {
+			getDomains = qvkGetPhysicalDeviceCalibrateableTimeDomainsKHR;
+		} else if ( name ) {
+			getDomains = (PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR)qvkGetInstanceProcAddr( vk.instance, "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT" );
+		}
+		if ( getDomains && getDomains( vk.physicalDevice, &numDomains, domains ) >= VK_SUCCESS ) {
 			for ( d = 0; d < numDomains; d++ ) {
 				if ( domains[d] == VK_TIME_DOMAIN_DEVICE_KHR ) {
 					device = qtrue;
@@ -748,6 +785,7 @@ static void VK_CreateLogicalDevice( void ) {
 				if ( domains[d] == wanted ) {
 					VK_AddExtension( extensions, &numExtensions, name );
 					vk.calibrationDomain = wanted;
+					calibrationExtension = name;
 				}
 			}
 		}
@@ -832,14 +870,21 @@ static void VK_CreateLogicalDevice( void ) {
 		}
 	}
 
+	qvkSetHdrMetadataEXT = NULL;
+	if ( vko.metadata ) {
+		qvkSetHdrMetadataEXT = (PFN_vkSetHdrMetadataEXT)qvkGetDeviceProcAddr( vk.device, "vkSetHdrMetadataEXT" );
+		if ( !qvkSetHdrMetadataEXT ) {
+			vko.metadata = qfalse;
+		}
+	}
+
 	qvkGetDeviceQueue( vk.device, vk.queueFamily, 0, &vk.queue );
 
 	qvkGetCalibratedTimestampsKHR = NULL;
 	if ( vk.calibrationDomain != VK_TIME_DOMAIN_MAX_ENUM_KHR ) {
-		qvkGetCalibratedTimestampsKHR = (PFN_vkGetCalibratedTimestampsKHR)qvkGetDeviceProcAddr( vk.device, "vkGetCalibratedTimestampsKHR" );
-		if ( !qvkGetCalibratedTimestampsKHR ) {
-			qvkGetCalibratedTimestampsKHR = (PFN_vkGetCalibratedTimestampsKHR)qvkGetDeviceProcAddr( vk.device, "vkGetCalibratedTimestampsEXT" );
-		}
+		// the enabled extension's own (above)
+		qvkGetCalibratedTimestampsKHR = (PFN_vkGetCalibratedTimestampsKHR)qvkGetDeviceProcAddr( vk.device,
+			!strcmp( calibrationExtension, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME ) ? "vkGetCalibratedTimestampsKHR" : "vkGetCalibratedTimestampsEXT" );
 		if ( !qvkGetCalibratedTimestampsKHR ) {
 			vk.calibrationDomain = VK_TIME_DOMAIN_MAX_ENUM_KHR;
 		}
@@ -877,6 +922,9 @@ static void VK_CreateLogicalDevice( void ) {
 	}
 }
 
+// the window's properties (VK_GetWindowProperties)
+static SDL_PropertiesID vk_windowProps;
+
 void VK_CreateDevice( void ) {
 	ri.Printf( PRINT_ALL, "Initializing Vulkan\n" );
 
@@ -885,6 +933,7 @@ void VK_CreateDevice( void ) {
 	if ( !SDL_Vulkan_CreateSurface( SDL_window, vk.instance, NULL, &vk.surface ) ) {
 		ri.Error( ERR_FATAL, "Vulkan: SDL_Vulkan_CreateSurface failed: %s", SDL_GetError() );
 	}
+	vk_windowProps = SDL_GetWindowProperties( SDL_window );
 
 	VK_SelectPhysicalDevice();
 	VK_CreateLogicalDevice();
@@ -937,13 +986,18 @@ static VkSurfaceFormatKHR VK_ChooseSurfaceFormat( void ) {
 	if ( !numFormats ) {
 		ri.Error( ERR_FATAL, "Vulkan: the window has no surface format" );
 	}
-	formats = ri.Hunk_AllocateTempMemory( sizeof( *formats ) * numFormats );
+	// VK_Alloc, not the engine's temporary memory: a swapchain is remade on
+	// the render thread too (r_smp: a resize, an out-of-date present)
+	formats = VK_Alloc( sizeof( *formats ) * numFormats );
+	if ( !formats ) {
+		ri.Error( ERR_FATAL, "Vulkan: out of memory for the surface formats" );
+	}
 	VK_CHECK( qvkGetPhysicalDeviceSurfaceFormatsKHR( vk.physicalDevice, vk.surface, &numFormats, formats ) );
 
 	// HDR output: an HDR format when the surface has one and the window is
 	// in HDR (vk_output.c)
 	if ( vko.enabled && VK_OutputChooseFormat( formats, numFormats, &chosen ) ) {
-		ri.Hunk_FreeTempMemory( formats );
+		VK_Free( formats );
 		return chosen;
 	}
 
@@ -966,7 +1020,7 @@ static VkSurfaceFormatKHR VK_ChooseSurfaceFormat( void ) {
 		}
 	}
 
-	ri.Hunk_FreeTempMemory( formats );
+	VK_Free( formats );
 
 	if ( chosen.format == VK_FORMAT_UNDEFINED ) {
 		ri.Error( ERR_FATAL, "Vulkan: no swapchain format supports blitting" );
@@ -980,7 +1034,11 @@ static VkPresentModeKHR VK_ChoosePresentMode( void ) {
 	uint32_t numModes, numWanted, i, j;
 
 	VK_CHECK( qvkGetPhysicalDeviceSurfacePresentModesKHR( vk.physicalDevice, vk.surface, &numModes, NULL ) );
-	modes = ri.Hunk_AllocateTempMemory( sizeof( *modes ) * ( numModes + 1 ) );
+	// VK_Alloc: on the render thread too, as VK_ChooseSurfaceFormat's
+	modes = VK_Alloc( sizeof( *modes ) * ( numModes + 1 ) );
+	if ( !modes ) {
+		ri.Error( ERR_FATAL, "Vulkan: out of memory for the present modes" );
+	}
 	VK_CHECK( qvkGetPhysicalDeviceSurfacePresentModesKHR( vk.physicalDevice, vk.surface, &numModes, modes ) );
 
 	// r_swapInterval: 0 no vsync, > 0 vsync, < 0 adaptive vsync; FIFO is
@@ -1005,7 +1063,7 @@ static VkPresentModeKHR VK_ChoosePresentMode( void ) {
 			}
 		}
 	}
-	ri.Hunk_FreeTempMemory( modes );
+	VK_Free( modes );
 
 	return chosen;
 }
@@ -1039,7 +1097,7 @@ With VK_KHR/EXT_swapchain_maintenance1 every present also signals a fence
 semaphore; the fences of the presents to one swapchain signal in present
 order, so a retired swapchain and its semaphores are destroyed once the
 fence of its last present has signaled (checked after every frame's present,
-waited for at shutdown). Without the extension they are destroyed when they
+waited for together at shutdown). Without the extension they are destroyed when they
 are retired: that always follows a vkQueueWaitIdle of vk.queue after their
 last present (VK_WaitForSwapchainUse), which waits for the queue operations
 of presents too (the semaphore waits; Vulkan specification, vkQueueWaitIdle
@@ -1053,7 +1111,7 @@ to its VkPresentInfoKHR.
 ====================================================================
 */
 
-#define VK_RETIRED_WAIT_NS		1000000000ull	// at shutdown, at most this long for a swapchain's presents
+#define VK_RETIRED_WAIT_NS		1000000000ull	// one shutdown wait, across all presents
 
 // the present has completed: the slot can be reused
 static qboolean VK_PresentFenceDone( vkPresentFence_t *slot ) {
@@ -1159,9 +1217,8 @@ VK_RetiredSwapchainDone
 The presentation engine is done with the swapchain and its semaphores
 ===============
 */
-static qboolean VK_RetiredSwapchainDone( const vkRetiredSwapchain_t *retired, qboolean wait ) {
+static qboolean VK_RetiredSwapchainDone( const vkRetiredSwapchain_t *retired ) {
 	vkPresentFence_t *slot;
-	VkResult result;
 
 	// without present fences vk.queue was waited for after its last present
 	if ( !vk.presentFences || retired->lastFence < 0 ) {
@@ -1169,69 +1226,49 @@ static qboolean VK_RetiredSwapchainDone( const vkRetiredSwapchain_t *retired, qb
 	}
 	// a slot is only taken again once its fence has signaled
 	slot = &vk.presentFenceSlots[retired->lastFence];
-	if ( slot->uses != retired->lastFenceUse || VK_PresentFenceDone( slot ) ) {
-		return qtrue;
-	}
-	if ( !wait ) {
-		return qfalse;
-	}
-
-	result = qvkWaitForFences( vk.device, 1, &slot->fence, VK_TRUE, VK_RETIRED_WAIT_NS );
-	if ( result == VK_SUCCESS ) {
-		slot->pending = qfalse;
-	} else {
-		// destroyed anyway (shutdown, or more retired swapchains than
-		// VK_MAX_RETIRED_SWAPCHAINS), but say so
-		ri.Printf( PRINT_ALL, S_COLOR_YELLOW "WARNING: Vulkan: the last present of a swapchain didn't complete (%s)\n",
-			VK_ResultString( result ) );
-	}
-	return qtrue;
+	return slot->uses != retired->lastFenceUse || VK_PresentFenceDone( slot );
 }
 
-/*
-===============
-VK_DestroyRetiredSwapchains
+static void VK_FreeSwapchain( VkSwapchainKHR swapchain, uint32_t count, const VkSemaphore *semaphores ) {
+	uint32_t i;
 
-Destroys the retired swapchains whose presents are done, all of them with
-wait (at shutdown)
-===============
-*/
-void VK_DestroyRetiredSwapchains( qboolean wait ) {
+	qvkDestroySwapchainKHR( vk.device, swapchain, NULL );
+	for ( i = 0; i < count; i++ ) {
+		qvkDestroySemaphore( vk.device, semaphores[i], NULL );
+	}
+}
+
+// Nonblocking, including when called from the submit thread.
+void VK_DestroyRetiredSwapchains( void ) {
 	int i, n;
-	uint32_t j;
 
 	for ( i = n = 0; i < vk.numRetiredSwapchains; i++ ) {
 		vkRetiredSwapchain_t *retired = &vk.retiredSwapchains[i];
 
-		if ( !VK_RetiredSwapchainDone( retired, wait ) ) {
+		if ( !VK_RetiredSwapchainDone( retired ) ) {
 			vk.retiredSwapchains[n++] = *retired;
 			continue;
 		}
-		qvkDestroySwapchainKHR( vk.device, retired->swapchain, NULL );
-		for ( j = 0; j < retired->numSemaphores; j++ ) {
-			qvkDestroySemaphore( vk.device, retired->semaphores[j], NULL );
-		}
+		VK_FreeSwapchain( retired->swapchain, retired->numSemaphores, retired->semaphores );
 	}
 	vk.numRetiredSwapchains = n;
 }
 
-/*
-===============
-VK_RetireSwapchain
+// Check before replacing the active handle or detaching its semaphores.
+// All entries still busy: keep the old chain intact and try next frame.
+static qboolean VK_CanRetireSwapchain( void ) {
+	if ( vk.numRetiredSwapchains == VK_MAX_RETIRED_SWAPCHAINS ) {
+		VK_DestroyRetiredSwapchains();
+	}
+	return vk.numRetiredSwapchains < VK_MAX_RETIRED_SWAPCHAINS;
+}
 
-The swapchain is replaced or destroyed, and nothing will be presented to
-it; the caller waited for vk.queue after its last present
-(VK_WaitForSwapchainUse) and released its held image
-===============
-*/
+// The caller reserved room while the submit thread was idle and drained
+// graphics after the last present (VK_WaitForSwapchainUse).
 static void VK_RetireSwapchain( VkSwapchainKHR swapchain ) {
 	vkRetiredSwapchain_t *retired;
 
-	if ( vk.numRetiredSwapchains == VK_MAX_RETIRED_SWAPCHAINS ) {
-		// not seen: the oldest ones are done after a frame or two
-		VK_DestroyRetiredSwapchains( qtrue );
-	}
-
+	assert( vk.numRetiredSwapchains < VK_MAX_RETIRED_SWAPCHAINS );
 	retired = &vk.retiredSwapchains[vk.numRetiredSwapchains++];
 	retired->swapchain = swapchain;
 	retired->numSemaphores = vk.numPresentSemaphores;
@@ -1244,7 +1281,7 @@ static void VK_RetireSwapchain( VkSwapchainKHR swapchain ) {
 	vk.lastPresentFence = -1;
 
 	// usually done already: the queue was waited for
-	VK_DestroyRetiredSwapchains( qfalse );
+	VK_DestroyRetiredSwapchains();
 }
 
 // the present semaphores of a new swapchain, one per image
@@ -1254,10 +1291,12 @@ static void VK_CreatePresentSemaphores( void ) {
 
 	Com_Memset( &info, 0, sizeof( info ) );
 	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+	// A later creation can fail. Shutdown owns exactly the successful prefix.
+	vk.numPresentSemaphores = 0;
 	for ( i = 0; i < vk.swapchainImageCount; i++ ) {
 		VK_CHECK( qvkCreateSemaphore( vk.device, &info, NULL, &vk.presentSemaphores[i] ) );
+		vk.numPresentSemaphores++;
 	}
-	vk.numPresentSemaphores = vk.swapchainImageCount;
 	vk.lastPresentFence = -1;
 }
 
@@ -1268,7 +1307,7 @@ VK_DestroyPresentFences
 At shutdown, once every swapchain is gone
 ===============
 */
-void VK_DestroyPresentFences( void ) {
+static void VK_DestroyPresentFences( void ) {
 	int i;
 
 	for ( i = 0; i < vk.numPresentFences; i++ ) {
@@ -1289,17 +1328,14 @@ copies to and presents its images, so only that queue is waited for, not
 the device: in the middle of a frame (VK_SubmitPresentCopy) the compute
 queue's ambient occlusion of that frame (r_aoAsync, vk_temporal.c) waits for
 the frame's graphics submission, which comes after this, and a wait for the
-device would never return. The queue is locked: the submit thread may use
-it (no lock without the thread).
+device would never return. The submit thread has drained (replacement)
+or stopped (shutdown), so the caller owns the queue in either case.
 ===============
 */
 static VkResult VK_WaitForSwapchainUse( void ) {
-	VkResult result;
-
-	VK_LockSubmitQueue();
-	result = qvkQueueWaitIdle( vk.queue );
-	VK_UnlockSubmitQueue();
-	return result;
+	// Releasing a held image already idles this queue.
+	VK_ReclaimSubmitThreadImage();
+	return vk.heldImage ? VK_ReleaseHeldImage() : qvkQueueWaitIdle( vk.queue );
 }
 
 /*
@@ -1307,14 +1343,14 @@ static VkResult VK_WaitForSwapchainUse( void ) {
 VK_CreateSwapchain
 
 Creates the swapchain for the current window size, replacing the previous
-one. Leaves vk.swapchain NULL when the window has no area (minimized).
+one. A minimized window needs only retirement, which may be deferred.
 ===============
 */
 void VK_CreateSwapchain( void ) {
 	VkSurfaceCapabilitiesKHR caps;
 	VkSurfaceFormatKHR format;
 	VkSwapchainCreateInfoKHR createInfo;
-	VkSwapchainKHR oldSwapchain;
+	VkSwapchainKHR oldSwapchain, replacement;
 	VkExtent2D extent;
 	uint32_t imageCount;
 	int width, height;
@@ -1323,13 +1359,29 @@ void VK_CreateSwapchain( void ) {
 	// queued before the swapchain changes
 	VK_DrainSubmitThread();
 
-	vk.swapchainOutOfDate = qfalse;
-
 	VK_CHECK( qvkGetPhysicalDeviceSurfaceCapabilitiesKHR( vk.physicalDevice, vk.surface, &caps ) );
 
-	SDL_GetWindowSizeInPixels( SDL_window, &width, &height );
+	// as the main thread read it (r_smp: this may be the render thread)
+	VK_GetDrawableSize( &width, &height );
 	vk.swapchainDrawableWidth = width;
 	vk.swapchainDrawableHeight = height;
+
+	// The surface can resize before SDL reports it. If SDL just caught
+	// up to the fixed extent we already created, keep the swapchain.
+	// The drain above can itself report an out-of-date present.
+	if ( vk.swapchain && vk.swapchainSizePending && !vk.swapchainOutOfDate && !vko.enabled
+		&& caps.currentTransform == vk.swapchainTransform
+		&& caps.currentExtent.width == vk.swapchainExtent.width && caps.currentExtent.height == vk.swapchainExtent.height
+		&& width == (int)vk.swapchainExtent.width && height == (int)vk.swapchainExtent.height ) {
+		vk.swapchainSizePending = qfalse;
+		return;
+	}
+
+	if ( vk.swapchain && !VK_CanRetireSwapchain() ) {
+		vk.swapchainOutOfDate = qtrue;
+		return;
+	}
+	vk.swapchainOutOfDate = qfalse;
 	if ( caps.currentExtent.width != 0xFFFFFFFF ) {
 		extent = caps.currentExtent;
 	} else {
@@ -1340,7 +1392,16 @@ void VK_CreateSwapchain( void ) {
 	oldSwapchain = vk.swapchain;
 
 	if ( !extent.width || !extent.height ) {
-		VK_DestroySwapchain();
+		// Minimized. The worker is drained and retirement space was
+		// checked above, just as for replacement.
+		if ( oldSwapchain ) {
+			VK_CHECK( VK_WaitForSwapchainUse() );
+			VK_DestroySwapchainTargets();
+			VK_RetireSwapchain( oldSwapchain );
+			vk.swapchain = VK_NULL_HANDLE;
+		}
+		vk.swapchainImageCount = 0;
+		vk.swapchainExtent.width = vk.swapchainExtent.height = 0;
 		return;
 	}
 
@@ -1354,11 +1415,16 @@ void VK_CreateSwapchain( void ) {
 		if ( !( caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT ) ) {
 			ri.Error( ERR_FATAL, "Vulkan: swapchain images can't be transfer destinations" );
 		}
-		// drawn to directly and read back when possible, blitted to otherwise
-		vk.swapchainUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		// drawn to directly and read back when possible, blitted to otherwise;
+		// color attachments without TRANSFER_SRC too, for the output pass
+		// every SDR swapchain has (vko.sdrPass; Omaha's fea286f5): every
+		// surface supports it (VkSurfaceCapabilitiesKHR), so only a broken one
+		// lacks it
+		vk.swapchainUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT
+			| ( caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT );
 		if ( ( caps.supportedUsageFlags & ( VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT ) )
 			== ( VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT ) ) {
-			vk.swapchainUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+			vk.swapchainUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 		}
 	}
 
@@ -1415,12 +1481,12 @@ void VK_CreateSwapchain( void ) {
 
 	// nothing may use the old swapchain while it's replaced
 	if ( oldSwapchain ) {
-		VK_ReleaseHeldImage();
 		VK_CHECK( VK_WaitForSwapchainUse() );
 		VK_DestroySwapchainTargets();
 	}
 
-	VK_CHECK( qvkCreateSwapchainKHR( vk.device, &createInfo, NULL, &vk.swapchain ) );
+	VK_CHECK( qvkCreateSwapchainKHR( vk.device, &createInfo, NULL, &replacement ) );
+	vk.swapchain = replacement;
 	vk.stats.swapchains++;
 
 	// vsync's pacing starts again with two frames queued (vk.c,
@@ -1437,6 +1503,9 @@ void VK_CreateSwapchain( void ) {
 
 	vk.swapchainFormat = format.format;
 	vk.swapchainExtent = extent;
+	vk.swapchainTransform = caps.currentTransform;
+	vk.swapchainSizePending = caps.currentExtent.width != 0xFFFFFFFF
+		&& ( width != (int)extent.width || height != (int)extent.height );
 
 	VK_CHECK( qvkGetSwapchainImagesKHR( vk.device, vk.swapchain, &vk.swapchainImageCount, NULL ) );
 	if ( vk.swapchainImageCount > VK_MAX_SWAPCHAIN_IMAGES ) {
@@ -1455,27 +1524,48 @@ void VK_CreateSwapchain( void ) {
 		vk.swapchainImageCount, VK_PresentModeName( vk.presentMode ) );
 }
 
-/*
-===============
-VK_DestroySwapchain
+// At shutdown the worker has stopped. Wait only for fences attached to
+// presents, never the reset slot prepared for the next frame. A timeout
+// leaves the active chain, retired list and their dependencies untouched.
+VkResult VK_ShutdownSwapchains( VkResult result ) {
+	VkFence fences[VK_PRESENT_FENCES];
+	int i, count = 0;
 
-The window has no area (minimized), or shutdown: the swapchain is retired
-like a replaced one; vk_shutdown then waits for it (VK_DestroyRetiredSwapchains)
-===============
-*/
-void VK_DestroySwapchain( void ) {
-	if ( vk.swapchain ) {
-		VK_DrainSubmitThread();
-		VK_ReleaseHeldImage();
-		// no VK_CHECK: also called by vk_shutdown, which can follow a lost
-		// device, and a second fatal error would skip the window shutdown
-		VK_WaitForSwapchainUse();
-		VK_DestroySwapchainTargets();
-		VK_RetireSwapchain( vk.swapchain );
-		vk.swapchain = VK_NULL_HANDLE;
+	if ( result == VK_SUCCESS && vk.swapchain ) {
+		result = VK_WaitForSwapchainUse();
 	}
-	vk.swapchainImageCount = 0;
-	vk.swapchainExtent.width = vk.swapchainExtent.height = 0;
+	if ( result == VK_SUCCESS ) {
+		for ( i = 0; i < vk.numPresentFences; i++ ) {
+			if ( vk.presentFenceSlots[i].pending ) {
+				fences[count++] = vk.presentFenceSlots[i].fence;
+			}
+		}
+		if ( count ) {
+			result = qvkWaitForFences( vk.device, count, fences, VK_TRUE, VK_RETIRED_WAIT_NS );
+		}
+	}
+	if ( result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST ) {
+		return result;
+	}
+
+	// A lost device is terminal. Destroy its children without another
+	// submit, reset or wait. Never feed them back to a running renderer.
+	if ( vk.swapchain ) {
+		VK_DestroySwapchainTargets();
+		VK_FreeSwapchain( vk.swapchain, vk.numPresentSemaphores, vk.presentSemaphores );
+		vk.swapchain = VK_NULL_HANDLE;
+		vk.numPresentSemaphores = 0;
+		// Loss can bypass release or interrupt it before the wait.
+		vk.heldImage = qfalse;
+		vk.acquireWaitPending = qfalse;
+	}
+	while ( vk.numRetiredSwapchains ) {
+		vkRetiredSwapchain_t *retired = &vk.retiredSwapchains[--vk.numRetiredSwapchains];
+
+		VK_FreeSwapchain( retired->swapchain, retired->numSemaphores, retired->semaphores );
+	}
+	VK_DestroyPresentFences();
+	return result;
 }
 
 /*
@@ -1489,9 +1579,51 @@ const char *VK_SwapchainPresentModeName( void ) {
 
 /*
 ===============
+vk_update_window
+
+The window's size in pixels as the render thread reads it
+(VK_GetDrawableSize): r_smp checks and makes the swapchain there, and SDL's
+window calls are the main thread's. Read on the main thread once a frame
+(RE_BeginFrame) and before the first swapchain, the width and the height in
+one word so the thread never reads one without the other (Vulkan's images
+are far smaller than 16 bits a side)
+===============
+*/
+static SDL_AtomicU32 vk_drawableSize;
+
+void vk_update_window( void ) {
+	int width = 0, height = 0;
+
+	SDL_GetWindowSizeInPixels( SDL_window, &width, &height );
+	width = width > 0xFFFF ? 0xFFFF : width;
+	height = height > 0xFFFF ? 0xFFFF : height;
+	SDL_SetAtomicU32( &vk_drawableSize, ( (Uint32)width << 16 ) | (Uint32)height );
+}
+
+/*
+===============
+VK_GetWindowProperties
+
+The window's properties, for its HDR state (vk_output.c, on the render
+thread too with r_smp): read with its surface (VK_CreateDevice), on the
+main thread before the render thread starts. SDL's property calls are any
+thread's
+===============
+*/
+uint32_t VK_GetWindowProperties( void ) {
+	return vk_windowProps;
+}
+
+/*
+===============
 VK_GetDrawableSize
+
+The window's size as the main thread last read it (vk_update_window)
 ===============
 */
 void VK_GetDrawableSize( int *width, int *height ) {
-	SDL_GetWindowSizeInPixels( SDL_window, width, height );
+	Uint32 size = SDL_GetAtomicU32( &vk_drawableSize );
+
+	*width = (int)( size >> 16 );
+	*height = (int)( size & 0xFFFF );
 }

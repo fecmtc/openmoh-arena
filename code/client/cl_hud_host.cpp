@@ -1079,10 +1079,6 @@ void UIR_Hud_Sync(void)
 		return;
 	}
 
-	if (cge && cge->CG_SyncModernHudCvars) {
-		cge->CG_SyncModernHudCvars();
-	}
-
 	const int pmFlags = cl.snap.ps.pm_flags;
 	const qboolean following =
 		(pmFlags & PMF_SPECTATING) != 0 && (pmFlags & PMF_CAMERA_VIEW) != 0

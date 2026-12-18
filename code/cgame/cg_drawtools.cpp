@@ -24,9 +24,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // Some tools used to drawing 2d stuff
 
 #include "cg_local.h"
-#include "cg_hitmarker.h"
-
-#include <cstring>
 
 /*
 ================
@@ -114,59 +111,6 @@ LAGOMETER
 ===============================================================================
 */
 
-#define LAG_SAMPLES 128
-
-typedef struct {
-    int frameSamples[LAG_SAMPLES];
-    int frameCount;
-    int snapshotFlags[LAG_SAMPLES];
-    int snapshotSamples[LAG_SAMPLES];
-    int snapshotCount;
-} lagometer_t;
-
-lagometer_t lagometer;
-
-/*
-==============
-CG_AddLagometerFrameInfo
-
-Adds the current interpolate / extrapolate bar for this frame
-==============
-*/
-void CG_AddLagometerFrameInfo(void)
-{
-    int offset;
-
-    offset                                                           = cg.time - cg.latestSnapshotTime;
-    lagometer.frameSamples[lagometer.frameCount & (LAG_SAMPLES - 1)] = offset;
-    lagometer.frameCount++;
-}
-
-/*
-==============
-CG_AddLagometerSnapshotInfo
-
-Each time a snapshot is received, log its ping time and
-the number of snapshots that were dropped before it.
-
-Pass NULL for a dropped packet.
-==============
-*/
-void CG_AddLagometerSnapshotInfo(snapshot_t *snap)
-{
-    // dropped packet
-    if (!snap) {
-        lagometer.snapshotSamples[lagometer.snapshotCount & (LAG_SAMPLES - 1)] = -1;
-        lagometer.snapshotCount++;
-        return;
-    }
-
-    // add this snapshot's info
-    lagometer.snapshotSamples[lagometer.snapshotCount & (LAG_SAMPLES - 1)] = snap->ping;
-    lagometer.snapshotFlags[lagometer.snapshotCount & (LAG_SAMPLES - 1)]   = snap->snapFlags;
-    lagometer.snapshotCount++;
-}
-
 /*
 ==============
 CG_DrawDisconnect
@@ -174,10 +118,7 @@ CG_DrawDisconnect
 */
 void CG_DrawDisconnect(void)
 {
-    float     x, y;
-    float     w, h;
     int       cmdNum;
-    qhandle_t handle;
     usercmd_t cmd;
 
     // draw the phone jack if we are completely past our buffers
@@ -193,17 +134,9 @@ void CG_DrawDisconnect(void)
         return;
     }
 
-    handle = cgi.R_RegisterShader("gfx/2d/net.tga");
-    w      = cgi.R_GetShaderWidth(handle) * cgs.uiHiResScale[0];
-    h      = cgi.R_GetShaderHeight(handle) * cgs.uiHiResScale[1];
-    x      = ((float)cgs.glconfig.vidWidth - w) * 0.5;
-    y      = (float)cgs.glconfig.vidHeight - h;
-
-    cgi.R_DrawStretchPic(x, y, w, h, 0, 0, 1, 1, handle);
+    // Changed: the client's, in the HUD's style
+    cgi.UI_DrawStatusIcon(UI_ICON_NOSNAPSHOTS, qfalse);
 }
-
-#define MAX_LAGOMETER_PING  900
-#define MAX_LAGOMETER_RANGE 300
 
 /*
 ==============
@@ -212,137 +145,25 @@ CG_DrawLagometer
 */
 void CG_DrawLagometer(void)
 {
-    int   a, i;
-    float v;
-    float ax, ay, aw, ah, mid, range;
-    int   color;
-    float vscale;
-
-    if (!cg_lagometer->integer) {
-        CG_DrawDisconnect();
-        return;
+    // Changed: the client's (Project: Omaha's netgraph in the HUD's style):
+    // 1 the graph, 2 compact
+    if (cg_lagometer->integer) {
+        cgi.UI_DrawLagometer(cg_lagometer->integer);
     }
-
-    //
-    // draw the graph
-    //
-    ax = 272.0;
-    ay = 432.0;
-    aw = 96.0;
-    ah = 48.0;
-    CG_AdjustFrom640(&ax, &ay, &aw, &ah);
-
-    cgi.R_SetColor(NULL);
-    cgi.R_DrawStretchPic(ax, ay, aw, ah, 0, 0, 1, 1, cgs.media.lagometerShader);
-
-    color = -1;
-    range = ah / 3;
-    mid   = ay + range;
-
-    vscale = range / MAX_LAGOMETER_RANGE;
-
-    // draw the frame interpoalte / extrapolate graph
-    for (a = 0; a < aw; a++) {
-        i = (lagometer.frameCount - 1 - a) & (LAG_SAMPLES - 1);
-        v = lagometer.frameSamples[i];
-        v *= vscale;
-        if (v > 0) {
-            if (color != 1) {
-                color = 1;
-                cgi.R_SetColor(g_color_table[ColorIndex(COLOR_YELLOW)]);
-            }
-            if (v > range) {
-                v = range;
-            }
-            cgi.R_DrawBox(ax + aw - a, mid - v, 1, v);
-        } else if (v < 0) {
-            if (color != 2) {
-                color = 2;
-                cgi.R_SetColor(g_color_table[ColorIndex(COLOR_BLUE)]);
-            }
-            v = -v;
-            if (v > range) {
-                v = range;
-            }
-            cgi.R_DrawBox(ax + aw - a, mid, 1, v);
-        }
-    }
-
-    // draw the snapshot latency / drop graph
-    range  = ah / 2;
-    vscale = range / MAX_LAGOMETER_PING;
-
-    for (a = 0; a < aw; a++) {
-        i = (lagometer.snapshotCount - 1 - a) & (LAG_SAMPLES - 1);
-        v = lagometer.snapshotSamples[i];
-        if (v > 0) {
-            if (lagometer.snapshotFlags[i] & SNAPFLAG_RATE_DELAYED) {
-                if (color != 5) {
-                    color = 5; // YELLOW for rate delay
-                    cgi.R_SetColor(g_color_table[ColorIndex(COLOR_YELLOW)]);
-                }
-            } else {
-                if (color != 3) {
-                    color = 3;
-                    cgi.R_SetColor(g_color_table[ColorIndex(COLOR_GREEN)]);
-                }
-            }
-            v = v * vscale;
-            if (v > range) {
-                v = range;
-            }
-            cgi.R_DrawBox(ax + aw - a, ay + ah - v, 1, v);
-        } else if (v < 0) {
-            if (color != 4) {
-                color = 4; // RED for dropped snapshots
-                cgi.R_SetColor(g_color_table[ColorIndex(COLOR_RED)]);
-            }
-            cgi.R_DrawBox(ax + aw - a, ay + ah - range, 1, range);
-        }
-    }
-
-    cgi.R_SetColor(NULL);
-
     CG_DrawDisconnect();
 }
 
 static void CG_DrawPauseIcon()
 {
-    qhandle_t handle;
-    float     x, y, w, h;
-
-    if (paused->integer) {
-        handle = cgs.media.pausedShader;
-    } else {
-        if (cg.predicted_player_state.pm_flags & PMF_LEVELEXIT) {
-            // blink it
-            if ((cg.time >> 9) & 1) {
-                return;
-            }
-            handle = cgs.media.levelExitShader;
-        } else {
-            return;
-        }
+    if (!paused->integer) {
+        return;
     }
-    w = cgi.R_GetShaderWidth(handle);
-    h = cgi.R_GetShaderHeight(handle);
-    if (cg.snap && cg.snap->ps.blend[3] > 0) {
-        y = cgs.glconfig.vidHeight * 0.45f - h / 2.f;
-    } else {
-        y = cgs.glconfig.vidHeight * 0.75f - h / 2.f;
-    }
-    x = (cgs.glconfig.vidWidth - w) / 2.f;
-
-    cgi.R_SetColor(colorWhite);
-    cgi.R_DrawStretchPic(x, y, w * cgs.uiHiResScale[0], h * cgs.uiHiResScale[1], 0, 0, 1, 1, handle);
+    // Changed: the client's, in the HUD's style (higher over a faded screen)
+    cgi.UI_DrawStatusIcon(UI_ICON_PAUSED, cg.snap && cg.snap->ps.blend[3] > 0 ? qtrue : qfalse);
 }
 
 static void CG_DrawServerLag()
 {
-    float     x, y;
-    float     w, h;
-    qhandle_t handle;
-
     if (cgs.gametype == GT_SINGLE_PLAYER) {
         // Fixed in 2.0
         //  Don't draw server lag in single-player mode
@@ -372,12 +193,8 @@ static void CG_DrawServerLag()
         return;
     }
 
-    handle = cgi.R_RegisterShader("gfx/2d/slowserver");
-    w      = (float)cgi.R_GetShaderWidth(handle) * cgs.uiHiResScale[0] / 4;
-    h      = (float)cgi.R_GetShaderHeight(handle) * cgs.uiHiResScale[1] / 4;
-    x      = ((float)cgs.glconfig.vidWidth - w) / 2;
-    y      = (float)cgs.glconfig.vidHeight - h;
-    cgi.R_DrawStretchPic(x, y, w, h, 0.0, 0.0, 1.0, 1.0, handle);
+    // Changed: the client's, in the HUD's style
+    cgi.UI_DrawStatusIcon(UI_ICON_SLOWSERVER, qfalse);
 }
 
 /*
@@ -393,106 +210,6 @@ void CG_DrawIcons(void)
 
     CG_DrawPauseIcon();
     CG_DrawServerLag();
-}
-
-void CG_DrawOverlayTopBottom(qhandle_t handleTop, qhandle_t handleBottom, float fAlpha)
-{
-    int    iHalfWidth;
-    int    iWidthOffset;
-    vec4_t color;
-
-    color[0] = 1.0;
-    color[1] = 1.0;
-    color[2] = 1.0;
-    color[3] = fAlpha;
-    cgi.R_SetColor(color);
-
-    iHalfWidth   = cgs.glconfig.vidHeight >> 1;
-    iWidthOffset = (cgs.glconfig.vidWidth - cgs.glconfig.vidHeight) >> 1;
-
-    cgi.R_DrawStretchPic(iWidthOffset, 0.0, iHalfWidth, iHalfWidth, 1.0, 0.0, 0.0, 1.0, handleTop);
-    cgi.R_DrawStretchPic(iWidthOffset + iHalfWidth, 0.0, iHalfWidth, iHalfWidth, 0.0, 0.0, 1.0, 1.0, handleTop);
-    cgi.R_DrawStretchPic(iWidthOffset, iHalfWidth, iHalfWidth, iHalfWidth, 1.0, 0.0, 0.0, 1.0, handleBottom);
-    cgi.R_DrawStretchPic(
-        iWidthOffset + iHalfWidth, iHalfWidth, iHalfWidth, iHalfWidth, 0.0, 0.0, 1.0, 1.0, handleBottom
-    );
-
-    color[0] = 0.0;
-    color[1] = 0.0;
-    color[2] = 0.0;
-    cgi.R_SetColor(color);
-
-    cgi.R_DrawStretchPic(0.0, 0.0, iWidthOffset, cgs.glconfig.vidHeight, 0.0, 0.0, 1.0, 1.0, cgs.media.lagometerShader);
-    cgi.R_DrawStretchPic(
-        cgs.glconfig.vidWidth - iWidthOffset,
-        0.0,
-        iWidthOffset,
-        cgs.glconfig.vidHeight,
-        0.0,
-        0.0,
-        1.0,
-        1.0,
-        cgs.media.lagometerShader
-    );
-}
-
-void CG_DrawOverlayMiddle(qhandle_t handle, float fAlpha)
-{
-    int    iHalfWidth;
-    int    iWidthOffset;
-    vec4_t color;
-
-    color[0] = 1.0;
-    color[1] = 1.0;
-    color[2] = 1.0;
-    color[3] = fAlpha;
-    cgi.R_SetColor(color);
-
-    iHalfWidth   = cgs.glconfig.vidHeight >> 1;
-    iWidthOffset = (cgs.glconfig.vidWidth - cgs.glconfig.vidHeight) >> 1;
-
-    cgi.R_DrawStretchPic(iWidthOffset, 0.0, iHalfWidth, iHalfWidth, 0.0, 0.0, 1.0, 1.0, handle);
-    cgi.R_DrawStretchPic(iWidthOffset + iHalfWidth, 0.0, iHalfWidth, iHalfWidth, 1.0, 0.0, 0.0, 1.0, handle);
-    cgi.R_DrawStretchPic(iWidthOffset, iHalfWidth, iHalfWidth, iHalfWidth, 0.0, 1.0, 1.0, 0.0, handle);
-    cgi.R_DrawStretchPic(iWidthOffset + iHalfWidth, iHalfWidth, iHalfWidth, iHalfWidth, 1.0, 1.0, 0.0, 0.0, handle);
-
-    color[0] = 0.0;
-    color[1] = 0.0;
-    color[2] = 0.0;
-    cgi.R_SetColor(color);
-
-    cgi.R_DrawStretchPic(0.0, 0.0, iWidthOffset, cgs.glconfig.vidHeight, 0.0, 0.0, 1.0, 1.0, cgs.media.lagometerShader);
-    cgi.R_DrawStretchPic(
-        cgs.glconfig.vidWidth - iWidthOffset,
-        0.0,
-        iWidthOffset,
-        cgs.glconfig.vidHeight,
-        .0,
-        0.0,
-        1.0,
-        1.0,
-        cgs.media.lagometerShader
-    );
-}
-
-void CG_DrawOverlayFullScreen(qhandle_t handle, float fAlpha)
-{
-    int    iHalfWidth, iHalfHeight;
-    vec4_t color;
-
-    color[0] = 1.0;
-    color[1] = 1.0;
-    color[2] = 1.0;
-    color[3] = fAlpha;
-    cgi.R_SetColor(color);
-
-    iHalfHeight = cgs.glconfig.vidHeight >> 1;
-    iHalfWidth  = cgs.glconfig.vidWidth >> 1;
-
-    cgi.R_DrawStretchPic(0.0, 0.0, iHalfWidth, iHalfHeight, 0.0, 0.0, 1.0, 1.0, handle);
-    cgi.R_DrawStretchPic(iHalfWidth, 0.0, iHalfWidth, iHalfHeight, 1.0, 0.0, 0.0, 1.0, handle);
-    cgi.R_DrawStretchPic(0.0, iHalfHeight, iHalfWidth, iHalfHeight, 0.0, 1.0, 1.0, 0.0, handle);
-    cgi.R_DrawStretchPic(iHalfWidth, iHalfHeight, iHalfWidth, iHalfHeight, 1.0, 1.0, 0.0, 0.0, handle);
 }
 
 // Added in MoH Arena
@@ -617,12 +334,6 @@ void CG_DrawZoomOverlay()
             } else {
                 zoomType = 0;
             }
-        } else if (!cg.snap->ps.stats[STAT_INZOOM] && CG_SpectateFP_InZoom() && CG_SpectateFP_ZoomFov() <= 30) {
-            // Added in MoH Arena: the zoom of the player followed in first-person spectate, in both UIs
-            //  for the server's first-person switch (CG_SpectateFP_Wanted)
-            // Changed in MoH Arena: the scope of what that player holds. The weapon name above is the
-            //  spectator's own, who holds none, so every followed player got the Allied scope.
-            zoomType = CG_SpectateFP_ZoomType();
         } else {
             bDrawOverlay = qfalse;
         }
@@ -644,22 +355,19 @@ void CG_DrawZoomOverlay()
         }
     }
 
-    // Added in MoH Arena: a rifle's scope the player chose in the MoH Arena menu, in place of the game's own
+    if (zoomType == 2) {
+        // stock 1.11 draws nothing for the spy camera (cgamex86.dll
+        // 0x3001f2c4: no case for it)
+        return;
+    }
+
+    // Added in MoH Arena: a rifle's scope the player chose in the MoH Arena menu, in place of the HUD's own
     if (MoHArena_DrawScope(zoomType, fAlpha)) {
         return;
     }
 
-    switch (zoomType) {
-    case 1:
-        CG_DrawOverlayTopBottom(cgs.media.kar98TopOverlayShader, cgs.media.kar98BottomOverlayShader, fAlpha);
-        break;
-    case 3:
-        CG_DrawOverlayFullScreen(cgs.media.binocularsOverlayShader, fAlpha);
-        break;
-    default:
-        CG_DrawOverlayMiddle(cgs.media.zoomOverlayShader, fAlpha);
-        break;
-    }
+    // Changed: drawn by the client (the Competitive HUD's mask and lines)
+    cgi.UI_DrawZoomOverlay(zoomType, fAlpha, &cg.refdef);
 }
 
 void CG_HudDrawShader(int iInfo)
@@ -692,21 +400,27 @@ void CG_RefreshHudDrawElements()
 
 void CG_HudDrawElements()
 {
-    int    i;
-    float  fX, fY;
-    float  fWidth, fHeight;
-    vec2_t virtualScale;
+    static cvar_t *cg_hud_score = cgi.Cvar_Get("cg_hud_score", "1", CVAR_ARCHIVE);
+    int            i;
+    float          fX, fY;
+    float          fWidth, fHeight;
+    vec2_t         virtualScale;
+    qboolean       jail;
 
     if (!cg_huddraw_force->integer && !cg_hud->integer) {
         return;
     }
+    // Added: Liberation's jail (global/lib_dm.scr's 101-105, its lock 105) the
+    // Competitive HUD's top bar shows (the client's cl_uicomp.cpp): not drawn here
+    jail = cgs.gametype == GT_LIBERATION && cg_hud_score->integer
+        && !Q_stricmp(cgi.HudDrawElements[105].shaderName, "textures/hud/lock_icon");
 
     virtualScale[0] = cgs.glconfig.vidWidth / 640.0;
     virtualScale[1] = cgs.glconfig.vidHeight / 480.0;
 
     for (i = 0; i < MAX_HUDDRAW_ELEMENTS; i++) {
         if ((!cgi.HudDrawElements[i].hShader && !cgi.HudDrawElements[i].string[0])
-            || !cgi.HudDrawElements[i].vColor[3]) {
+            || !cgi.HudDrawElements[i].vColor[3] || (jail && i >= 101 && i <= 105)) {
             // skip invisible elements
             continue;
         }
@@ -782,190 +496,289 @@ void CG_HudDrawElements()
 
 void CG_InitializeObjectives()
 {
-    int i;
-
-    cg.ObjectivesAlphaTime    = 0.0;
-    cg.ObjectivesBaseAlpha    = 0.0;
     cg.ObjectivesDesiredAlpha = 0.0;
-    cg.ObjectivesCurrentAlpha = 0.0;
-
-    for (i = 0; i < MAX_OBJECTIVES; i++) {
-        cg.Objectives[i].flags   = 0;
-        cg.Objectives[i].text[0] = 0;
-    }
 }
 
-void CG_DrawObjectives()
+void CG_DrawInstantMessageMenu()
 {
-    float        vColor[4];
-    float        fX, fY;
-    int          iNumObjectives;
-    float        fObjectivesTop;
-    static float fWidth;
-    float        fHeight;
-    int          iNumLines[20];
-    int          iTotalNumLines;
-    int          i;
-    int          iCurrentObjective;
-    float        fTimeDelta;
-    const char  *pszLocalizedText;
-    const char  *pszLine;
+    const bool               ta     = cg_protocol >= PROTOCOL_MOHTA_MIN;
+    const int                g      = cg.iInstaMessageMenu - 1;
+    const char *const *const groups = ta ? pInstantMsgGroupsEng : pInstantMsgGroupsEng_ver6;
 
-    iTotalNumLines = 0;
-    for (i = CS_OBJECTIVES; i < CS_OBJECTIVES + MAX_OBJECTIVES; ++i) {
-        CG_ProcessConfigString(i, qfalse);
-    }
-
-    iCurrentObjective         = atoi(CG_ConfigString(CS_CURRENT_OBJECTIVE));
-    fTimeDelta                = cg.ObjectivesAlphaTime - cg.time;
-    cg.ObjectivesCurrentAlpha = cg.ObjectivesDesiredAlpha;
-    if (fTimeDelta > 0) {
-        cg.ObjectivesCurrentAlpha =
-            (cg.ObjectivesBaseAlpha - cg.ObjectivesDesiredAlpha) * sin(fTimeDelta / (M_PI * 50.f + 2.f))
-            + cg.ObjectivesDesiredAlpha;
-    }
-
-    if (cg.ObjectivesCurrentAlpha < 0.02) {
+    if (!cg.iInstaMessageMenu) {
         return;
     }
 
-    // Added in 2.0
-    //  Get the minimum Y value, it should be below the compass
-    fObjectivesTop = cgi.UI_GetObjectivesTop();
-    iNumObjectives = 0;
-
-    for (i = 0; i < MAX_OBJECTIVES; i++) {
-        if ((cg.Objectives[i].flags == OBJ_FLAG_NONE) || (cg.Objectives[i].flags & OBJ_FLAG_HIDDEN)) {
-            continue;
-        }
-
-        iNumObjectives++;
-        iNumLines[i]     = 0;
-        pszLocalizedText = cgi.LV_ConvertString(cg.Objectives[i].text);
-
-        for (pszLine = strchr(pszLocalizedText, '\n'); pszLine; pszLine = strchr(pszLine + 1, '\n')) {
-            iNumLines[i]++;
-        }
-
-        iTotalNumLines += iNumLines[i];
-    }
-
-    fX        = 25.0;
-    fY        = fObjectivesTop + 5;
-    fWidth    = (float)(iTotalNumLines * 12 + fObjectivesTop + iNumObjectives * 25 + 32) - fY;
-    vColor[2] = 0.2f;
-    vColor[1] = 0.2f;
-    vColor[0] = 0.2f;
-    vColor[3] = cg.ObjectivesCurrentAlpha * 0.75;
-    cgi.R_SetColor(vColor);
-    cgi.R_DrawStretchPic(
-        fX,
-        fY,
-        450.0 * cgs.uiHiResScale[0],
-        fWidth * cgs.uiHiResScale[1],
-        0.0,
-        0.0,
-        1.0,
-        1.0,
-        cgs.media.objectivesBackShader
-    );
-
-    fX        = 30.0;
-    fY        = fObjectivesTop + 10;
-    vColor[0] = 1.0;
-    vColor[1] = 1.0;
-    vColor[2] = 1.0;
-    vColor[3] = cg.ObjectivesCurrentAlpha;
-    cgi.R_SetColor(vColor);
-    cgi.R_DrawString(
-        cgs.media.objectiveFont,
-        cgi.LV_ConvertString("Mission Objectives:"),
-        fX,
-        fY / cgs.uiHiResScale[1],
-        -1,
-        cgs.uiHiResScale
-    );
-    fY = fY + 5.0;
-
-    cgi.R_DrawString(
-        cgs.media.objectiveFont,
-        "_______________________________________________________",
-        fX,
-        fY / cgs.uiHiResScale[1],
-        -1,
-        cgs.uiHiResScale
-    );
-    fHeight = fObjectivesTop + 35 * cgs.uiHiResScale[1];
-
-    for (i = 0; i < MAX_OBJECTIVES; ++i) {
-        qhandle_t hBoxShader;
-
-        if ((cg.Objectives[i].flags == OBJ_FLAG_NONE) || (cg.Objectives[i].flags & OBJ_FLAG_HIDDEN)) {
-            continue;
-        }
-
-        if ((cg.Objectives[i].flags & OBJ_FLAG_CURRENT) != 0) {
-            vColor[0]  = 1.0;
-            vColor[1]  = 1.0;
-            vColor[2]  = 1.0;
-            vColor[3]  = cg.ObjectivesCurrentAlpha;
-            hBoxShader = cgs.media.uncheckedBoxShader;
-        } else if ((cg.Objectives[i].flags & OBJ_FLAG_COMPLETED) != 0) {
-            vColor[0]  = 0.75;
-            vColor[1]  = 0.75;
-            vColor[2]  = 0.75;
-            vColor[3]  = cg.ObjectivesCurrentAlpha;
-            hBoxShader = cgs.media.checkedBoxShader;
-        } else {
-            vColor[0]  = 1.0;
-            vColor[1]  = 1.0;
-            vColor[2]  = 1.0;
-            vColor[3]  = cg.ObjectivesCurrentAlpha;
-            hBoxShader = cgs.media.uncheckedBoxShader;
-        }
-        if (i == iCurrentObjective && !(cg.Objectives[i].flags & OBJ_FLAG_COMPLETED)) {
-            vColor[0] = 1.0;
-            vColor[1] = 1.0;
-            vColor[2] = 0.0;
-            vColor[3] = cg.ObjectivesCurrentAlpha;
-        }
-
-        cgi.R_SetColor(vColor);
-        fX = 55.0;
-        fY = fHeight;
-        cgi.R_DrawString(
-            cgs.media.objectiveFont,
-            cgi.LV_ConvertString(cg.Objectives[i].text),
-            55.0,
-            fY / cgs.uiHiResScale[1],
-            -1,
-            cgs.uiHiResScale
-        );
-
-        fX        = 30.0;
-        fY        = fHeight;
-        vColor[0] = 1.0;
-        vColor[1] = 1.0;
-        vColor[2] = 1.0;
-        vColor[3] = cg.ObjectivesCurrentAlpha;
-        cgi.R_SetColor(vColor);
-        cgi.R_DrawStretchPic(
-            fX * cgs.uiHiResScale[0],
-            fY,
-            16.0 * cgs.uiHiResScale[0],
-            16.0 * cgs.uiHiResScale[1],
-            0.0,
-            0.0,
-            1.0,
-            1.0,
-            hBoxShader
-        );
-
-        fHeight += iNumLines[i] * 12 + 25 * cgs.uiHiResScale[1];
+    // Changed: the client's list (the Competitive HUD's) with the protocol's
+    // groups and lines (1.11's, or 2.0's and later's)
+    if (g < 0) {
+        cgi.UI_DrawInstaMessage(NULL, groups, CG_InstaMessageGroups());
+    } else {
+        cgi.UI_DrawInstaMessage(groups[g], ta ? pInstantMsgEng[g] : pInstantMsgEng_ver6[g], ARRAY_LEN(pInstantMsgEng[0]));
     }
 }
 
-void CG_DrawPlayerTeam()
+// The crosshair: its boxes in whole pixels, laid out again on a resolution change and when a setting changes
+#define CROSSHAIR_PIECES 5  // four arms and the center dot
+#define CROSSHAIR_BOXES  64 // the pieces and their outline strips as boxes that don't overlap
+
+static struct {
+    vec4_t color, outlineColor;
+    float  boxes[CROSSHAIR_BOXES][4];   // x, y, width, height: the pieces
+    float  outline[CROSSHAIR_BOXES][4]; // the outline, drawn first in its own color
+    int    count, outlineCount;
+    int    settings; // the settings' modification counts added up, as laid out
+} crosshairLayout;
+
+static cvar_t **const crosshairSettings[] = {
+    &cg_crosshair_length, &cg_crosshair_gap, &cg_crosshair_thickness, &cg_crosshair_color, &cg_crosshair_alpha,
+    &cg_crosshair_outline, &cg_crosshair_outline_color, &cg_crosshair_outline_alpha, &cg_crosshair_dot, &cg_crosshair_t
+};
+
+// modification counts only grow: their sum changes whenever a setting does
+static int CG_CrosshairSettings(void)
+{
+    int i, sum = 0;
+
+    for (i = 0; i < (int)ARRAY_LEN(crosshairSettings); i++) {
+        sum += (*crosshairSettings[i])->modificationCount;
+    }
+    return sum;
+}
+
+// a size in pixels at 1080 lines in whole pixels at this height, as CS2 rescales its sizes: rounded half away from
+// zero, and at least 1 if above 0 (0 below 0 and for NaN: a negative gap draws as 0, as on CS2's static cross)
+static int CG_CrosshairPixels(float value)
+{
+    if (!(value > 0.0f)) {
+        return 0;
+    }
+    return Q_max((int)(Q_min(value, 4096.0f) * cgs.glconfig.vidHeight / 1080.0f + 0.5f), 1);
+}
+
+static void CG_CrosshairColor(const cvar_t *hex, unsigned int fallback, const cvar_t *alpha, vec4_t color)
+{
+    unsigned int rgb = Com_HexColor(hex->string, fallback);
+
+    VectorSet4(
+        color,
+        (rgb >> 16) / 255.0f,
+        ((rgb >> 8) & 0xFF) / 255.0f,
+        (rgb & 0xFF) / 255.0f,
+        Q_min(Q_max(alpha->integer, 0), 255) / 255.0f
+    );
+}
+
+// the spans of the boxes (x, y, width, height) across the band y0 to y1, sorted and joined where they touch: how many
+static int CG_CrosshairSpans(int (*boxes)[4], int n, int y0, int y1, int (*spans)[2])
+{
+    int ns = 0, m = 0, i, j, x0, x1;
+
+    for (i = 0; i < n; i++) {
+        if (boxes[i][1] <= y0 && boxes[i][1] + boxes[i][3] >= y1 && boxes[i][2] > 0) {
+            for (x0 = boxes[i][0], x1 = x0 + boxes[i][2], j = ns++; j > 0 && spans[j - 1][0] > x0; j--) {
+                spans[j][0] = spans[j - 1][0];
+                spans[j][1] = spans[j - 1][1];
+            }
+            spans[j][0] = x0;
+            spans[j][1] = x1;
+        }
+    }
+    for (i = 0; i < ns; i++) {
+        if (m && spans[i][0] <= spans[m - 1][1]) {
+            spans[m - 1][1] = Q_max(spans[m - 1][1], spans[i][1]);
+        } else {
+            spans[m][0] = spans[i][0];
+            spans[m][1] = spans[i][1];
+            m++;
+        }
+    }
+    return m;
+}
+
+// the span x0 to x1 across the band y0 to y1 as a box: a box of the bands above going on down when just as wide, else
+// a new one if it fits in max. How many boxes there are
+static int CG_CrosshairBox(float (*out)[4], int count, int above, int max, int x0, int x1, int y0, int y1)
+{
+    int i;
+
+    for (i = 0; i < above; i++) {
+        if (out[i][0] == x0 && out[i][2] == x1 - x0 && out[i][1] + out[i][3] == y0) {
+            out[i][3] += y1 - y0;
+            return count;
+        }
+    }
+    if (count < max) {
+        VectorSet4(out[count], x0, y0, x1 - x0, y1 - y0);
+        count++;
+    }
+    return count;
+}
+
+// the pixels of n boxes less those of nm others (x, y, width, height), as boxes that don't overlap (at most max):
+// in each band between the boxes' top and bottom edges, the first boxes' spans less the others'. CS2 draws each pixel
+// once where pieces (or outline strips) meet, and the outline nowhere under a piece
+static int CG_CrosshairUnion(int (*in)[4], int n, int (*minus)[4], int nm, float (*out)[4], int max)
+{
+    int edges[CROSSHAIR_PIECES * 10], spans[CROSSHAIR_PIECES * 4][2], cut[CROSSHAIR_PIECES][2];
+    int ne = 0, count = 0, i, j, k, e, ns, nc, x0, x1;
+
+    for (i = 0; i < n + nm; i++) {
+        const int *b = i < n ? in[i] : minus[i - n];
+
+        edges[ne++] = b[1];
+        edges[ne++] = b[1] + b[3];
+    }
+    for (i = 1; i < ne; i++) {
+        for (e = edges[i], j = i; j > 0 && edges[j - 1] > e; j--) {
+            edges[j] = edges[j - 1];
+        }
+        edges[j] = e;
+    }
+
+    for (k = 0; k + 1 < ne; k++) {
+        const int y0 = edges[k], y1 = edges[k + 1], above = count;
+
+        if (y0 == y1) {
+            continue;
+        }
+        ns = CG_CrosshairSpans(in, n, y0, y1, spans);
+        nc = CG_CrosshairSpans(minus, nm, y0, y1, cut);
+        for (i = 0; i < ns; i++) {
+            // the span up to each cut, then on from its end
+            for (x0 = spans[i][0], j = 0; j <= nc && x0 < spans[i][1]; j++) {
+                x1 = j < nc ? Q_min(Q_max(cut[j][0], x0), spans[i][1]) : spans[i][1];
+                if (x1 > x0) {
+                    count = CG_CrosshairBox(out, count, above, max, x0, x1, y0, y1);
+                }
+                if (j < nc) {
+                    x0 = Q_max(x0, cut[j][1]);
+                }
+            }
+        }
+    }
+    return count;
+}
+
+/*
+====================
+CG_UpdateCrosshair
+
+As CS2 draws its static cross, the sizes pixels at 1080 lines scaled with the screen's height (CG_CrosshairPixels).
+Around the screen's middle pixel (width / 2, height / 2), a line t pixels thick has (t + 1) / 2 of them before it.
+The gap counts from that pixel: the left arm ends gap pixels before it, the right arm starts gap pixels after it,
+a pixel sooner when t is odd (the same for the top and bottom); at gap 0 the arms meet. Length 0 draws no arms, the
+dot is the middle t by t, cg_crosshair_t has no top arm. The outline is always one pixel, round every piece (1) or
+above and left of it only (2, CS2's half outline), and nowhere under a piece. By default CS2's default crosshair
+without its outline, white: arms two pixels thick and eight long, a gap of four. Out-of-range settings are clamped
+here, never rewritten: crosshair_export gives back the code they were imported from
+====================
+*/
+void CG_UpdateCrosshair(void)
+{
+    int pieces[CROSSHAIR_PIECES][4], strips[CROSSHAIR_PIECES * 4][4];
+    int length, thickness, gap, before, odd, x, y, n, ns, mode, i;
+
+    length    = CG_CrosshairPixels(cg_crosshair_length->value);
+    thickness = CG_CrosshairPixels(cg_crosshair_thickness->value);
+    gap       = CG_CrosshairPixels(cg_crosshair_gap->value);
+    before    = (thickness + 1) / 2;
+    odd       = thickness & 1;
+    x         = cgs.glconfig.vidWidth / 2;
+    y         = cgs.glconfig.vidHeight / 2;
+
+    CG_CrosshairColor(cg_crosshair_color, 0xFFFFFF, cg_crosshair_alpha, crosshairLayout.color);
+    CG_CrosshairColor(cg_crosshair_outline_color, 0x000000, cg_crosshair_outline_alpha, crosshairLayout.outlineColor);
+
+    n = 0;
+    if (thickness && length) {
+        VectorSet4(pieces[n], x - gap - length, y - before, length, thickness);
+        n++;
+        VectorSet4(pieces[n], x + gap - odd, y - before, length, thickness);
+        n++;
+        VectorSet4(pieces[n], x - before, y + gap - odd, thickness, length);
+        n++;
+        if (!cg_crosshair_t->integer) {
+            VectorSet4(pieces[n], x - before, y - gap - length, thickness, length);
+            n++;
+        }
+    }
+    if (thickness && cg_crosshair_dot->integer) {
+        VectorSet4(pieces[n], x - before, y - before, thickness, thickness);
+        n++;
+    }
+
+    mode = Q_min(Q_max(cg_crosshair_outline->integer, 0), 2);
+    for (ns = 0, i = 0; mode && i < n; i++) {
+        const int *p = pieces[i];
+
+        // above (over the corners) and left; full: below and right too
+        VectorSet4(strips[ns], p[0] - 1, p[1] - 1, p[2] + (mode == 1 ? 2 : 1), 1);
+        ns++;
+        VectorSet4(strips[ns], p[0] - 1, p[1], 1, p[3]);
+        ns++;
+        if (mode == 1) {
+            VectorSet4(strips[ns], p[0] - 1, p[1] + p[3], p[2] + 2, 1);
+            ns++;
+            VectorSet4(strips[ns], p[0] + p[2], p[1], 1, p[3]);
+            ns++;
+        }
+    }
+
+    crosshairLayout.count        = CG_CrosshairUnion(pieces, n, NULL, 0, crosshairLayout.boxes, CROSSHAIR_BOXES);
+    crosshairLayout.outlineCount = CG_CrosshairUnion(strips, ns, pieces, n, crosshairLayout.outline, CROSSHAIR_BOXES);
+    crosshairLayout.settings     = CG_CrosshairSettings();
+}
+
+// Added: the crosshair's middle in screen pixels (the hitmarker's, cg_hitmarker.c): the corner the screen's middle
+// pixel starts at, half a pixel up and left when the lines are an odd number of pixels thick (CG_UpdateCrosshair)
+void CG_CrosshairMiddle(float *x, float *y)
+{
+    const float odd = (float)(CG_CrosshairPixels(cg_crosshair_thickness->value) & 1);
+
+    *x = cgs.glconfig.vidWidth / 2 - odd * 0.5f;
+    *y = cgs.glconfig.vidHeight / 2 - odd * 0.5f;
+}
+
+void CG_DrawCrosshair()
+{
+    if (!cg_hud->integer || !ui_crosshair->integer || !cg.snap) {
+        return;
+    }
+
+    // where the stock image was drawn, without its friend check (the teammate image is in Spearhead and
+    // Breakthrough only), leaving the 2D color white as it did
+    if ((cg.snap->ps.pm_flags & (PMF_NO_HUD | PMF_INTERMISSION)) || !cg.snap->ps.stats[STAT_CROSSHAIR]) {
+        return;
+    }
+
+    if (CG_CrosshairSettings() != crosshairLayout.settings) {
+        CG_UpdateCrosshair();
+    }
+
+    cgi.R_SetColor(NULL);
+    if (crosshairLayout.outlineCount) {
+        cgi.R_DrawBoxes(crosshairLayout.outline, crosshairLayout.outlineCount, crosshairLayout.outlineColor);
+    }
+    if (crosshairLayout.count) {
+        cgi.R_DrawBoxes(crosshairLayout.boxes, crosshairLayout.count, crosshairLayout.color);
+    }
+}
+
+/*
+==============
+Added back in MoH Arena (upstream removed them in 7b4eb6b0): the stock HUD's
+pieces the cgame drew, for ui_legacy 1 (CG_LegacyUI; the client's stock HUD,
+cl_ui.cpp UI_LegacyHud) in place of the Competitive HUD's menus: the team's
+icon, the player aimed at, the attacker, the time message (the stock
+hud_timelimit's ui_timemessage), the stopwatch and the fuses (the stock
+hud_stopwatch, hud_fuse and hud_fuse_wet), the spectator's keys and the vote,
+in the stock font (attackerFont, facfont-20). Changed: the stopwatch hides
+under the objectives on their wanted alpha (upstream removed
+ObjectivesCurrentAlpha)
+==============
+*/
+static void CG_DrawPlayerTeam()
 {
     qhandle_t handle;
     if (!cg_hud->integer) {
@@ -999,7 +812,7 @@ void CG_DrawPlayerTeam()
     }
 }
 
-void CG_DrawPlayerEntInfo()
+static void CG_DrawPlayerEntInfo()
 {
     int         iClientNum;
     const char *pszClientInfo;
@@ -1061,7 +874,7 @@ void CG_DrawPlayerEntInfo()
     );
 }
 
-void CG_UpdateAttackerDisplay()
+static void CG_UpdateAttackerDisplay()
 {
     int         iClientNum;
     const char *pszClientInfo;
@@ -1134,7 +947,7 @@ void CG_UpdateAttackerDisplay()
     );
 }
 
-void CG_UpdateCountdown()
+static void CG_UpdateCountdown()
 {
     const char *message = "";
 
@@ -1162,25 +975,11 @@ void CG_UpdateCountdown()
         message = "Waiting For Players";
     }
 
+    // (Changed in MoH Arena: the cvar made here, upstream removed the cgame's ui_timemessage)
+    static cvar_t *ui_timemessage = cgi.Cvar_Get("ui_timemessage", "", 0);
+
     if (strcmp(ui_timemessage->string, message)) {
         cgi.Cvar_Set("ui_timemessage", message);
-    }
-
-    // Changed in MoH Arena: the seconds for the modern HUD are worked out and written in the modern UI only
-    if (CG_ModernUI()) {
-        char secondsBuf[32];
-
-        secondsBuf[0] = '\0';
-        if (cg.matchStartTime != -1 && cgs.gametype != GT_LIBERATION) {
-            int iSecondsLeft = (cgs.matchEndTime - cg.time) / 1000;
-
-            if (iSecondsLeft >= 0) {
-                /* Added in Omaha: total seconds left for modern HUD binds. */
-                Com_sprintf(secondsBuf, sizeof(secondsBuf), "%d", iSecondsLeft);
-            }
-        }
-        /* Added in Omaha: scalar seconds provider (empty when no active countdown). */
-        CG_HudSetCached("ui_om_hud_time_seconds", secondsBuf);
     }
 }
 
@@ -1191,16 +990,12 @@ static void CG_RemoveStopwatch()
     cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_fuse_wet\n");
 }
 
-void CG_DrawStopwatch()
+static void CG_DrawStopwatch()
 {
     int iFraction;
 
     if (!cg_hud->integer) {
         CG_RemoveStopwatch();
-        return;
-    }
-
-    if (CG_UseModernHudPack()) {
         return;
     }
 
@@ -1219,7 +1014,7 @@ void CG_DrawStopwatch()
         return;
     }
 
-    if (cg.ObjectivesCurrentAlpha >= 0.02) {
+    if (cg.ObjectivesDesiredAlpha > 0.0f) {
         CG_RemoveStopwatch();
         return;
     }
@@ -1251,37 +1046,7 @@ void CG_DrawStopwatch()
     }
 }
 
-void CG_DrawInstantMessageMenu()
-{
-    float     w, h;
-    float     x, y;
-    qhandle_t handle;
-
-    if (CG_UseModernHudPack()) {
-        return;
-    }
-
-    if (!cg.iInstaMessageMenu) {
-        return;
-    }
-
-    if (cg.iInstaMessageMenu > 0) {
-        handle = cgi.R_RegisterShader(va("textures/hud/instamsg_group_%c", cg.iInstaMessageMenu + 96));
-    } else {
-        handle = cgi.R_RegisterShader("textures/hud/instamsg_main");
-    }
-
-    w = cgi.R_GetShaderWidth(handle);
-    h = cgi.R_GetShaderHeight(handle);
-    x = 8.0;
-    y = ((float)cgs.glconfig.vidHeight - h) * 0.5;
-    cgi.R_SetColor(0);
-    cgi.R_DrawStretchPic(
-        x * cgs.uiHiResScale[0], y, w * cgs.uiHiResScale[0], h * cgs.uiHiResScale[1], 0.0, 0.0, 1.0, 1.0, handle
-    );
-}
-
-void CG_DrawSpectatorView_ver_15()
+static void CG_DrawSpectatorView_ver_15()
 {
     const char *pszString;
     int         iKey1, iKey2;
@@ -1413,7 +1178,7 @@ void CG_DrawSpectatorView_ver_15()
     }
 }
 
-void CG_DrawSpectatorView_ver_6()
+static void CG_DrawSpectatorView_ver_6()
 {
     const char *pszString;
     int         iKey1, iKey2;
@@ -1469,7 +1234,7 @@ void CG_DrawSpectatorView_ver_6()
     }
 }
 
-void CG_DrawSpectatorView()
+static void CG_DrawSpectatorView()
 {
     if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
         CG_DrawSpectatorView_ver_15();
@@ -1478,103 +1243,7 @@ void CG_DrawSpectatorView()
     }
 }
 
-void CG_DrawCrosshair()
-{
-    centity_t *friendEnt;
-    qhandle_t  shader;
-    vec3_t     forward;
-    vec3_t     end;
-    vec3_t     mins, maxs;
-    trace_t    trace;
-    float      x, y;
-    float      width, height;
-
-    shader = (qhandle_t)0;
-
-    if (!cg_hud->integer || !ui_crosshair->integer) {
-        return;
-    }
-
-    if (!cg.snap) {
-        return;
-    }
-
-    if ((cg.snap->ps.pm_flags & PMF_NO_HUD) || (cg.snap->ps.pm_flags & PMF_INTERMISSION)) {
-        return;
-    }
-
-    if (!cg.snap->ps.stats[STAT_CROSSHAIR]
-        && (!cg.snap->ps.stats[STAT_INZOOM] || cg.snap->ps.stats[STAT_INZOOM] > 30)) {
-        return;
-    }
-
-    // Fixed in OPM: R_RegisterShaderNoMip
-    //  Use R_RegisterShaderNoMip, as it's UI stuff
-
-    if (cgs.gametype != GT_FFA) {
-        AngleVectorsLeft(cg.refdefViewAngles, forward, NULL, NULL);
-
-        VectorMA(cg.refdef.vieworg, 8192, forward, end);
-        VectorClear(mins);
-        VectorClear(maxs);
-
-        CG_Trace(&trace, cg.refdef.vieworg, mins, maxs, end, 9999, MASK_SOLID, qfalse, qtrue, "CG_DrawCrosshair");
-
-        // ENTITYNUM_WORLD check added in OPM
-        if ((trace.entityNum != ENTITYNUM_NONE && trace.entityNum != ENTITYNUM_WORLD)
-            && trace.entityNum != cg.snap->ps.clientNum) {
-            int myFlags;
-
-            friendEnt = &cg_entities[trace.entityNum];
-            if (cgs.gametype != GT_SINGLE_PLAYER) {
-                myFlags = cg_entities[cg.snap->ps.clientNum].currentState.eFlags & EF_ANY_TEAM;
-            } else {
-                // the player will always be considered as an allied
-                // in single-player
-                myFlags = EF_ALLIES;
-            }
-
-            if (((myFlags & EF_ALLIES) && (friendEnt->currentState.eFlags & EF_ALLIES))
-                || ((myFlags & EF_AXIS) && (friendEnt->currentState.eFlags & EF_AXIS))) {
-                // friend
-                if (cg.snap->ps.stats[STAT_CROSSHAIR]) {
-                    shader = cgi.R_RegisterShaderNoMip(cg_crosshair_friend->string);
-                    if (!shader) {
-                        // Fixed in OPM
-                        //  Fallback to normal crosshair texture if it doesn't exist
-                        shader = cgi.R_RegisterShaderNoMip(cg_crosshair->string);
-                    }
-                }
-            } else {
-                // enemy
-                if (cg.snap->ps.stats[STAT_CROSSHAIR]) {
-                    shader = cgi.R_RegisterShaderNoMip(cg_crosshair->string);
-                }
-            }
-        } else {
-            if (cg.snap->ps.stats[STAT_CROSSHAIR]) {
-                shader = cgi.R_RegisterShaderNoMip(cg_crosshair->string);
-            }
-        }
-    } else {
-        // FFA
-        if (cg.snap->ps.stats[STAT_CROSSHAIR]) {
-            shader = cgi.R_RegisterShaderNoMip(cg_crosshair->string);
-        }
-    }
-
-    if (shader) {
-        width  = cgi.R_GetShaderWidth(shader) * cgs.uiHiResScale[0];
-        height = cgi.R_GetShaderHeight(shader) * cgs.uiHiResScale[1];
-        x      = (cgs.glconfig.vidWidth - width) * 0.5f;
-        y      = (cgs.glconfig.vidHeight - height) * 0.5f;
-
-        cgi.R_SetColor(NULL);
-        cgi.R_DrawStretchPic(x, y, width, height, 0, 0, 1, 1, shader);
-    }
-}
-
-void CG_DrawVote()
+static void CG_DrawVote()
 {
     const char *text;
     int         seconds;
@@ -1653,514 +1322,49 @@ void CG_DrawVote()
 
 /*
 ==============
-CG_ModernUI
-
-Added in MoH Arena: qtrue when the game was started with the modern UI.
-==============
-*/
-qboolean CG_ModernUI(void)
-{
-    return ui_legacy && !ui_legacy->integer;
-}
-
-/*
-==============
-CG_UseModernHudPack
-==============
-*/
-qboolean CG_UseModernHudPack(void)
-{
-    if (!CG_ModernUI()) {
-        return qfalse;
-    }
-    if (ui_om_hud && ui_om_hud->string[0] && !Q_stricmp(ui_om_hud->string, "legacy")) {
-        return qfalse;
-    }
-    return qtrue;
-}
-
-static void CG_SyncModernObjectives(void)
-{
-    int i;
-    int iCurrentObjective;
-
-    if (!cgi.UIR_Objectives_Clear || !cgi.UIR_Objectives_AddRow || !cgi.UIR_Objectives_NotifyChanged) {
-        return;
-    }
-
-    for (i = CS_OBJECTIVES; i < CS_OBJECTIVES + MAX_OBJECTIVES; ++i) {
-        CG_ProcessConfigString(i, qfalse);
-    }
-
-    iCurrentObjective = atoi(CG_ConfigString(CS_CURRENT_OBJECTIVE));
-    cgi.UIR_Objectives_Clear();
-    if (cgi.UIR_Objectives_SetAlpha) {
-        cgi.UIR_Objectives_SetAlpha(cg.ObjectivesCurrentAlpha);
-    }
-
-    for (i = 0; i < MAX_OBJECTIVES; ++i) {
-        uir_objective_row_t row;
-
-        if ((cg.Objectives[i].flags == OBJ_FLAG_NONE) || (cg.Objectives[i].flags & OBJ_FLAG_HIDDEN)) {
-            continue;
-        }
-
-        std::memset(&row, 0, sizeof(row));
-        Q_strncpyz(row.text, cg.Objectives[i].text, sizeof(row.text));
-        row.hidden = 0;
-        row.completed = (cg.Objectives[i].flags & OBJ_FLAG_COMPLETED) ? 1 : 0;
-        row.current = (cg.Objectives[i].flags & OBJ_FLAG_CURRENT) ? 1 : 0;
-        row.highlight = (i == iCurrentObjective && !(cg.Objectives[i].flags & OBJ_FLAG_COMPLETED)) ? 1 : 0;
-        cgi.UIR_Objectives_AddRow(&row);
-    }
-
-    cgi.UIR_Objectives_NotifyChanged();
-}
-
-/* Added in Omaha: Phase 4.5 — skip unchanged ui_om_hud_* Cvar_Set traffic. */
-#define CG_HUD_PUSH_CACHE_SLOTS 64
-
-typedef struct {
-    const char *name;
-    char        value[256];
-    qboolean    valid;
-} cgHudPushSlot_t;
-
-static cgHudPushSlot_t s_hudPushCache[CG_HUD_PUSH_CACHE_SLOTS];
-static int             s_hudPushCacheLastEnabled = -1;
-
-void CG_HudPushCacheReset(void)
-{
-    memset(s_hudPushCache, 0, sizeof(s_hudPushCache));
-    s_hudPushCacheLastEnabled = -1;
-}
-
-static unsigned CG_HudPushNameHash(const char *name)
-{
-    unsigned hash = 2166136261u;
-    for (; name && *name; ++name) {
-        hash ^= (unsigned char)*name;
-        hash *= 16777619u;
-    }
-    return hash;
-}
-
-static cgHudPushSlot_t *CG_HudPushFindSlot(const char *name, qboolean create)
-{
-    unsigned     hash;
-    unsigned     i;
-    unsigned     n;
-
-    if (!name) {
-        return NULL;
-    }
-    hash = CG_HudPushNameHash(name);
-    for (n = 0; n < CG_HUD_PUSH_CACHE_SLOTS; ++n) {
-        i = (hash + n) % CG_HUD_PUSH_CACHE_SLOTS;
-        if (!s_hudPushCache[i].valid) {
-            if (!create) {
-                return NULL;
-            }
-            s_hudPushCache[i].name    = name;
-            s_hudPushCache[i].valid   = qtrue;
-            s_hudPushCache[i].value[0] = '\0';
-            return &s_hudPushCache[i];
-        }
-        /* Prefer pointer identity (call sites use string literals). */
-        if (s_hudPushCache[i].name == name || !strcmp(s_hudPushCache[i].name, name)) {
-            return &s_hudPushCache[i];
-        }
-    }
-    return NULL;
-}
-
-void CG_HudSetCached(const char *name, const char *value)
-{
-    cgHudPushSlot_t *slot;
-
-    if (!name) {
-        return;
-    }
-    if (!value) {
-        value = "";
-    }
-    if (!cg_hud_push_cache) {
-        cgi.Cvar_Set(name, value);
-        return;
-    }
-    if (s_hudPushCacheLastEnabled != cg_hud_push_cache->integer) {
-        CG_HudPushCacheReset();
-        s_hudPushCacheLastEnabled = cg_hud_push_cache->integer;
-    }
-    if (!cg_hud_push_cache->integer) {
-        cgi.Cvar_Set(name, value);
-        return;
-    }
-    slot = CG_HudPushFindSlot(name, qtrue);
-    if (slot && slot->valid && !strcmp(slot->value, value)) {
-        return;
-    }
-    cgi.Cvar_Set(name, value);
-    if (slot) {
-        Q_strncpyz(slot->value, value, sizeof(slot->value));
-    }
-}
-
-void CG_SyncModernHudCvars(void)
-{
-    char        buf[512];
-    const char *message;
-    int         seconds;
-    int         iFraction;
-    int         percentYes;
-    int         percentNo;
-    int         percentUndecided;
-
-    // Added in MoH Arena: there is nothing to publish without a modern HUD
-    if (!CG_UseModernHudPack()) {
-        return;
-    }
-
-    CG_UpdateCountdown();
-    CG_SyncModernObjectives();
-
-    if (cgs.voteTime) {
-        seconds = (30000 - (cg.time - cgs.voteTime)) / 1000 + 1;
-        if (seconds < 0) {
-            seconds = 0;
-        }
-        Com_sprintf(
-            buf,
-            sizeof(buf),
-            "%s: %s",
-            cgi.LV_ConvertString("Vote Running"),
-            cgs.voteString[0] ? cgs.voteString : ""
-        );
-        CG_HudSetCached("ui_om_hud_vote_text", buf);
-        Com_sprintf(buf, sizeof(buf), "%d", seconds);
-        CG_HudSetCached("ui_om_hud_vote_seconds", buf);
-
-        percentYes =
-            cgs.numVotesYes * 100 / (cgs.numUndecidedVotes + cgs.numVotesNo + cgs.numVotesYes);
-        percentNo = cgs.numVotesNo * 100 / (cgs.numUndecidedVotes + cgs.numVotesNo + cgs.numVotesYes);
-        percentUndecided =
-            cgs.numUndecidedVotes * 100 / (cgs.numUndecidedVotes + cgs.numVotesNo + cgs.numVotesYes);
-        Com_sprintf(
-            buf,
-            sizeof(buf),
-            "%s: %isec  %s: %i%%  %s: %i%%  %s: %i%%",
-            cgi.LV_ConvertString("Time"),
-            seconds,
-            cgi.LV_ConvertString("Yes"),
-            percentYes,
-            cgi.LV_ConvertString("No"),
-            percentNo,
-            cgi.LV_ConvertString("Undecided"),
-            percentUndecided
-        );
-        CG_HudSetCached("ui_om_hud_vote_stats", buf);
-
-        if (cg.snap && !cg.snap->ps.voted) {
-            CG_HudSetCached("ui_om_hud_vote_prompt", cgi.LV_ConvertString("Vote now, it's your patriotic duty!"));
-            CG_HudSetCached("ui_om_hud_vote_keys",
-                cgi.LV_ConvertString(va("Press %s to vote yes, and %s to vote no.", "F1", "F2"))
-            );
-        } else {
-            CG_HudSetCached("ui_om_hud_vote_prompt", "");
-            CG_HudSetCached("ui_om_hud_vote_keys", "");
-        }
-    } else {
-        CG_HudSetCached("ui_om_hud_vote_text", "");
-        CG_HudSetCached("ui_om_hud_vote_seconds", "0");
-        CG_HudSetCached("ui_om_hud_vote_stats", "");
-        CG_HudSetCached("ui_om_hud_vote_prompt", "");
-        CG_HudSetCached("ui_om_hud_vote_keys", "");
-    }
-
-    message = ui_timemessage ? ui_timemessage->string : "";
-    CG_HudSetCached("ui_om_hud_time_message", message ? message : "");
-
-    if (cg.snap && cg.snap->ps.stats[STAT_INFOCLIENT] >= 0) {
-        const int         iClientNum = cg.snap->ps.stats[STAT_INFOCLIENT];
-        const char       *pszClientInfo = CG_ConfigString(iClientNum + CS_PLAYERS);
-        const char       *pszName = Info_ValueForKey(pszClientInfo, "name");
-        qboolean          friendly = qfalse;
-
-        CG_HudSetCached("ui_om_hud_info_name", pszName ? pszName : "");
-        Com_sprintf(buf, sizeof(buf), "%d", cg.snap->ps.stats[STAT_INFOCLIENT_HEALTH]);
-        CG_HudSetCached("ui_om_hud_info_health", buf);
-        Com_sprintf(buf, sizeof(buf), "%d", cg.clientinfo[iClientNum].team);
-        CG_HudSetCached("ui_om_hud_info_team", buf);
-        if (cgs.gametype > GT_FFA && cg.snap->ps.stats[STAT_TEAM] > 0 &&
-            cg.clientinfo[iClientNum].team == cg.snap->ps.stats[STAT_TEAM]) {
-            friendly = qtrue;
-        }
-        CG_HudSetCached("ui_om_hud_info_friendly", friendly ? "1" : "0");
-    } else {
-        CG_HudSetCached("ui_om_hud_info_name", "");
-        CG_HudSetCached("ui_om_hud_info_health", "0");
-        CG_HudSetCached("ui_om_hud_info_team", "0");
-        CG_HudSetCached("ui_om_hud_info_friendly", "0");
-    }
-
-    if (cg.snap && cg.snap->ps.stats[STAT_ATTACKERCLIENT] >= 0) {
-        const int   iClientNum = cg.snap->ps.stats[STAT_ATTACKERCLIENT];
-        const char *pszClientInfo = CG_ConfigString(CS_PLAYERS + iClientNum);
-        const char *pszName = Info_ValueForKey(pszClientInfo, "name");
-        qboolean    friendly = qfalse;
-
-        CG_HudSetCached("ui_om_hud_attacker_name", pszName ? pszName : "");
-        Com_sprintf(buf, sizeof(buf), "%d", cg.clientinfo[iClientNum].team);
-        CG_HudSetCached("ui_om_hud_attacker_team", buf);
-        if (cgs.gametype > GT_FFA && cg.snap->ps.stats[STAT_TEAM] > 0 &&
-            cg.clientinfo[iClientNum].team == cg.snap->ps.stats[STAT_TEAM]) {
-            friendly = qtrue;
-        }
-        CG_HudSetCached("ui_om_hud_attacker_friendly", friendly ? "1" : "0");
-    } else {
-        CG_HudSetCached("ui_om_hud_attacker_name", "");
-        CG_HudSetCached("ui_om_hud_attacker_team", "0");
-        CG_HudSetCached("ui_om_hud_attacker_friendly", "0");
-    }
-
-    if (cg.snap && (cg.predicted_player_state.pm_flags & PMF_SPECTATING)) {
-        int  iKey1, iKey2;
-        const char *pszString;
-
-        /* Added in Omaha: "Following name" above spectator prompts while chase-cam. */
-        if ((cg.predicted_player_state.pm_flags & PMF_CAMERA_VIEW)
-            && cg.snap->ps.stats[STAT_INFOCLIENT] >= 0) {
-            const int   iClientNum = cg.snap->ps.stats[STAT_INFOCLIENT];
-            const char *pszName = cg.clientinfo[iClientNum].name;
-
-            Com_sprintf(buf, sizeof(buf), "%s %s", cgi.LV_ConvertString("Following"), pszName ? pszName : "");
-            CG_HudSetCached("ui_om_hud_following_text", buf);
-            /* Added in Omaha: bare name + team token for modern HUD (health cluster). */
-            CG_HudSetCached("ui_om_hud_following_name", pszName ? pszName : "");
-            if (cg.clientinfo[iClientNum].team == TEAM_AXIS) {
-                CG_HudSetCached("ui_om_hud_following_team", "axis");
-            } else if (cg.clientinfo[iClientNum].team == TEAM_ALLIES) {
-                CG_HudSetCached("ui_om_hud_following_team", "allies");
-            } else {
-                CG_HudSetCached("ui_om_hud_following_team", "");
-            }
-        } else {
-            CG_HudSetCached("ui_om_hud_following_text", "");
-            CG_HudSetCached("ui_om_hud_following_name", "");
-            CG_HudSetCached("ui_om_hud_following_team", "");
-        }
-
-        if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
-            if (cg.snap->ps.stats[STAT_TEAM] != TEAM_ALLIES && cg.snap->ps.stats[STAT_TEAM] != TEAM_AXIS) {
-                cgi.Key_GetKeysForCommand("+attackprimary", &iKey1, &iKey2);
-                pszString = cgi.LV_ConvertString(
-                    va("Press Fire(%s) to join the battle!", cgi.Key_KeynumToBindString(iKey1))
-                );
-                CG_HudSetCached("ui_om_hud_spectator_text", pszString);
-            } else if (cg.predicted_player_state.pm_flags & PMF_CAMERA_VIEW) {
-                cgi.Key_GetKeysForCommand("+use", &iKey1, &iKey2);
-                pszString = cgi.LV_ConvertString(
-                    va("Press Use(%s) to enter free spectate mode.", cgi.Key_KeynumToBindString(iKey1))
-                );
-                CG_HudSetCached("ui_om_hud_spectator_text", pszString);
-            } else {
-                cgi.Key_GetKeysForCommand("+use", &iKey1, &iKey2);
-                pszString = cgi.LV_ConvertString(
-                    va("Press Use(%s) to enter player following spectate mode.", cgi.Key_KeynumToBindString(iKey1))
-                );
-                CG_HudSetCached("ui_om_hud_spectator_text", pszString);
-            }
-        } else {
-            cgi.Key_GetKeysForCommand("+use", &iKey1, &iKey2);
-            if (cg.predicted_player_state.pm_flags & PMF_CAMERA_VIEW) {
-                pszString = cgi.LV_ConvertString(
-                    va("Press Use(%s) to follow a different player.", cgi.Key_KeynumToBindString(iKey1))
-                );
-            } else {
-                pszString = cgi.LV_ConvertString(
-                    va("Press Use(%s) to follow a player.", cgi.Key_KeynumToBindString(iKey1))
-                );
-            }
-            CG_HudSetCached("ui_om_hud_spectator_text", pszString);
-        }
-    } else {
-        CG_HudSetCached("ui_om_hud_spectator_text", "");
-        CG_HudSetCached("ui_om_hud_following_text", "");
-        CG_HudSetCached("ui_om_hud_following_name", "");
-        CG_HudSetCached("ui_om_hud_following_team", "");
-    }
-
-    Com_sprintf(buf, sizeof(buf), "%d", cg.iInstaMessageMenu);
-    CG_HudSetCached("ui_om_hud_im_menu", buf);
-    if (cg.iInstaMessageMenu > 0) {
-        Com_sprintf(buf, sizeof(buf), "textures/hud/instamsg_group_%c", cg.iInstaMessageMenu + 96);
-        CG_HudSetCached("ui_om_hud_im_image", buf);
-    } else if (cg.iInstaMessageMenu < 0) {
-        CG_HudSetCached("ui_om_hud_im_image", "textures/hud/instamsg_main");
-    } else {
-        CG_HudSetCached("ui_om_hud_im_image", "");
-    }
-
-    /*
-     * Changed in Omaha: modern HUD shows the SP "PAUSED" banner only for real
-     * pause (paused==1). Menu FakePause (paused==2) must not paint it under the
-     * connected main / dm_pause overlays. Legacy CG_DrawPauseIcon is unchanged.
-     */
-    CG_HudSetCached("ui_om_hud_pause_icon", paused->integer == 1 ? "1" : "0");
-    if (cg.predicted_player_state.pm_flags & PMF_LEVELEXIT) {
-        CG_HudSetCached("ui_om_hud_level_exit_icon", ((cg.time >> 9) & 1) ? "0" : "1");
-    } else {
-        CG_HudSetCached("ui_om_hud_level_exit_icon", "0");
-    }
-
-    /*
-     * Added in Omaha: modern HUD only (ui_om_hud_*). Pad normal stopwatch by 250ms so the
-     * plant bar outlasts retail script wait.0.1 skew vs wall-clock dial end. Leaves
-     * ui_legacy CG_DrawStopwatch / ui_stopwatch untouched.
-     */
-    static const int kOmStopwatchPadMs = 250;
-    iFraction                          = 0;
-    if (cgi.stopWatch->iStartTime && cgi.stopWatch->iStartTime < cgi.stopWatch->iEndTime
-        && cg.ObjectivesCurrentAlpha < 0.02f && (!cg.snap || cg.snap->ps.stats[STAT_HEALTH] > 0)) {
-        if (cgi.stopWatch->eType >= SWT_FUSE_WET) {
-            if (cgi.stopWatch->iEndTime > cg.time) {
-                iFraction = cgi.stopWatch->iEndTime - cgi.stopWatch->iStartTime;
-            }
-        } else if (cgi.stopWatch->iEndTime + kOmStopwatchPadMs > cg.time) {
-            iFraction = cgi.stopWatch->iEndTime + kOmStopwatchPadMs - cg.time;
-        }
-    }
-    Com_sprintf(buf, sizeof(buf), "%d", iFraction);
-    CG_HudSetCached("ui_om_hud_stopwatch_ms", buf);
-    /* Changed in Omaha: clear type when inactive so idle dial cannot linger. */
-    if (iFraction > 0) {
-        Com_sprintf(buf, sizeof(buf), "%d", cgi.stopWatch->eType);
-        CG_HudSetCached("ui_om_hud_stopwatch_type", buf);
-        const int seconds = (iFraction + 999) / 1000;
-        Com_sprintf(buf, sizeof(buf), "%d", seconds);
-        CG_HudSetCached("ui_om_hud_stopwatch_text", buf);
-        /* Added in Omaha: remaining/total for modern plant progress bar (1 → 0). */
-        {
-            const int rawTotalMs = cgi.stopWatch->iEndTime - cgi.stopWatch->iStartTime;
-            const int totalMs =
-                (cgi.stopWatch->eType >= SWT_FUSE_WET) ? rawTotalMs : (rawTotalMs + kOmStopwatchPadMs);
-            float frac = 0.0f;
-            if (totalMs > 0) {
-                if (cgi.stopWatch->eType >= SWT_FUSE_WET) {
-                    frac = 1.0f;
-                } else {
-                    frac = (float)iFraction / (float)totalMs;
-                    if (frac < 0.0f) {
-                        frac = 0.0f;
-                    } else if (frac > 1.0f) {
-                        frac = 1.0f;
-                    }
-                }
-            }
-            Com_sprintf(buf, sizeof(buf), "%.4f", frac);
-            CG_HudSetCached("ui_om_hud_stopwatch_frac", buf);
-        }
-    } else {
-        CG_HudSetCached("ui_om_hud_stopwatch_type", "-1");
-        CG_HudSetCached("ui_om_hud_stopwatch_text", "");
-        CG_HudSetCached("ui_om_hud_stopwatch_frac", "0");
-    }
-
-    /* Changed in Omaha: match retail MP score/fraglimit mutual exclusion (any MP gametype). */
-    if (cgs.gametype && cgs.fraglimit) {
-        Com_sprintf(buf, sizeof(buf), "%s %d", cgi.LV_ConvertString("Frag Limit:"), cgs.fraglimit);
-        CG_HudSetCached("ui_om_hud_frag_limit_text", buf);
-        CG_HudSetCached("ui_om_hud_score_text", "");
-    } else if (cgs.gametype && cg.snap) {
-        CG_HudSetCached("ui_om_hud_frag_limit_text", "");
-        Com_sprintf(
-            buf,
-            sizeof(buf),
-            "%s: %d ( %d )",
-            cgi.LV_ConvertString("Score"),
-            cg.snap->ps.stats[STAT_KILLS],
-            cg.snap->ps.stats[STAT_HIGHEST_SCORE]
-        );
-        CG_HudSetCached("ui_om_hud_score_text", buf);
-    } else {
-        CG_HudSetCached("ui_om_hud_frag_limit_text", "");
-        CG_HudSetCached("ui_om_hud_score_text", "");
-    }
-
-    /*
-     * Added in Omaha: modern HUD Allied|timer|Axis / self|timer|leader strip.
-     * FFA uses STAT_KILLS / STAT_HIGHEST_SCORE. Team modes cache both teams from
-     * scoreboard headers (silent score refresh) and keep own team live from STAT_KILLS.
-     */
-    if (!cgs.gametype || !cg.snap) {
-        CG_HudSetCached("ui_om_hud_allied_score", "");
-        CG_HudSetCached("ui_om_hud_axis_score", "");
-        CG_HudSetCached("ui_om_hud_score_self", "");
-        CG_HudSetCached("ui_om_hud_score_leader", "");
-    } else if (cgs.gametype == GT_FFA) {
-        CG_HudSetCached("ui_om_hud_allied_score", "");
-        CG_HudSetCached("ui_om_hud_axis_score", "");
-        Com_sprintf(buf, sizeof(buf), "%d", cg.snap->ps.stats[STAT_KILLS]);
-        CG_HudSetCached("ui_om_hud_score_self", buf);
-        Com_sprintf(buf, sizeof(buf), "%d", cg.snap->ps.stats[STAT_HIGHEST_SCORE]);
-        CG_HudSetCached("ui_om_hud_score_leader", buf);
-    } else {
-        const int team  = cg.snap->ps.stats[STAT_TEAM];
-        const int score = cg.snap->ps.stats[STAT_KILLS];
-
-        CG_HudSetCached("ui_om_hud_score_self", "");
-        CG_HudSetCached("ui_om_hud_score_leader", "");
-        CG_RequestHudTeamScoresSilent();
-        if (team == TEAM_ALLIES) {
-            Com_sprintf(buf, sizeof(buf), "%d", score);
-            CG_HudSetCached("ui_om_hud_allied_score", buf);
-        } else if (team == TEAM_AXIS) {
-            Com_sprintf(buf, sizeof(buf), "%d", score);
-            CG_HudSetCached("ui_om_hud_axis_score", buf);
-        }
-    }
-}
-
-/*
-==============
 CG_Draw2D
 ==============
 */
 void CG_Draw2D(void)
 {
-    if (cg_hud->integer && CG_UseModernHudPack()) {
-        CG_SyncModernHudCvars();
-        /*
-         * Zoom overlay is drawn in View3D before the modern HUD layer so PK3
-         * scopes sit under chrome (retail order).
-         */
-        CG_HudDrawElements();
-        CG_DrawLagometer();
-        CG_DrawHitmarker(); /* Added in Omaha: under crosshair layer */
-        CG_DrawCrosshair();
-        return;
-    }
+    // Added: no HUD under the Reloaded weapon and Esc menus (the client's
+    // ui_menucover); a scope's mask stays, being the view
+    static cvar_t *ui_menucover = cgi.Cvar_Get("ui_menucover", "0", 0);
+    // Added in MoH Arena: the stock HUD's pieces with ui_legacy 1, the Competitive HUD's otherwise
+    const qboolean legacy = CG_LegacyUI();
 
-    CG_UpdateCountdown();
-    // Changed in MoH Arena: under a HUD of the modern UI the client has drawn the
-    // zoom overlay already, so with that HUD hidden it is not drawn a second time
-    if (!CG_UseModernHudPack()) {
-        CG_DrawZoomOverlay();
+    if (legacy) {
+        CG_UpdateCountdown();
+    }
+    CG_DrawZoomOverlay();
+    if (ui_menucover->integer) {
+        return;
     }
     CG_DrawLagometer();
     CG_HudDrawElements();
-    CG_DrawObjectives();
-    CG_DrawIcons();
-    CG_DrawStopwatch();
-    CG_DrawSpectatorView();
-    CG_DrawPlayerTeam();
-    CG_DrawPlayerEntInfo();
-    CG_UpdateAttackerDisplay();
-    CG_DrawVote();
-    CG_DrawInstantMessageMenu();
-    // Added in MoH Arena: hitmarkers belong to the modern UI
-    if (CG_ModernUI()) {
-        CG_DrawHitmarker(); /* Added in Omaha: under crosshair layer */
+    // Added: the player aimed at's tag over their head (the client's, in the HUD's look); with
+    // ui_legacy 1 the stock name and health at the left instead (CG_DrawPlayerEntInfo, below)
+    if (!legacy) {
+        CG_DrawTeamTag();
     }
-    CG_DrawCrosshair();
+    // Added: a mission's objectives on TAB as the Reloaded menus' card (the
+    // client's, at once as their scoreboard; no crosshair over it)
+    cgi.UI_DrawObjectives(cg.ObjectivesDesiredAlpha > 0.0f ? qtrue : qfalse);
+    CG_DrawIcons();
+    // (the stopwatch, the spectator's keys, the team, the player aimed at, the
+    // attacker and the vote: the Competitive HUD's, the client's cl_uicomp.cpp;
+    // added back in MoH Arena: the stock ones with ui_legacy 1)
+    if (legacy) {
+        CG_DrawStopwatch();
+        CG_DrawSpectatorView();
+        CG_DrawPlayerTeam();
+        CG_DrawPlayerEntInfo();
+        CG_UpdateAttackerDisplay();
+        CG_DrawVote();
+    }
+    CG_DrawInstantMessageMenu();
+    if (cg.ObjectivesDesiredAlpha <= 0.0f) {
+        CG_Hitmarker_Draw(); // Added: round the crosshair, under it (Project: Omaha's)
+        CG_DrawCrosshair();
+    }
 }

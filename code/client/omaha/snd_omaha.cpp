@@ -66,7 +66,6 @@ static void S_OMAHA_SaveData(soundsystemsavegame_t *pSave);
 static void S_OMAHA_ReLoad(soundsystemsavegame_t *pSave);
 static void S_OMAHA_LoadData(soundsystemsavegame_t *pSave);
 static qboolean S_OMAHA_MUSIC_LoadSoundtrackFile(const char *filename);
-static qboolean S_OMAHA_MUSIC_SongValid(const char *mood);
 static qboolean S_OMAHA_MUSIC_Loaded(void);
 static void S_OMAHA_Music_Update(void);
 static void S_OMAHA_MUSIC_SongEnded(void);
@@ -93,9 +92,6 @@ static void S_OMAHA_TriggeredMusic_Volume(void);
 static void S_OMAHA_TriggeredMusic_Pause(void);
 static void S_OMAHA_TriggeredMusic_Unpause(void);
 static void S_OMAHA_TriggeredMusic_PlayIntroMusic(void);
-static void S_OMAHA_StopMovieAudio(void);
-static void S_OMAHA_SetupMovieAudio(const char *pszMovieName);
-static int S_OMAHA_CurrentMoviePosition(void);
 
 static bool  s_bFading             = false;
 static float s_fFadeVolume         = 1.f;
@@ -1089,6 +1085,12 @@ static bool S_OMAHA_LoadMP3(const char *_path, omaha_channel_two_d_stream *chan)
     return true;
 }
 
+// Triggered music and playmp3 use separate voices, both under the music slider.
+static void S_OMAHA_ApplyMusicGain(omaha_channel& channel)
+{
+    channel.set_gain(S_OMAHA_GetBaseVolume() * channel.fVolume * s_musicVolume->value * s_fVolumeGain * s_musicDuck);
+}
+
 /*
 ==============
 S_OMAHA_PlayMP3
@@ -1109,6 +1111,7 @@ static void S_OMAHA_PlayMP3()
         return;
     }
 
+    S_OMAHA_ApplyMusicGain(omaha.chan_mp3);
     omaha.chan_mp3.play();
     Com_Printf("Playing mp3 - %s\n", path);
 }
@@ -4161,16 +4164,6 @@ void omaha_channel::start_sample()
 
 /*
 ==============
-omaha_channel::stop_sample
-==============
-*/
-void omaha_channel::stop_sample()
-{
-    pause();
-}
-
-/*
-==============
 omaha_channel::resume_sample
 ==============
 */
@@ -4240,20 +4233,6 @@ U32 omaha_channel::buffer_frequency() const
         return (U32)g_sndRenderer->SoundRate((omSoundId_t)(pSfx->buffer - 1));
     }
     return 22050;
-}
-
-/*
-==============
-omaha_channel::sample_volume
-==============
-*/
-S32 omaha_channel::sample_volume()
-{
-    float base = S_OMAHA_GetBaseVolume();
-    if (base <= 0.f) {
-        return 0;
-    }
-    return (S32)((cur.gain / base) * 100);
 }
 
 /*
@@ -4439,6 +4418,21 @@ void MUSIC_FlushCaches()
 
 /*
 ==============
+S_OMAHA_MUSIC_SongOff
+
+Added in MoHAA Reloaded: the song isn't played or read. s_ambientvolume 0: no
+song; Cinematic (s_cinematic 1): none of the soundtrack's ambiences, the songs
+not in sound/music/ (the maps' background loops of sound/amb_stereo), what the
+stock "cinematic" command was typed to stop; its music (the win music) plays on.
+==============
+*/
+static qboolean S_OMAHA_MUSIC_SongOff(const song_t *song)
+{
+    return s_ambientVolume->value <= 0 || (s_cinematic->integer && Q_stricmpn(song->path, "sound/music/", 12));
+}
+
+/*
+==============
 S_OMAHA_MUSIC_LoadSoundtrackFile
 ==============
 */
@@ -4587,9 +4581,9 @@ qboolean S_OMAHA_MUSIC_LoadSoundtrackFile(const char *filename)
             music_songs[music_numsongs].mood_num    = MusicMood_NameToNum(alias);
             music_numsongs++;
 
-            // read into memory and scanned (s_soundtrackCache); with
-            // s_ambientvolume 0 no song is opened (S_OMAHA_MUSIC_AmbientOff)
-            if (s_ambientVolume->value > 0) {
+            // read into memory and scanned (s_soundtrackCache); a song off
+            // isn't opened (S_OMAHA_MUSIC_SongOff, S_OMAHA_MUSIC_AmbientOff)
+            if (!S_OMAHA_MUSIC_SongOff(psong)) {
                 S_StreamMemory_Prefetch(psong->path);
             }
         }
@@ -4615,16 +4609,6 @@ qboolean S_OMAHA_MUSIC_LoadSoundtrackFile(const char *filename)
 
 /*
 ==============
-S_OMAHA_MUSIC_SongValid
-==============
-*/
-qboolean S_OMAHA_MUSIC_SongValid(const char *mood)
-{
-    return S_OMAHA_MUSIC_FindSong(mood) != -1;
-}
-
-/*
-==============
 S_OMAHA_MUSIC_Loaded
 ==============
 */
@@ -4634,7 +4618,7 @@ qboolean S_OMAHA_MUSIC_Loaded()
 }
 
 static float S_OMAHA_UpdateMusicDuck(void);
-static void  S_OMAHA_TriggeredMusic_UpdateGain(void);
+static void  S_OMAHA_UpdateMusicGain(void);
 static void  S_OMAHA_MUSIC_UpdateSongs(void);
 
 /*
@@ -4647,7 +4631,8 @@ none is opened, decoded or mixed. The songs playing, fading or paused stop and
 free their streams, and the files read into memory at the load
 (s_soundtrackCache) are dropped. Raised again, the mood's song starts
 (music_currentsong -1: not playing) where it stopped; the triggered music
-(s_musicvolume) isn't the soundtrack and plays on.
+(s_musicvolume) isn't the soundtrack and plays on. Cinematic on, the
+ambiences playing stop the same way (S_OMAHA_MUSIC_SongOff), the music plays.
 ==============
 */
 static qboolean S_OMAHA_MUSIC_AmbientOff(void)
@@ -4656,6 +4641,17 @@ static qboolean S_OMAHA_MUSIC_AmbientOff(void)
 
     if (s_ambientVolume->value > 0) {
         music_ambientOff = qfalse;
+        if (s_cinematic->integer) {
+            for (i = 0; i < MAX_SOUNDSYSTEM_SONGS; i++) {
+                if ((omaha.chan_song[i].is_playing() || omaha.chan_song[i].is_paused())
+                    && S_OMAHA_MUSIC_SongOff(&music_songs[omaha.chan_song[i].song_number])) {
+                    S_OMAHA_MUSIC_StopChannel(i);
+                }
+            }
+            if (music_currentsong >= 0 && S_OMAHA_MUSIC_SongOff(&music_songs[music_currentsong])) {
+                music_currentsong = -1;
+            }
+        }
         return qfalse;
     }
 
@@ -4693,7 +4689,7 @@ void S_OMAHA_Music_Update()
     s_musicDuckSent  = duck;
 
     S_OMAHA_MUSIC_UpdateSongs();
-    S_OMAHA_TriggeredMusic_UpdateGain();
+    S_OMAHA_UpdateMusicGain();
     music_volume_changed = false;
 }
 
@@ -4736,8 +4732,12 @@ static void S_OMAHA_MUSIC_UpdateSongs(void)
             S_OMAHA_MUSIC_StopAllSongs();
         }
     } else if (music_current_mood != currentsong) {
-        const char *mood = MusicMood_NumToName(music_current_mood);
-        if (S_OMAHA_MUSIC_SongValid(mood) && S_OMAHA_MUSIC_Loaded() && strlen(current_soundtrack)) {
+        const char *mood    = MusicMood_NumToName(music_current_mood);
+        const int   songnum = S_OMAHA_MUSIC_FindSong(mood);
+
+        // (a song off isn't tried: S_OMAHA_MUSIC_SongOff)
+        if (songnum != -1 && !S_OMAHA_MUSIC_SongOff(&music_songs[songnum]) && S_OMAHA_MUSIC_Loaded()
+            && strlen(current_soundtrack)) {
             Com_DebugPrintf("Playing %s.\n", mood);
             S_OMAHA_MUSIC_PlaySong(mood);
         }
@@ -5056,19 +5056,6 @@ static float S_OMAHA_SongGain(int songnum, float fade)
 
 /*
 ==============
-S_OMAHA_TriggeredMusicGain
-
-Added in Omaha: the one gain expression for triggered music.
-==============
-*/
-static float S_OMAHA_TriggeredMusicGain(void)
-{
-    return S_OMAHA_GetBaseVolume() * omaha.chan_trig_music.fVolume * s_musicVolume->value * s_fVolumeGain
-         * s_musicDuck;
-}
-
-/*
-==============
 S_OMAHA_MUSIC_PlaySong
 ==============
 */
@@ -5091,9 +5078,9 @@ qboolean S_OMAHA_MUSIC_PlaySong(const char *alias)
 
     song = &music_songs[songnum];
 
-    // Added in MoHAA Reloaded: s_ambientvolume 0, no song, and not taken as
-    // the current one (S_OMAHA_MUSIC_AmbientOff)
-    if (s_ambientVolume->value <= 0) {
+    // Added in MoHAA Reloaded: a song off (s_ambientvolume 0, Cinematic's
+    // ambiences) isn't played or taken as the current one (S_OMAHA_MUSIC_SongOff)
+    if (S_OMAHA_MUSIC_SongOff(song)) {
         return true;
     }
 
@@ -5350,17 +5337,20 @@ void S_OMAHA_MUSIC_UpdateMusicVolumes()
 
 /*
 ==============
-S_OMAHA_TriggeredMusic_UpdateGain
+S_OMAHA_UpdateMusicGain
 
 Added in Omaha: runs every frame, also while no soundtrack is active (menu theme).
 ==============
 */
-static void S_OMAHA_TriggeredMusic_UpdateGain(void)
+static void S_OMAHA_UpdateMusicGain(void)
 {
     if (s_musicVolume->modified || music_volume_changed || s_musicDuckMoved) {
         s_musicVolume->modified = false;
+        if (omaha.chan_mp3.is_playing() || omaha.chan_mp3.is_paused()) {
+            S_OMAHA_ApplyMusicGain(omaha.chan_mp3);
+        }
         if (omaha.chan_trig_music.is_playing() || omaha.chan_trig_music.is_paused()) {
-            omaha.chan_trig_music.set_gain(S_OMAHA_TriggeredMusicGain());
+            S_OMAHA_ApplyMusicGain(omaha.chan_trig_music);
         }
     }
 }
@@ -5439,7 +5429,7 @@ void S_OMAHA_TriggeredMusic_SetupHandle(const char *pszName, int iLoopCount, int
     }
 
     omaha.chan_trig_music.fVolume = fVolume;
-    omaha.chan_trig_music.set_gain(S_OMAHA_TriggeredMusicGain());
+    S_OMAHA_ApplyMusicGain(omaha.chan_trig_music);
     omaha.chan_trig_music.set_sample_loop_count(iLoopCount);
     omaha.chan_trig_music.set_sample_offset(iOffset);
 
@@ -5552,7 +5542,7 @@ void S_OMAHA_TriggeredMusic_Unpause()
         omaha.chan_trig_music.play();
     }
 
-    omaha.chan_trig_music.set_gain(S_OMAHA_TriggeredMusicGain());
+    S_OMAHA_ApplyMusicGain(omaha.chan_trig_music);
 }
 
 /*
@@ -5563,56 +5553,6 @@ S_OMAHA_TriggeredMusic_PlayIntroMusic
 void S_OMAHA_TriggeredMusic_PlayIntroMusic()
 {
     S_OMAHA_TriggeredMusic_SetupHandle("sound/music/mus_MainTheme.mp3", 0, 0, true);
-}
-
-/*
-==============
-S_OMAHA_StopMovieAudio
-==============
-*/
-void S_OMAHA_StopMovieAudio()
-{
-    omaha.chan_movie.stop();
-}
-
-/*
-==============
-S_OMAHA_SetupMovieAudio
-==============
-*/
-void S_OMAHA_SetupMovieAudio(const char *pszMovieName)
-{
-    char filename[MAX_QPATH];
-
-    S_OMAHA_StopMovieAudio();
-
-    COM_StripExtension(pszMovieName, filename, sizeof(filename));
-    Q_strcat(filename, sizeof(filename), ".mp3");
-
-    if (!omaha.chan_movie.queue_stream(filename)) {
-        COM_StripExtension(pszMovieName, filename, sizeof(filename));
-        Q_strcat(filename, sizeof(filename), ".wav");
-
-        if (!omaha.chan_movie.queue_stream(filename)) {
-            Com_DPrintf("Can't find any matching audio file for movie: %s\n", pszMovieName);
-            return;
-        }
-    }
-
-    omaha.chan_movie.set_gain(S_OMAHA_GetBaseVolume() * 1.5f);
-    omaha.chan_movie.play();
-
-    Com_DPrintf("Movie Audio setup: %s\n", filename);
-}
-
-/*
-==============
-S_OMAHA_CurrentMoviePosition
-==============
-*/
-int S_OMAHA_CurrentMoviePosition()
-{
-    return omaha.chan_movie.sample_ms_offset();
 }
 
 /*
@@ -5813,8 +5753,17 @@ bool omaha_channel_two_d_stream::set_sfx(sfx_t *pSfx)
     this->pSfx = pSfx;
     Q_strncpyz(this->fileName, pSfx->name, sizeof(this->fileName));
 
+    // Added in the Metal port
+    //  A missing stream was searched for again on every start (every codec in every search path,
+    //  0.25-0.4 ms on the main thread, and a warning each time): remember the failure
+    if (pSfx->iFlags & SFX_FLAG_STREAM_FAILED) {
+        Com_DPrintf("Sound: Failed to load sound file.\n");
+        return false;
+    }
+
     streamHandle = S_CodecLoad(pSfx->name, NULL);
     if (!streamHandle) {
+        pSfx->iFlags |= SFX_FLAG_STREAM_FAILED;
         Com_DPrintf("Sound: Failed to load sound file.\n");
         return false;
     }
@@ -6408,9 +6357,6 @@ const sndHost_t s_sndHostOmaha = {
     S_OMAHA_TriggeredMusic_SetupHandle,
     S_OMAHA_TriggeredMusic_PlayIntroMusic,
     S_OMAHA_TriggeredMusic_Stop,
-    S_OMAHA_SetupMovieAudio,
-    S_OMAHA_StopMovieAudio,
-    S_OMAHA_CurrentMoviePosition,
     S_OMAHA_LoadData,
     S_OMAHA_SaveData,
     S_OMAHA_ReLoad,

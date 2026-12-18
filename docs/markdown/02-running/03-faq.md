@@ -10,7 +10,7 @@ OpenMoHAA requires the Visual C++ Redistributable to run. Download and install i
 
 ### 2. Verify that the game files are in the right place
 Make sure you extracted the OpenMoHAA files directly into your MOHAA game folder. You should see:
-- The `launch_openmohaa_` executables in the same folder as the `main` subfolder
+- The `mohreloaded` executable in the same folder as the `main` subfolder
 - The `main` subfolder should contain files like `Pak0.pk3`, `Pak1.pk3`, etc.
 
 If you accidentally extracted into a subfolder (e.g., `MOHAA/openmohaa-0.80.0/`), move the files up one level.
@@ -121,25 +121,15 @@ Change the width and height accordingly.
 <details>
 <summary>Console does not show up in OpenMoHAA. How can I enable it?</summary>
 
-### 1. Check if console is enabled
+The console key is the key left of `1`, whatever your keyboard layout prints on it (`` ` `` on a US keyboard, `^` on a German one, `²` on a French one), as in the stock game. It always opens the console: the `ui_console` and `cl_consoleKeys` cvars are gone.
 
-In the Options -> Advanced menu, make sure that the checkbox is checked (red "X") at the Console.
-Alternatively, check if the value is equal to 1 for the following cvar in `omconfig.cfg`[^1]:
-```
-seta ui_console "1"
-```
-
-### 2. Check Console keys cvar
-
-OpenMoHAA introduces a new cvar that stores the keys to open up console. Edit the following cvar in your `omconfig.cfg`[^1]:
+If your keyboard doesn't have that key, give *Console* a key of your own in Options -> Keys, or bind one in `omconfig.cfg`[^1]:
 
 ```
-seta cl_consoleKeys "~ ` 0x7e 0x60"
+bind F10 "toggleconsole"
 ```
 
-As you see the default variable above, you can add multiple keys (between the quotation marks, divided by spaces) to display/hide the console. 
-
-> bind ` "toggleconsole" is not to be used anymore.
+An F key opens and closes the console; any other key opens it, and types into it once it is open.
 </details>
 
 

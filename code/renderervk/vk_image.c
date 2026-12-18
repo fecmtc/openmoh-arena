@@ -155,6 +155,8 @@ static VkFormat VK_TextureFormat( texFormat_t format, qboolean *rgb, qboolean *c
 	case TEXFMT_BC3:
 		*compressed = qtrue;
 		return VK_FORMAT_BC3_UNORM_BLOCK;
+	case TEXFMT_A8:
+		return vk.viewSwizzle ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
 	case TEXFMT_RGBA8:
 	case TEXFMT_RGBA4:
 	default:
@@ -164,6 +166,8 @@ static VkFormat VK_TextureFormat( texFormat_t format, qboolean *rgb, qboolean *c
 
 static int VK_BlockSize( VkFormat format ) {
 	switch ( format ) {
+	case VK_FORMAT_R8_UNORM:
+		return 1;
 	case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
 	case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
 		return 8;
@@ -540,7 +544,7 @@ static void VK_TransitionToTransfer( VkCommandBuffer cmd, vkTexture_t *texture, 
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT );
 }
 
-static vkTexture_t *VK_CreateTextureStorage( int width, int height, int mipLevels, texFormat_t texFormat, int wrapX, int wrapY ) {
+static vkTexture_t *VK_CreateTextureStorage( int width, int height, int mipLevels, texFormat_t texFormat, int wrapX, int wrapY, qboolean colorTarget ) {
 	VkImageCreateInfo imageInfo;
 	VkImageViewCreateInfo viewInfo;
 	vkTexture_t *texture;
@@ -576,6 +580,10 @@ static vkTexture_t *VK_CreateTextureStorage( int width, int height, int mipLevel
 	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 	imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 	imageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	if ( colorTarget && !texture->compressed && texFormat != TEXFMT_A8 ) {
+		// IMGFLAG_COLORTARGET: never drawn to, but kept compressed (and copied from: vk_resize_texture)
+		imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	}
 	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	VK_CHECK( qvkCreateImage( vk.device, &imageInfo, NULL, &texture->image ) );
@@ -593,6 +601,10 @@ static vkTexture_t *VK_CreateTextureStorage( int width, int height, int mipLevel
 	// imageViewFormatSwizzle (portability subset) the fragment shader sets
 	// it (VK_PIPE_TEX*_RGB)
 	viewInfo.components.a = ( texture->rgb && vk.viewSwizzle ) ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_IDENTITY;
+	if ( texture->format == VK_FORMAT_R8_UNORM ) {
+		viewInfo.components.r = VK_COMPONENT_SWIZZLE_ZERO;
+		viewInfo.components.a = VK_COMPONENT_SWIZZLE_R;
+	}
 	viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	viewInfo.subresourceRange.levelCount = texture->mipLevels;
 	viewInfo.subresourceRange.layerCount = 1;
@@ -641,13 +653,13 @@ static void VK_DestroyTextureStorage( vkTexture_t *texture ) {
 
 /*
 ===============
-VK_RecordUpload
+VK_UploadCommandBuffer
 
-Records the copy of one region from a staging buffer into the texture
+The command buffer an upload to one level of the texture goes in, the
+texture in TRANSFER_DST_OPTIMAL there
 ===============
 */
-static void VK_RecordUpload( vkTexture_t *texture, int mipLevel, int x, int y, int width, int height, VkBuffer buffer, VkDeviceSize offset ) {
-	VkBufferImageCopy region;
+static VkCommandBuffer VK_UploadCommandBuffer( vkTexture_t *texture, int mipLevel ) {
 	VkCommandBuffer cmd;
 	uint32_t mipBit;
 
@@ -688,6 +700,12 @@ static void VK_RecordUpload( vkTexture_t *texture, int mipLevel, int x, int y, i
 		}
 		texture->uploadMips |= mipBit;
 	}
+	return cmd;
+}
+
+// the copy of a region from a buffer of width texels a row into one level
+static void VK_CopyToTexture( VkCommandBuffer cmd, vkTexture_t *texture, int mipLevel, int x, int y, int width, int height, VkBuffer buffer, VkDeviceSize offset ) {
+	VkBufferImageCopy region;
 
 	Com_Memset( &region, 0, sizeof( region ) );
 	region.bufferOffset = offset;
@@ -700,6 +718,17 @@ static void VK_RecordUpload( vkTexture_t *texture, int mipLevel, int x, int y, i
 	region.imageExtent.height = height;
 	region.imageExtent.depth = 1;
 	qvkCmdCopyBufferToImage( cmd, buffer, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region );
+}
+
+/*
+===============
+VK_RecordUpload
+
+Records the copy of one region from a staging buffer into the texture
+===============
+*/
+static void VK_RecordUpload( vkTexture_t *texture, int mipLevel, int x, int y, int width, int height, VkBuffer buffer, VkDeviceSize offset ) {
+	VK_CopyToTexture( VK_UploadCommandBuffer( texture, mipLevel ), texture, mipLevel, x, y, width, height, buffer, offset );
 }
 
 /*
@@ -810,9 +839,19 @@ Every frame slot has a descriptor set of every texture slot (set 0 of the
 pipelines, VK_MAX_TEXTURES combined image samplers), bound once per command
 buffer; a draw names its units' slots instead of binding their sets. A set
 is written at its frame's begin, when the frame before it is done, for the
-slots that changed since it was last written; the frame being recorded has
-its set written at once (its command buffer isn't pending). A free slot
-holds the default texture, so every entry is valid.
+slots that changed since it was last written. A free slot holds the default
+texture, so every entry is valid.
+
+The frame being recorded gets a change at once (a texture made or freed
+while it draws: the UI bakes a font page the first time it draws a size).
+Its set can't be written once a draw of the command buffer bound it: that
+makes the command buffer invalid (the layout isn't made for update after
+bind), and the draws before should read the slot as it was. So the change
+goes in the next of the frame slot's VK_TEXTURE_ARRAY_SETS sets, a copy of
+the current one, which the draws after bind; the frame keeps it as its set.
+With every one of them bound in the command buffer, the frame so far is
+submitted and waited for (VK_FlushAndWait), and the new command buffer has
+none bound.
 
 ====================================================================
 */
@@ -890,6 +929,40 @@ void VK_TextureArrayUpdate( vkFrame_t *frame ) {
 	}
 }
 
+// the frame being recorded gets the dirty slots now: in a copy of its set
+// when a draw of the command buffer bound it
+static void VK_TextureArrayUpdateRecording( void ) {
+	vkFrame_t *frame = vk.frame;
+	VkCopyDescriptorSet copy;
+	int next;
+
+	if ( !frame ) {
+		return;
+	}
+	if ( frame->textureArrayBound && frame->textureArrayCount == VK_TEXTURE_ARRAY_SETS ) {
+		// (a new command buffer: textureArrayBound cleared)
+		VK_FlushAndWait();
+	}
+	if ( frame->textureArrayBound ) {
+		next = ( frame->textureArrayIndex + 1 ) % VK_TEXTURE_ARRAY_SETS;
+		// (unless every slot is written anyway)
+		if ( !vk_textureArrayAll[frame - vk.frames] ) {
+			Com_Memset( &copy, 0, sizeof( copy ) );
+			copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+			copy.srcSet = frame->textureArraySet;
+			copy.dstSet = frame->textureArraySets[next];
+			copy.descriptorCount = VK_MAX_TEXTURES;
+			qvkUpdateDescriptorSets( vk.device, 0, NULL, 1, &copy );
+		}
+		frame->textureArrayIndex = next;
+		frame->textureArraySet = frame->textureArraySets[next];
+		frame->textureArrayCount++;
+		frame->textureArrayBound = qfalse;
+		vk.stats.textureArrayCopies++;
+	}
+	VK_TextureArrayUpdate( frame );
+}
+
 // a slot changed: every frame's set, the frame being recorded at once
 static void VK_TextureArrayMark( int slot ) {
 	int f;
@@ -900,9 +973,7 @@ static void VK_TextureArrayMark( int slot ) {
 	for ( f = 0; f < VK_MAX_FRAMES; f++ ) {
 		vk_textureArrayDirty[f][slot >> 6] |= (uint64_t)1 << ( slot & 63 );
 	}
-	if ( vk.frame ) {
-		VK_TextureArrayUpdate( vk.frame );
-	}
+	VK_TextureArrayUpdateRecording();
 }
 
 static void VK_TextureArrayMarkAll( void ) {
@@ -914,9 +985,7 @@ static void VK_TextureArrayMarkAll( void ) {
 	for ( f = 0; f < VK_MAX_FRAMES; f++ ) {
 		vk_textureArrayAll[f] = qtrue;
 	}
-	if ( vk.frame ) {
-		VK_TextureArrayUpdate( vk.frame );
-	}
+	VK_TextureArrayUpdateRecording();
 }
 
 // the slots of a draw's units for firstInstance: unit 0 | unit 1 << 12 (the
@@ -932,23 +1001,33 @@ void VK_TextureArrayInit( void ) {
 	VkDescriptorPoolCreateInfo poolInfo;
 	VkDescriptorPoolSize poolSize;
 	VkDescriptorSetAllocateInfo allocInfo;
+	VkDescriptorSetLayout layouts[VK_TEXTURE_ARRAY_SETS];
 	int i;
 
 	poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	poolSize.descriptorCount = VK_MAX_TEXTURES * VK_MAX_FRAMES;
+	poolSize.descriptorCount = VK_MAX_TEXTURES * VK_TEXTURE_ARRAY_SETS * VK_MAX_FRAMES;
 	Com_Memset( &poolInfo, 0, sizeof( poolInfo ) );
 	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	poolInfo.maxSets = VK_MAX_FRAMES;
+	poolInfo.maxSets = VK_TEXTURE_ARRAY_SETS * VK_MAX_FRAMES;
 	poolInfo.poolSizeCount = 1;
 	poolInfo.pPoolSizes = &poolSize;
 	VK_CHECK( qvkCreateDescriptorPool( vk.device, &poolInfo, NULL, &vk_textureArrayPool ) );
+	for ( i = 0; i < VK_TEXTURE_ARRAY_SETS; i++ ) {
+		layouts[i] = vk.textureArrayLayout;
+	}
 	for ( i = 0; i < VK_MAX_FRAMES; i++ ) {
+		vkFrame_t *frame = &vk.frames[i];
+
 		Com_Memset( &allocInfo, 0, sizeof( allocInfo ) );
 		allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 		allocInfo.descriptorPool = vk_textureArrayPool;
-		allocInfo.descriptorSetCount = 1;
-		allocInfo.pSetLayouts = &vk.textureArrayLayout;
-		VK_CHECK( qvkAllocateDescriptorSets( vk.device, &allocInfo, &vk.frames[i].textureArraySet ) );
+		allocInfo.descriptorSetCount = VK_TEXTURE_ARRAY_SETS;
+		allocInfo.pSetLayouts = layouts;
+		VK_CHECK( qvkAllocateDescriptorSets( vk.device, &allocInfo, frame->textureArraySets ) );
+		frame->textureArraySet = frame->textureArraySets[0];
+		frame->textureArrayIndex = 0;
+		frame->textureArrayCount = 1;
+		frame->textureArrayBound = qfalse;
 		vk_textureArrayAll[i] = qtrue;
 	}
 	Com_Memset( vk_slotFreedSerial, 0, sizeof( vk_slotFreedSerial ) );
@@ -962,7 +1041,9 @@ void VK_TextureArrayShutdown( void ) {
 		vk_textureArrayPool = VK_NULL_HANDLE;
 	}
 	for ( i = 0; i < VK_MAX_FRAMES; i++ ) {
+		Com_Memset( vk.frames[i].textureArraySets, 0, sizeof( vk.frames[i].textureArraySets ) );
 		vk.frames[i].textureArraySet = VK_NULL_HANDLE;
+		vk.frames[i].textureArrayBound = qfalse;
 		vk_textureArrayAll[i] = qfalse;
 	}
 	Com_Memset( vk_textureArrayDirty, 0, sizeof( vk_textureArrayDirty ) );
@@ -1048,6 +1129,9 @@ void vk_create_texture( image_t *image, int width, int height, int mipLevels, te
 		image->texnum = vk_slots[slot].handle;
 	} else if ( vk_slots[slot].texture ) {
 		VK_DestroyTextureStorage( vk_slots[slot].texture );
+		// freed, and a frame started while the new storage is made reads
+		// the slot (VK_TextureArrayUpdate)
+		vk_slots[slot].texture = NULL;
 	}
 
 	if ( ( format >= TEXFMT_BC1_RGB ) && !vk.enabledFeatures.textureCompressionBC ) {
@@ -1056,12 +1140,13 @@ void vk_create_texture( image_t *image, int width, int height, int mipLevels, te
 		format = TEXFMT_RGBA8;
 	}
 
-	vk_slots[slot].texture = VK_CreateTextureStorage( width, height, mipLevels, format, image->wrapClampModeX, image->wrapClampModeY );
+	vk_slots[slot].texture = VK_CreateTextureStorage( width, height, mipLevels, format, image->wrapClampModeX, image->wrapClampModeY,
+		( image->flags & IMGFLAG_COLORTARGET ) != 0 );
 	vk_slots[slot].texture->slot = slot;
 	VK_TextureArrayMark( slot );
 }
 
-void vk_upload_texture( image_t *image, int mipLevel, int x, int y, int width, int height, const byte *rgba ) {
+void vk_upload_texture( image_t *image, int mipLevel, int x, int y, int width, int height, const byte *pixels ) {
 	R_FrontEndSync();
 	vkTexture_t *texture;
 	VkBuffer buffer;
@@ -1094,11 +1179,91 @@ void vk_upload_texture( image_t *image, int mipLevel, int x, int y, int width, i
 		return;
 	}
 
-	size = (VkDeviceSize)width * height * 4;
+	size = (VkDeviceSize)width * height * VK_BlockSize( texture->format );
 	data = VK_StagingAlloc( size, 16, &buffer, &offset );
-	Com_Memcpy( data, rgba, size );
+	if ( image->internalFormat == TEXFMT_A8 && !vk.viewSwizzle ) {
+		// Portability subset: expand directly into the RGBA staging buffer.
+		Com_Memset( data, 0, size );
+		for ( int i = 0; i < width * height; i++ ) {
+			((byte *)data)[4 * i + 3] = pixels[i];
+		}
+	} else {
+		Com_Memcpy( data, pixels, size );
+	}
 
 	VK_RecordUpload( texture, mipLevel, x, y, width, height, buffer, offset );
+}
+
+/*
+===============
+VK_UploadTextureGPU
+
+An upload of texels the GPU makes into buffer (at offset, rows of width
+texels), to a region of an RGBA texture's first level: make records what
+writes them into the command buffer the upload goes in, then they are
+copied as vk_upload_texture's would be (draws recorded before see the old
+contents). Compute recorded in the main command buffer: its draws after
+bind everything again. The render thread's, or after R_FrontEndSync
+===============
+*/
+void VK_UploadTextureGPU( image_t *image, int x, int y, int width, int height, VkBuffer buffer, VkDeviceSize offset,
+	void ( *make )( VkCommandBuffer cmd, const void *data ), const void *data ) {
+	vkTexture_t *texture = vk.device ? VK_GetTexture( image->texnum ) : NULL;
+	VkCommandBuffer cmd;
+
+	if ( !texture || texture->compressed || x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > texture->width
+		|| y + height > texture->height ) {
+		return;
+	}
+	cmd = VK_UploadCommandBuffer( texture, 0 );
+	make( cmd, data );
+	VK_CopyToTexture( cmd, texture, 0, x, y, width, height, buffer, offset );
+	if ( cmd == vk.frame->mainCmd ) {
+		VK_ForgetBindings();
+	}
+}
+
+/*
+===============
+vk_resize_texture
+
+A texture (one RGBA level) made again at another size, its old texels
+copied in at 0,0 on the GPU, in the upload command buffer after the old
+storage's uploads (once the GPU is done with the frames so far when a draw
+not yet submitted reads it): its uploads after are ordered after it
+===============
+*/
+void vk_resize_texture( image_t *image, int width, int height ) {
+	R_FrontEndSync();
+	vkTexture_t *old = vk.device ? VK_GetTexture( image->texnum ) : NULL;
+	VkImageBlit blit;
+
+	if ( !old ) {
+		return;
+	}
+	if ( old->lastUseSegment == vk.segment ) {
+		VK_FlushAndWait();
+	}
+	vk_slots[old->slot].texture = NULL;
+	vk_create_texture( image, width, height, 1, TEXFMT_RGBA8 );
+	// (in TRANSFER_DST_OPTIMAL in the upload command buffer, or SHADER_READ_ONLY_OPTIMAL: given back after; read
+	// after vk_create_texture, which may submit the frame so far and its uploads: VK_TextureArrayUpdateRecording)
+	const VkImageLayout layout = old->uploadPending ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	VK_ImageBarrier( VK_GetUploadCommandBuffer(), old->image, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT );
+	// (a blit at the same size, nearest: a copy)
+	Com_Memset( &blit, 0, sizeof( blit ) );
+	blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
+	blit.srcOffsets[1].x = blit.dstOffsets[1].x = Q_min( old->width, width );
+	blit.srcOffsets[1].y = blit.dstOffsets[1].y = Q_min( old->height, height );
+	blit.srcOffsets[1].z = blit.dstOffsets[1].z = 1;
+	qvkCmdBlitImage( VK_GetUploadCommandBuffer(), old->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		VK_GetTexture( image->texnum )->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST );
+	VK_ImageBarrier( VK_GetUploadCommandBuffer(), old->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, 0 );
+	VK_GetTexture( image->texnum )->uploadMips = ~0u;
+	VK_DestroyTextureStorage( old );
 }
 
 void vk_upload_compressed_texture( image_t *image, int mipLevel, int width, int height, const byte *data, int size ) {
@@ -1144,8 +1309,14 @@ void vk_upload_compressed_texture( image_t *image, int mipLevel, int width, int 
 
 void vk_destroy_texture( image_t *image ) {
 	R_FrontEndSync();
+	// Full shutdown owns every storage, including pending uploads. Do
+	// not record layout transitions for a frame that cannot be submitted.
+	if ( vk.shuttingDown ) {
+		return;
+	}
 	int slot;
 
+	vk_radar_forget( image );
 	slot = VK_SlotForHandle( image->texnum );
 	image->texnum = 0;
 
@@ -1203,7 +1374,7 @@ void VK_InitTextures( void ) {
 
 	// what a unit samples when its image has no storage, like an
 	// incomplete GL texture
-	vk_defaultTexture = VK_CreateTextureStorage( 1, 1, 1, TEXFMT_RGBA8, WRAP_REPEAT, WRAP_REPEAT );
+	vk_defaultTexture = VK_CreateTextureStorage( 1, 1, 1, TEXFMT_RGBA8, WRAP_REPEAT, WRAP_REPEAT, qfalse );
 	vk_defaultTexture->slot = VK_MAX_TEXTURES - 1;	// bindless textures: the slot the table never hands out
 	data = VK_StagingAlloc( 4, 16, &buffer, &offset );
 	Com_Memcpy( data, black, 4 );

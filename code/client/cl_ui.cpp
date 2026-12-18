@@ -21,63 +21,32 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "client.h"
-#include "cl_uirender.h"
-#include "cl_uimenu_dispatcher.h"
-#include "cl_hud_host.h"
 
 #include "../server/server.h"
 #include "../renderercommon/tr_public.h"
 #include "../corepp/tiki.h"
 #include "../qcommon/localization.h"
 #include "../qcommon/q_version.h"
-#include "../uidesign/uid_profile.h"
 
 #include "cl_ui.h"
-#include "cl_uigamespy.h"
+#include "../uilib/uibake.h"
+#include "cl_uicomp.h"
+#include "cl_uimenus.h"
+#include "cl_uiextras.h"
 
 #include <chrono>
 
-typedef struct {
-    float             fadetime;
-    float             starttime;
-    float             endtime;
-    float             alpha_start;
-    float             alpha_end;
-    UIReggedMaterial *material;
-} intro_stage_t;
-
 static qboolean             ui_hud;
-static class UIFont        *globalFont;
 static UIFloatingConsole   *fakk_console;
 static UIFloatingDMConsole *dm_console;
-static UIFloatingConsole   *developer_console;
-static FakkMiniconsole     *mini_console;
+// Added back in MoH Arena (upstream removed them in 824f9fa7): the stock game-message and chat boxes, ui_legacy 1's
+// (the game messages, the chat and the kill lines in the stock font, where the stock HUD had them)
 static UIGMBox             *gmbox;
 static UIDMBox             *dmbox;
 static View3D              *view3d;
-static Menu                *mainmenu;
-static Menu                *hud_weapons;
-static Menu                *hud_items;
-static Menu                *hud_health;
-static Menu                *hud_ammo;
-static Menu                *hud_compass;
-static Menu                *hud_boss;
-static Menu                *crosshairhud;
-static Menu                *missionLog;
 qboolean                    server_loading;
 static qboolean             server_loading_waiting;
-/*
- * Fixed in Omaha: Continue's stuffcommand finishloadingscreen was firing from a
- * leftover mouse-up after ServerLoaded enabled the button (log: wait for Continue
- * then mapReady ~1s later with no intentional click). Arm only after MOUSE1 has
- * been fully up while waiting.
- */
-static qboolean             server_loading_continue_armed;
 static str                 *s_intermediateconsole;
-static int                  ui_lastWeapHudState_Owned;
-static int                  ui_lastWeapHudState_Equipped = 0xFFFF;
-static int                  ui_weapHudTime;
-static int                  ui_itemHudTime;
 Menu                       *ui_pLoadingMenu;
 static Menu                *ui_pConnectingMenu;
 
@@ -103,68 +72,42 @@ cvar_t        *ui_NumShotsFired;
 cvar_t        *ui_gotmedal;
 cvar_t        *ui_success;
 cvar_t        *ui_failed;
-cvar_t        *ui_returnmenu;
-cvar_t        *ui_skip_eamovie;
-cvar_t        *ui_skip_titlescreen;
-cvar_t        *ui_skip_legalscreen;
-cvar_t        *ui_titlescreen_fadein;
-cvar_t        *ui_titlescreen_fadeout;
-cvar_t        *ui_titlescreen_stay;
-cvar_t        *ui_legalscreen_fadein;
-cvar_t        *ui_legalscreen_fadeout;
-cvar_t        *ui_legalscreen_stay;
 cvar_t        *ui_drawcoords;
-cvar_t        *ui_minicon;
-cvar_t        *ui_gmbox;
-cvar_t        *ui_consoleposition;
-cvar_t        *ui_inventoryfile;
-cvar_t        *ui_console;
-cvar_t        *ui_newvidmode;
-cvar_t        *ui_crosshair;
-cvar_t        *ui_compass;
-cvar_t        *ui_weaponsbar;
-cvar_t        *ui_weaponsbartime;
-cvar_t        *ui_itemsbar;
-cvar_t        *ui_health_start;
-cvar_t        *ui_health_end;
-cvar_t        *ui_gmboxspam;
+// Added: the lines the ~ console keeps
+static cvar_t *con_scrollback;
 cvar_t        *ui_debugload;
-cvar_t        *sound_overlay;
-cvar_t        *ui_compass_scale;
 
-static intro_stage_t intro_stage;
 static char          server_mapname[64];
+// Added back in MoH Arena (upstream removed it in faebeeda): the stock scoreboard's list, ui_legacy 1's
 static UIListCtrl   *scoreboardlist;
 static Menu         *scoreboard_menu;
+// Added: the scoreboard is up (the Reloaded scoreboard)
+static qboolean      scoreboard_up;
+// Added: its cursor is on (UI_ScoreboardKey); the setting that allows it
+static qboolean      scoreboard_cursor;
+static cvar_t       *cl_scoreboardcursor;
+static void          UI_ScoreboardCursorOff(void);
+// Added back: the stock scoreboard list's frame, from the cgame (ui_legacy 1)
 static float         scoreboard_x;
 static float         scoreboard_y;
 static float         scoreboard_w;
 static float         scoreboard_h;
 static qboolean      scoreboard_header;
-cvar_t              *cl_playintro;
-cvar_t              *cl_movieaudio;
 
-unsigned char        UIListCtrlItem[8];
+// Added back in MoH Arena (upstream removed them in 824f9fa7): the stock HUD's, ui_legacy 1's (UI_LegacyHud)
+static cvar_t       *ui_weaponsbar;
+static cvar_t       *ui_weaponsbartime;
+static cvar_t       *ui_compass;
 
 static const float maxWidthRes  = 1920;
 static const float maxHeightRes = 1080;
 
-inventory_t              client_inv;
-bind_t                   client_bind;
 static str               scoreboard_menuname;
 static str               ui_sCurrentLoadingMenu;
-static Container<Menu *> hudList;
 
 const UColor UWhiteChatMessageColor(0.75, 0.75, 0.75);
 const UColor URedChatMessageColor(1.0, 0.333, 0.333);
 const UColor UGreenChatMessageColor(0.0, 1.0, 0.333, 1.0);
-
-void UI_MultiplayerMenuWidgetsUpdate(void);
-void UI_MultiplayerMainMenuWidgetsUpdate(void);
-void UI_MainMenuWidgetsUpdate(void);
-
-static UIRect2D getDefaultGMBoxRectangle(void);
-static UIRect2D getDefaultDMBoxRectangle(void);
 
 class ConsoleHider : public Listener
 {
@@ -209,31 +152,15 @@ static void ConsoleCommandHandler(const char *txt)
 /*
 ====================
 getDefaultConsoleRectangle
+
+Changed: the console windows' frames are their defaults alone (stock's
+ui_saveconsolepos kept the ~ console's in ui_consoleposition, read back
+less the screen's size: all three off the screen)
 ====================
 */
 static UIRect2D getDefaultConsoleRectangle(void)
 {
-    float    f[4];
-    int      i;
-    UIRect2D rect;
-
-    if (sscanf(ui_consoleposition->string, "%f %f %f %f", &f[0], &f[1], &f[2], &f[3]) == 4) {
-        for (i = 0; i < 4; i++) {
-            f[i] = floor(f[i]);
-        }
-
-        rect.pos.x       = f[0] - uid.vidWidth;
-        rect.pos.y       = f[1] - uid.vidHeight;
-        rect.size.width  = f[2] + 50.0;
-        rect.size.height = f[3] + 50.0;
-    } else {
-        rect.pos.x       = 25.0;
-        rect.pos.y       = 25.0;
-        rect.size.width  = (uid.vidWidth - 50);
-        rect.size.height = (uid.vidHeight / 2);
-    }
-
-    return rect;
+    return UIRect2D(25, 25, uid.vidWidth - 50, uid.vidHeight / 2);
 }
 
 class DMConsoleHider : public Listener
@@ -247,7 +174,6 @@ public:
 
 CLASS_DECLARATION(Listener, DMConsoleHider, NULL) {
     {&UIFloatingWindow::W_ClosePressed, &DMConsoleHider::HideDMConsole},
-    {&W_Deactivated,                    &DMConsoleHider::HideDMConsole},
     {&W_Destroyed,                      &DMConsoleHider::DeadDMConsole},
     {NULL,                              NULL                          }
 };
@@ -269,761 +195,164 @@ static DMConsoleHider s_dmconsolehider;
 
 /*
 ====================
-GetClientState
+UI_CompleteLine
+
+Added: Tab in the ~ console. The engine's completion (Field_AutoComplete, as in the
+dedicated server's console): the line's last word, a command's argument by the command's
+own completion (set and the others a cvar, exec a config, map and the others a map); the
+matches listed when more than one; a cvar's value shown when one is completed
 ====================
 */
-static void GetClientState(uiClientState_t *state)
+static void UI_CompleteLine(char *line, int size)
 {
-    state->connectPacketCount = clc.connectPacketCount;
-    state->connState          = clc.state;
-    Q_strncpyz(state->servername, clc.servername, sizeof(state->servername));
-    Q_strncpyz(state->updateInfoString, cls.updateInfoString, sizeof(state->updateInfoString));
-    Q_strncpyz(state->messageString, clc.serverMessage, sizeof(state->messageString));
-    state->clientNum = cl.snap.ps.clientNum;
-}
+    field_t field;
+    char   *word;
+    cvar_t *var;
+    size_t  len;
 
-/*
-====================
-LAN_LoadCachedServers
-====================
-*/
-void LAN_LoadCachedServers(void)
-{
-    int          size;
-    fileHandle_t fileIn;
-    cls.numglobalservers = cls.nummplayerservers = cls.numfavoriteservers = 0;
-    cls.numGlobalServerAddresses                                          = 0;
-    if (FS_BaseDir_FOpenFileRead("servercache.dat", &fileIn)) {
-        FS_Read(&cls.numglobalservers, sizeof(int), fileIn);
-        FS_Read(&cls.nummplayerservers, sizeof(int), fileIn);
-        FS_Read(&cls.numfavoriteservers, sizeof(int), fileIn);
-        FS_Read(&size, sizeof(int), fileIn);
-        if (size == sizeof(cls.globalServers) + sizeof(cls.favoriteServers) + sizeof(cls.mplayerServers)) {
-            FS_Read(&cls.globalServers, sizeof(cls.globalServers), fileIn);
-            FS_Read(&cls.mplayerServers, sizeof(cls.mplayerServers), fileIn);
-            FS_Read(&cls.favoriteServers, sizeof(cls.favoriteServers), fileIn);
-        } else {
-            cls.numglobalservers = cls.nummplayerservers = cls.numfavoriteservers = 0;
-            cls.numGlobalServerAddresses                                          = 0;
-        }
-        FS_FCloseFile(fileIn);
-    }
-}
-
-/*
-====================
-LAN_SaveServersToCache
-====================
-*/
-void LAN_SaveServersToCache(void)
-{
-    int          size;
-    fileHandle_t fileOut = FS_BaseDir_FOpenFileWrite_HomeData("servercache.dat");
-    FS_Write(&cls.numglobalservers, sizeof(int), fileOut);
-    FS_Write(&cls.nummplayerservers, sizeof(int), fileOut);
-    FS_Write(&cls.numfavoriteservers, sizeof(int), fileOut);
-    size = sizeof(cls.globalServers) + sizeof(cls.favoriteServers) + sizeof(cls.mplayerServers);
-    FS_Write(&size, sizeof(int), fileOut);
-    FS_Write(&cls.globalServers, sizeof(cls.globalServers), fileOut);
-    FS_Write(&cls.mplayerServers, sizeof(cls.mplayerServers), fileOut);
-    FS_Write(&cls.favoriteServers, sizeof(cls.favoriteServers), fileOut);
-    FS_FCloseFile(fileOut);
-}
-
-/*
-====================
-LAN_ResetPings
-====================
-*/
-static void LAN_ResetPings(int source)
-{
-    int           count, i;
-    serverInfo_t *servers = NULL;
-    count                 = 0;
-
-    switch (source) {
-    case AS_LOCAL:
-        servers = &cls.localServers[0];
-        count   = MAX_OTHER_SERVERS;
-        break;
-    case AS_MPLAYER:
-        servers = &cls.mplayerServers[0];
-        count   = MAX_OTHER_SERVERS;
-        break;
-    case AS_GLOBAL:
-        servers = &cls.globalServers[0];
-        count   = MAX_GLOBAL_SERVERS;
-        break;
-    case AS_FAVORITES:
-        servers = &cls.favoriteServers[0];
-        count   = MAX_OTHER_SERVERS;
-        break;
-    }
-    if (servers) {
-        for (i = 0; i < count; i++) {
-            servers[i].ping = -1;
-        }
-    }
-}
-
-/*
-====================
-LAN_AddServer
-====================
-*/
-static int LAN_AddServer(int source, const char *name, const char *address)
-{
-    int           max, *count, i;
-    netadr_t      adr;
-    serverInfo_t *servers = NULL;
-    max                   = MAX_OTHER_SERVERS;
-    count                 = NULL;
-
-    switch (source) {
-    case AS_LOCAL:
-        count   = &cls.numlocalservers;
-        servers = &cls.localServers[0];
-        break;
-    case AS_MPLAYER:
-        count   = &cls.nummplayerservers;
-        servers = &cls.mplayerServers[0];
-        break;
-    case AS_GLOBAL:
-        max     = MAX_GLOBAL_SERVERS;
-        count   = &cls.numglobalservers;
-        servers = &cls.globalServers[0];
-        break;
-    case AS_FAVORITES:
-        count   = &cls.numfavoriteservers;
-        servers = &cls.favoriteServers[0];
-        break;
-    }
-    if (servers && *count < max) {
-        NET_StringToAdr(address, &adr, NA_IP);
-        for (i = 0; i < *count; i++) {
-            if (NET_CompareAdr(servers[i].adr, adr)) {
-                break;
-            }
-        }
-        if (i >= *count) {
-            servers[*count].adr = adr;
-            Q_strncpyz(servers[*count].hostName, name, sizeof(servers[*count].hostName));
-            servers[*count].visible = qtrue;
-            (*count)++;
-            return 1;
-        }
-        return 0;
-    }
-    return -1;
-}
-
-/*
-====================
-LAN_RemoveServer
-====================
-*/
-static void LAN_RemoveServer(int source, const char *addr)
-{
-    int          *count, i;
-    serverInfo_t *servers = NULL;
-    count                 = NULL;
-    switch (source) {
-    case AS_LOCAL:
-        count   = &cls.numlocalservers;
-        servers = &cls.localServers[0];
-        break;
-    case AS_MPLAYER:
-        count   = &cls.nummplayerservers;
-        servers = &cls.mplayerServers[0];
-        break;
-    case AS_GLOBAL:
-        count   = &cls.numglobalservers;
-        servers = &cls.globalServers[0];
-        break;
-    case AS_FAVORITES:
-        count   = &cls.numfavoriteservers;
-        servers = &cls.favoriteServers[0];
-        break;
-    }
-    if (servers) {
-        netadr_t comp;
-        NET_StringToAdr(addr, &comp, NA_IP);
-        for (i = 0; i < *count; i++) {
-            if (NET_CompareAdr(comp, servers[i].adr)) {
-                int j = i;
-                while (j < *count - 1) {
-                    Com_Memcpy(&servers[j], &servers[j + 1], sizeof(servers[j]));
-                    j++;
-                }
-                (*count)--;
-                break;
-            }
-        }
-    }
-}
-
-/*
-====================
-LAN_GetServerCount
-====================
-*/
-static int LAN_GetServerCount(int source)
-{
-    switch (source) {
-    case AS_LOCAL:
-        return cls.numlocalservers;
-        break;
-    case AS_MPLAYER:
-        return cls.nummplayerservers;
-        break;
-    case AS_GLOBAL:
-        return cls.numglobalservers;
-        break;
-    case AS_FAVORITES:
-        return cls.numfavoriteservers;
-        break;
-    }
-    return 0;
-}
-
-/*
-====================
-LAN_GetLocalServerAddressString
-====================
-*/
-static void LAN_GetServerAddressString(int source, int n, char *buf, int buflen)
-{
-    switch (source) {
-    case AS_LOCAL:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            Q_strncpyz(buf, NET_AdrToString(cls.localServers[n].adr), buflen);
-            return;
-        }
-        break;
-    case AS_MPLAYER:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            Q_strncpyz(buf, NET_AdrToString(cls.mplayerServers[n].adr), buflen);
-            return;
-        }
-        break;
-    case AS_GLOBAL:
-        if (n >= 0 && n < MAX_GLOBAL_SERVERS) {
-            Q_strncpyz(buf, NET_AdrToString(cls.globalServers[n].adr), buflen);
-            return;
-        }
-        break;
-    case AS_FAVORITES:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            Q_strncpyz(buf, NET_AdrToString(cls.favoriteServers[n].adr), buflen);
-            return;
-        }
-        break;
-    }
-    buf[0] = '\0';
-}
-
-/*
-====================
-LAN_GetServerInfo
-====================
-*/
-static void LAN_GetServerInfo(int source, int n, char *buf, int buflen)
-{
-    char          info[MAX_STRING_CHARS];
-    serverInfo_t *server = NULL;
-    info[0]              = '\0';
-    switch (source) {
-    case AS_LOCAL:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            server = &cls.localServers[n];
-        }
-        break;
-    case AS_MPLAYER:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            server = &cls.mplayerServers[n];
-        }
-        break;
-    case AS_GLOBAL:
-        if (n >= 0 && n < MAX_GLOBAL_SERVERS) {
-            server = &cls.globalServers[n];
-        }
-        break;
-    case AS_FAVORITES:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            server = &cls.favoriteServers[n];
-        }
-        break;
-    }
-    if (server && buf) {
-        buf[0] = '\0';
-        Info_SetValueForKey(info, "hostname", server->hostName);
-        Info_SetValueForKey(info, "mapname", server->mapName);
-        Info_SetValueForKey(info, "clients", va("%i", server->clients));
-        Info_SetValueForKey(info, "sv_maxclients", va("%i", server->maxClients));
-        Info_SetValueForKey(info, "ping", va("%i", server->ping));
-        Info_SetValueForKey(info, "minping", va("%i", server->minPing));
-        Info_SetValueForKey(info, "maxping", va("%i", server->maxPing));
-        Info_SetValueForKey(info, "game", server->game);
-        Info_SetValueForKey(info, "gametype", va("%i", server->gameType));
-        Info_SetValueForKey(info, "nettype", va("%i", server->netType));
-        Info_SetValueForKey(info, "addr", NET_AdrToString(server->adr));
-        Q_strncpyz(buf, info, buflen);
-    } else {
-        if (buf) {
-            buf[0] = '\0';
-        }
-    }
-}
-
-/*
-====================
-LAN_GetServerPing
-====================
-*/
-static int LAN_GetServerPing(int source, int n)
-{
-    serverInfo_t *server = NULL;
-    switch (source) {
-    case AS_LOCAL:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            server = &cls.localServers[n];
-        }
-        break;
-    case AS_MPLAYER:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            server = &cls.mplayerServers[n];
-        }
-        break;
-    case AS_GLOBAL:
-        if (n >= 0 && n < MAX_GLOBAL_SERVERS) {
-            server = &cls.globalServers[n];
-        }
-        break;
-    case AS_FAVORITES:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            server = &cls.favoriteServers[n];
-        }
-        break;
-    }
-    if (server) {
-        return server->ping;
-    }
-    return -1;
-}
-
-/*
-====================
-LAN_GetServerPtr
-====================
-*/
-static serverInfo_t *LAN_GetServerPtr(int source, int n)
-{
-    switch (source) {
-    case AS_LOCAL:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            return &cls.localServers[n];
-        }
-        break;
-    case AS_MPLAYER:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            return &cls.mplayerServers[n];
-        }
-        break;
-    case AS_GLOBAL:
-        if (n >= 0 && n < MAX_GLOBAL_SERVERS) {
-            return &cls.globalServers[n];
-        }
-        break;
-    case AS_FAVORITES:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            return &cls.favoriteServers[n];
-        }
-        break;
-    }
-    return NULL;
-}
-
-/*
-====================
-LAN_CompareServers
-====================
-*/
-static int LAN_CompareServers(int source, int sortKey, int sortDir, int s1, int s2)
-{
-    int           res;
-    serverInfo_t *server1, *server2;
-
-    server1 = LAN_GetServerPtr(source, s1);
-    server2 = LAN_GetServerPtr(source, s2);
-    if (!server1 || !server2) {
-        return 0;
-    }
-
-    res = 0;
-    switch (sortKey) {
-    case SORT_HOST:
-        res = Q_stricmp(server1->hostName, server2->hostName);
-        break;
-
-    case SORT_MAP:
-        res = Q_stricmp(server1->mapName, server2->mapName);
-        break;
-    case SORT_CLIENTS:
-        if (server1->clients < server2->clients) {
-            res = -1;
-        } else if (server1->clients > server2->clients) {
-            res = 1;
-        } else {
-            res = 0;
-        }
-        break;
-    case SORT_GAME:
-        if (server1->gameType < server2->gameType) {
-            res = -1;
-        } else if (server1->gameType > server2->gameType) {
-            res = 1;
-        } else {
-            res = 0;
-        }
-        break;
-    case SORT_PING:
-        if (server1->ping < server2->ping) {
-            res = -1;
-        } else if (server1->ping > server2->ping) {
-            res = 1;
-        } else {
-            res = 0;
-        }
-        break;
-    }
-
-    if (sortDir) {
-        if (res < 0) {
-            return 1;
-        }
-        if (res > 0) {
-            return -1;
-        }
-        return 0;
-    }
-    return res;
-}
-
-/*
-====================
-LAN_GetPingQueueCount
-====================
-*/
-static int LAN_GetPingQueueCount(void)
-{
-    return (CL_GetPingQueueCount());
-}
-
-/*
-====================
-LAN_ClearPing
-====================
-*/
-static void LAN_ClearPing(int n)
-{
-    CL_ClearPing(n);
-}
-
-/*
-====================
-LAN_GetPing
-====================
-*/
-static void LAN_GetPing(int n, char *buf, int buflen, int *pingtime)
-{
-    CL_GetPing(n, buf, buflen, pingtime);
-}
-
-/*
-====================
-LAN_GetPingInfo
-====================
-*/
-static void LAN_GetPingInfo(int n, char *buf, int buflen)
-{
-    CL_GetPingInfo(n, buf, buflen);
-}
-
-/*
-====================
-LAN_MarkServerVisible
-====================
-*/
-static void LAN_MarkServerVisible(int source, int n, qboolean visible)
-{
-    if (n == -1) {
-        int           count  = MAX_OTHER_SERVERS;
-        serverInfo_t *server = NULL;
-        switch (source) {
-        case AS_LOCAL:
-            server = &cls.localServers[0];
-            break;
-        case AS_MPLAYER:
-            server = &cls.mplayerServers[0];
-            break;
-        case AS_GLOBAL:
-            server = &cls.globalServers[0];
-            count  = MAX_GLOBAL_SERVERS;
-            break;
-        case AS_FAVORITES:
-            server = &cls.favoriteServers[0];
-            break;
-        }
-        if (server) {
-            for (n = 0; n < count; n++) {
-                server[n].visible = visible;
-            }
-        }
-
-    } else {
-        switch (source) {
-        case AS_LOCAL:
-            if (n >= 0 && n < MAX_OTHER_SERVERS) {
-                cls.localServers[n].visible = visible;
-            }
-            break;
-        case AS_MPLAYER:
-            if (n >= 0 && n < MAX_OTHER_SERVERS) {
-                cls.mplayerServers[n].visible = visible;
-            }
-            break;
-        case AS_GLOBAL:
-            if (n >= 0 && n < MAX_GLOBAL_SERVERS) {
-                cls.globalServers[n].visible = visible;
-            }
-            break;
-        case AS_FAVORITES:
-            if (n >= 0 && n < MAX_OTHER_SERVERS) {
-                cls.favoriteServers[n].visible = visible;
-            }
-            break;
-        }
-    }
-}
-
-/*
-=======================
-LAN_ServerIsVisible
-=======================
-*/
-static int LAN_ServerIsVisible(int source, int n)
-{
-    switch (source) {
-    case AS_LOCAL:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            return cls.localServers[n].visible;
-        }
-        break;
-    case AS_MPLAYER:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            return cls.mplayerServers[n].visible;
-        }
-        break;
-    case AS_GLOBAL:
-        if (n >= 0 && n < MAX_GLOBAL_SERVERS) {
-            return cls.globalServers[n].visible;
-        }
-        break;
-    case AS_FAVORITES:
-        if (n >= 0 && n < MAX_OTHER_SERVERS) {
-            return cls.favoriteServers[n].visible;
-        }
-        break;
-    }
-    return qfalse;
-}
-
-/*
-=======================
-LAN_UpdateVisiblePings
-=======================
-*/
-qboolean LAN_UpdateVisiblePings(int source)
-{
-    return CL_UpdateVisiblePings_f(source);
-}
-
-/*
-====================
-LAN_GetServerStatus
-====================
-*/
-int LAN_GetServerStatus(const char *serverAddress, char *serverStatus, int maxLen)
-{
-    return CL_ServerStatus(serverAddress, serverStatus, maxLen);
-}
-
-/*
-====================
-CL_GetGlConfig
-====================
-*/
-static void CL_GetGlconfig(glconfig_t *config)
-{
-    *config = cls.glconfig;
-}
-
-/*
-====================
-CL_GetClipboardData
-====================
-*/
-static void CL_GetClipboardData(char *buf, int buflen)
-{
-    char *cbd;
-
-    cbd = Sys_GetClipboardData();
-
-    if (!cbd) {
-        *buf = 0;
+    // (Field_CompleteCommand reads the character before an empty line)
+    if (!line[strspn(line, " \"")] || strlen(line) >= sizeof(field.buffer)) {
         return;
     }
 
-    Q_strncpyz(buf, cbd, buflen);
+    Field_Clear(&field);
+    Q_strncpyz(field.buffer, line, sizeof(field.buffer));
+    field.cursor = strlen(field.buffer);
+    Field_AutoComplete(&field);
 
-    Z_Free(cbd);
-}
+    if (!strcmp(field.buffer, line)) {
+        return;
+    }
+    Q_strncpyz(line, field.buffer, size);
 
-/*
-====================
-Key_KeynumToStringBuf
-====================
-*/
-static void Key_KeynumToStringBuf(int keynum, char *buf, int buflen)
-{
-    Q_strncpyz(buf, Key_KeynumToString(keynum), buflen);
-}
-
-/*
-====================
-Key_GetBindingBuf
-====================
-*/
-static void Key_GetBindingBuf(int keynum, char *buf, int buflen)
-{
-    const char *value;
-
-    value = Key_GetBinding(keynum);
-    if (value) {
-        Q_strncpyz(buf, value, buflen);
-    } else {
-        *buf = 0;
+    // a word completed whole (a space after it): a cvar's value
+    len = strlen(field.buffer);
+    if (field.buffer[len - 1] != ' ') {
+        return;
+    }
+    field.buffer[len - 1] = 0;
+    for (word = field.buffer + len - 1; word > field.buffer && !strchr(" ;\"", word[-1]); word--) {}
+    if (*word == '\\' || *word == '/') {
+        word++;
+    }
+    var = Cvar_FindVar(word);
+    if (var) {
+        Com_Printf("    %s = \"%s\"\n", var->name, var->string);
     }
 }
 
 /*
 ====================
-GetConfigString
-====================
-*/
-static int GetConfigString(int index, char *buf, int size)
-{
-    int offset;
-
-    if (index < 0 || index >= MAX_CONFIGSTRINGS) {
-        return qfalse;
-    }
-
-    offset = cl.gameState.stringOffsets[index];
-    if (!offset) {
-        if (size) {
-            buf[0] = 0;
-        }
-        return qfalse;
-    }
-
-    Q_strncpyz(buf, cl.gameState.stringData + offset, size);
-
-    return qtrue;
-}
-
-/*
-====================
-FloatAsInt
-====================
-*/
-static int FloatAsInt(float f)
-{
-    int temp;
-
-    *(float *)&temp = f;
-
-    return temp;
-}
-
-qboolean UI_usesUniqueCDKey(void)
-{
-    return qfalse;
-}
-
-/*
-====================
-getDefaultConsoleRectangle
+getDefaultDMConsoleRectangle
 ====================
 */
 static UIRect2D getDefaultDMConsoleRectangle(void)
 {
-    float    f[4];
-    int      i;
-    UIRect2D rect;
+    const float top = uid.vidHeight * 0.58;
 
-    if (sscanf(ui_consoleposition->string, "%f %f %f %f", &f[0], &f[1], &f[2], &f[3]) == 4) {
-        for (i = 0; i < 4; i++) {
-            f[i] = floor(f[i]);
-        }
-
-        rect.pos.x       = f[0] - uid.vidWidth;
-        rect.pos.y       = f[1] - uid.vidHeight;
-        rect.size.width  = f[2] + 50.0;
-        rect.size.height = f[3] + 50.0;
-    } else {
-        rect.pos.x       = 0;
-        rect.pos.y       = uid.vidHeight * 0.58;
-        rect.size.width  = uid.vidWidth;
-        rect.size.height = uid.vidHeight * 0.415;
-    }
-
-    return rect;
+    // Changed: to the screen's bottom (stock's 0.415 of its height left 0.5% of it under the window)
+    return UIRect2D(0, top, uid.vidWidth, uid.vidHeight - top);
 }
 
 /*
 ====================
-getDefaultConsoleRectangle
+UI_LegacyBoxScreenWidth
+
+Added back in MoH Arena (upstream's getScreenWidth, removed in 824f9fa7)
+====================
+*/
+static float UI_LegacyBoxScreenWidth(void)
+{
+    return uid.bHighResScaling ? maxWidthRes : uid.vidWidth;
+}
+
+/*
+====================
+getDefaultDMBoxRectangle
+
+Added back in MoH Arena (upstream removed it in 824f9fa7): the stock chat
+box's, at the top right of the stock compass
+====================
+*/
+static UIRect2D getDefaultDMBoxRectangle(void)
+{
+    const float screenWidth = UI_LegacyBoxScreenWidth();
+    const float width       = screenWidth * uid.scaleRes[0] * Cvar_VariableValue("ui_compass_scale") * 0.2f;
+
+    return UIRect2D(width, 0, (screenWidth - (width + 192.0f)) * uid.scaleRes[0], 120.0f * uid.scaleRes[1]);
+}
+
+/*
+====================
+getDefaultGMBoxRectangle
+
+Added back in MoH Arena (upstream removed it in 824f9fa7): the stock
+game-message box's, under the stock compass and the chat box
+====================
+*/
+static UIRect2D getDefaultGMBoxRectangle(void)
+{
+    const UIRect2D dmRect = getDefaultDMBoxRectangle();
+    const float    y      = dmRect.size.height + dmRect.pos.y;
+    float          height = uid.vidHeight * Cvar_VariableValue("ui_compass_scale") * 0.25f;
+
+    if (height < y) {
+        height = y;
+    }
+
+    return UIRect2D(20.0f, height, (UI_LegacyBoxScreenWidth() - 20) * uid.scaleRes[0], 128.0f * uid.scaleRes[1]);
+}
+
+/*
+====================
+UI_LegacyBoxes
+
+Added back in MoH Arena (upstream removed them in 824f9fa7): the stock
+game-message and chat boxes, made with ui_legacy 1 only (the Reloaded HUD
+shows its own otherwise)
+====================
+*/
+static void UI_LegacyBoxes_Show(bool show)
+{
+    if (gmbox) {
+        gmbox->setRealShow(show);
+    }
+    if (dmbox) {
+        dmbox->setRealShow(show);
+    }
+}
+
+static void UI_LegacyBoxes(void)
+{
+    if (!MoHArena_LegacyUI()) {
+        return;
+    }
+    if (!gmbox) {
+        gmbox = new UIGMBox;
+        gmbox->Create(getDefaultGMBoxRectangle(), UHudColor, UHudColor, 0.0);
+        gmbox->setAlwaysOnBottom(true);
+        gmbox->setBorderStyle(border_none);
+    }
+    if (!dmbox) {
+        dmbox = new UIDMBox;
+        dmbox->Create(getDefaultDMBoxRectangle(), UHudColor, UHudColor, 0.0);
+        dmbox->setAlwaysOnBottom(true);
+        dmbox->setBorderStyle(border_outline);
+    }
+}
+
+/*
+====================
+getQuickMessageDMConsoleRectangle
 ====================
 */
 static UIRect2D getQuickMessageDMConsoleRectangle(void)
 {
-    float    f[4];
-    int      i;
-    UIRect2D rect;
-
-    if (sscanf(ui_consoleposition->string, "%f %f %f %f", &f[0], &f[1], &f[2], &f[3]) == 4) {
-        for (i = 0; i < 4; i++) {
-            f[i] = floor(f[i]);
-        }
-
-        rect.pos.x       = f[0] - uid.vidWidth;
-        rect.pos.y       = f[1] - uid.vidHeight;
-        rect.size.width  = f[2] + 50.0;
-        rect.size.height = f[3] + 50.0;
-    } else {
-        rect.pos.x      = 0;
-        rect.pos.y      = uid.vidHeight * 0.66;
-        rect.size.width = uid.vidWidth;
-        // Fixed in 2.0
-        //  Was 38.0 in 1.11 and below
-        //  This prevents characters to be seen from the DM console
-        //  in the quick message console
-        // Changed in Omaha: title bar and text grow with ui_scale
-        rect.size.height = 36.0 * uid.scaleRes[1] * UI_GetUserUiScale();
-    }
-
-    return rect;
+    // Fixed in 2.0
+    //  Was 38.0 in 1.11 and below
+    //  This prevents characters to be seen from the DM console
+    //  in the quick message console
+    return UIRect2D(0, uid.vidHeight * 0.66, uid.vidWidth, 36.0 * uid.scaleRes[1]);
 }
 
 /*
@@ -1033,22 +362,7 @@ UI_DMMessageModesMatch
 */
 static qboolean UI_DMMessageModesMatch(int iMode)
 {
-    qboolean bQuickMessage = qfalse;
-
-    if (iMode && (iMode != 300 || dm_console->GetQuickMessageMode())) {
-        if (iMode < 0) {
-            bQuickMessage = qtrue;
-            iMode         = -iMode;
-        }
-
-        if (dm_console->GetQuickMessageMode() == bQuickMessage) {
-            return dm_console->GetMessageMode() == iMode;
-        } else {
-            return qfalse;
-        }
-    } else {
-        return qtrue;
-    }
+    return dm_console->GetQuickMessageMode() == (iMode < 0) && dm_console->GetMessageMode() == abs(iMode);
 }
 
 /*
@@ -1069,10 +383,6 @@ static void UI_SetDMConsoleMode(int iMode)
     if (iMode < 0) {
         bQuickMessage = qtrue;
         iMode         = -iMode;
-    }
-
-    if (iMode == 300) {
-        iMode = dm_console->GetMessageMode();
     }
 
     if (dm_console->GetQuickMessageMode()) {
@@ -1100,23 +410,8 @@ static void UI_SetDMConsoleMode(int iMode)
             );
         }
     } else {
-        if (iMode == 100) {
-            dm_console->setTitle(Sys_LV_CL_ConvertString(
-                "Chat Window (Enter to send/close) (all|team|private to change mode) : Messaging to All"
-            ));
-        } else if (iMode == 200) {
-            dm_console->setTitle(Sys_LV_CL_ConvertString(
-                "Chat Window (Enter to send/close) (all|team|private to change mode) : Messaging to Team"
-            ));
-        } else {
-            dm_console->setTitle(
-                va("%s %i",
-                   Sys_LV_CL_ConvertString(
-                       "Chat Window (Enter to send/close) (all|team|private to change mode) : Messaging to Client"
-                   ),
-                   iMode)
-            );
-        }
+        // Changed: the chat window (F6) is All's alone, its history's: no modes typed in it
+        dm_console->setTitle("Chat Window (Enter to send/close)");
     }
 }
 
@@ -1141,20 +436,6 @@ static void DMConsoleCommandHandler(const char *txt)
 
 /*
 ====================
-getScreenWidth
-====================
-*/
-static float getScreenWidth()
-{
-    if (uid.bHighResScaling) {
-        return maxWidthRes;
-    } else {
-        return uid.vidWidth;
-    }
-}
-
-/*
-====================
 getNewConsole
 ====================
 */
@@ -1166,6 +447,9 @@ UIFloatingConsole *getNewConsole()
     console->Create(NULL, getDefaultConsoleRectangle(), consoleName, UWindowColor, UHudColor);
     console->setConsoleHandler(ConsoleCommandHandler);
     console->setConsoleBackground(UBlack, 0.8f);
+    // Added: read here, so a change takes effect when the console is made again (the next start)
+    Cvar_CheckRange(con_scrollback, MAX_CONSOLE_ITEMS, 4000, qtrue);
+    console->setScrollback(con_scrollback->integer);
     console->setShow(false);
     console->Connect(&s_consolehider, UIFloatingWindow::W_ClosePressed, UIFloatingWindow::W_ClosePressed);
     console->Connect(&s_consolehider, W_Destroyed, W_Destroyed);
@@ -1186,7 +470,7 @@ UIFloatingDMConsole *getNewDMConsole()
     console->Create(
         NULL,
         getDefaultDMConsoleRectangle(),
-        "Chat Window (Enter to send/close) (all|team|private to change message mode) : Messaging to All",
+        "Chat Window (Enter to send/close)",
         UWindowColor,
         UHudColor
     );
@@ -1200,135 +484,12 @@ UIFloatingDMConsole *getNewDMConsole()
     event = new Event(EV_Widget_Disable);
     console->PassEventToWidget("closebutton", event);
 
-    event = new Event(EV_Widget_Disable);
-    console->PassEventToWidget("minimizebutton", event);
-
     return console;
 }
 
 /*
 ====================
-getDefaultGMBoxRectangle
-====================
-*/
-static UIRect2D getDefaultGMBoxRectangle(void)
-{
-    UIRect2D dmRect = getDefaultDMBoxRectangle();
-    float    height = uid.vidHeight * ui_compass_scale->value * 0.25f;
-    float    y      = dmRect.size.height + dmRect.pos.y;
-    // Added in Omaha: plaque grows with ui_scale, clamped to the screen
-    float    scale  = UI_GetMessageBoxUiScale();
-    float    w      = (getScreenWidth() - 20) * uid.scaleRes[0] * scale;
-
-    if (height < y) {
-        height = y;
-    }
-
-    if (w > uid.vidWidth - 20.0f) {
-        w = uid.vidWidth - 20.0f;
-    }
-
-    return UIRect2D(20.0f, height, w, 128.0f * uid.scaleRes[1] * scale);
-}
-
-/*
-====================
-getDefaultDMBoxRectangle
-====================
-*/
-static UIRect2D getDefaultDMBoxRectangle(void)
-{
-    float width;
-    float screenWidth = getScreenWidth();
-    // Added in Omaha: plaque grows with ui_scale, clamped to the screen
-    float scale = UI_GetMessageBoxUiScale();
-    float w;
-
-    width = screenWidth * uid.scaleRes[0] * ui_compass_scale->value * 0.2f;
-    w     = (screenWidth - (width + 192.0f)) * uid.scaleRes[0] * scale;
-    if (w > uid.vidWidth - width) {
-        w = uid.vidWidth - width;
-    }
-
-    return UIRect2D(width, 0, w, 120.0f * uid.scaleRes[1] * scale);
-}
-
-/*
-====================
-UI_GetMessageBoxUiScale
-====================
-*/
-float UI_GetMessageBoxUiScale(void)
-{
-    if (CL_UIR_UseModernHudPack()) {
-        return 1.0f;
-    }
-
-    return UI_GetUserUiScale();
-}
-
-/*
-====================
-UI_ApplyFakkOverlayUiScale
-
-Added in Omaha: cheap per-frame check; re-lays out consoles, chat,
-miniconsole and message boxes only when their effective scale changed.
-====================
-*/
-void UI_ApplyFakkOverlayUiScale(void)
-{
-    static float s_lastUserScale       = -1.0f;
-    static float s_lastMessageBoxScale = -1.0f;
-    const float  userScale             = UI_GetUserUiScale();
-    const float  messageBoxScale       = UI_GetMessageBoxUiScale();
-
-    if (fabsf(userScale - s_lastUserScale) > 0.001f) {
-        s_lastUserScale = userScale;
-
-        if (fakk_console) {
-            fakk_console->ApplyUiScale();
-        }
-        if (developer_console) {
-            developer_console->ApplyUiScale();
-        }
-        if (dm_console) {
-            if (dm_console->GetQuickMessageMode()) {
-                dm_console->setFrame(getQuickMessageDMConsoleRectangle());
-            }
-            dm_console->ApplyUiScale();
-        }
-        if (mini_console) {
-            mini_console->OnSizeChanged(NULL);
-        }
-    }
-
-    if (fabsf(messageBoxScale - s_lastMessageBoxScale) > 0.001f) {
-        s_lastMessageBoxScale = messageBoxScale;
-
-        if (gmbox) {
-            gmbox->setFrame(getDefaultGMBoxRectangle());
-            gmbox->OnSizeChanged(NULL);
-        }
-        if (dmbox) {
-            dmbox->setFrame(getDefaultDMBoxRectangle());
-            dmbox->OnSizeChanged(NULL);
-        }
-    }
-}
-
-/*
-====================
-UI_GetObjectivesTop
-====================
-*/
-float UI_GetObjectivesTop(void)
-{
-    return getDefaultGMBoxRectangle().pos.y;
-}
-
-/*
-====================
-UI_GetObjectivesTop
+UI_GetHighResolutionScale
 ====================
 */
 void UI_GetHighResolutionScale(vec2_t scale)
@@ -1343,41 +504,311 @@ void UI_GetHighResolutionScale(vec2_t scale)
 
 /*
 ====================
-UI_ShowHudList
+UI_CompHuds
+
+Added: the Competitive HUD's menus (cg_hudstyle 1 to 3, ui/hud_comp_*.urc),
+shown in place of the stock HUD's
 ====================
 */
-void UI_ShowHudList(void)
+static void UI_CompHuds(bool show, bool messages)
 {
-    for (int i = 1; i <= hudList.NumObjects(); i++) {
-        hudList.ObjectAt(i)->ForceShow();
+    static Menu     *menus[UI_COMPHUD_MENUS];
+    static UIWidget *containers[UI_COMPHUD_MENUS]; // (asked if shown every frame: the widget, not through the menu)
+    static bool      kept[UI_COMPHUD_MENUS];       // shown with the messages only
+    static int       generation = -1;
+
+    // found again when the menus change
+    if (generation != menuManager.Generation()) {
+        // (messages only: the menus with the game messages, the chat, the kills and the vote)
+        static const char *const messageMenus[] = {
+            "hud_comp_topleft_compass", "hud_comp_killfeed", "hud_comp_chat", "hud_comp_vote", "hud_comp_chattop"
+        };
+
+        generation = menuManager.Generation();
+        for (size_t i = 0; i < UI_COMPHUD_MENUS; i++) {
+            menus[i]      = menuManager.FindMenu(ui_compHudMenus[i]);
+            containers[i] = menus[i] ? menus[i]->GetContainerWidget() : NULL;
+            kept[i]       = false;
+            for (const char *name : messageMenus) {
+                kept[i] = kept[i] || !strcmp(ui_compHudMenus[i], name);
+            }
+        }
+    }
+    for (size_t i = 0; i < UI_COMPHUD_MENUS; i++) {
+        Menu      *hud = menus[i];
+        // (the bottom's health and ammo: cg_hudstyle's preset's; with ui_legacy 1 the messages' menus only if in
+        // its layout: the stock boxes show the messages, UI_LegacyBoxes)
+        const bool on  = (show && ui_compHudInLayout[i]) || (messages && kept[i] && (!MoHArena_LegacyUI() || ui_compHudInLayout[i]));
+
+        if (containers[i] && on != containers[i]->IsVisible()) {
+            if (on) {
+                hud->ForceShow();
+            } else {
+                hud->ForceHide();
+            }
+        }
     }
 }
 
 /*
 ====================
-UI_HideHudList
+UI_LegacyHud
+
+Added back in MoH Arena (upstream removed it in 824f9fa7, "Strip the stock
+HUD"): ui_legacy 1's HUD, the games' own ui/hud_*.urc. The health; the ammo
+of the weapon in hand (hud_ammo_<its name>, else hud_ammo_); the compass
+(ui_compass; on Spearhead and Breakthrough its size, ui_compass_scale); the
+weapons bar for ui_weaponsbartime ms after a weapon is picked up or
+changed (ui_weaponsbar: 0 never, 1 then, 2 always); and those the cgame and
+the server add (ui_addhud: the time limit, the frag limit, the score, a
+mod's). Not back: the inventory (hud_items, no widget) and hud_boss (no
+game has it). The Competitive HUD keeps the game messages, the chat, the
+kills, the vote, the bomb's stopwatch and the followed player's name
+(UI_CompHuds' legacy set, cl_uicomp.cpp's Classic places beside this
+compass); the cgame draws the Reloaded UI's crosshair, scopes and hitmarker
 ====================
 */
-void UI_HideHudList(void)
+static Menu             *hud_weapons;
+static Menu             *hud_health;
+static Menu             *hud_ammo;
+static Menu             *hud_compass;
+static std::vector<str>  ui_hudNames; // ui_addhud's, by name: found again when the menus change
+static std::vector<Menu *> ui_hudMenus;
+static int               ui_weapHudTime;
+static int               ui_lastWeapHudOwned, ui_lastWeapHudEquipped;
+
+static int ui_legacyHudGeneration = -1;
+
+// the menus found again when they change (a vid_restart, a mod's loaded), the weapons bar's state with them
+static void UI_LegacyHud_Find(void)
 {
-    for (int i = 1; i <= hudList.NumObjects(); i++) {
-        hudList.ObjectAt(i)->ForceHide();
+    int& generation = ui_legacyHudGeneration;
+
+    if (generation == menuManager.Generation()) {
+        return;
+    }
+    generation  = menuManager.Generation();
+    hud_weapons = menuManager.FindMenu("hud_weapons");
+    hud_health  = menuManager.FindMenu("hud_health");
+    hud_compass = menuManager.FindMenu("hud_compass");
+    hud_ammo    = NULL;
+    ui_hudMenus.clear();
+    for (const str& name : ui_hudNames) {
+        Menu *menu = menuManager.FindMenu(name);
+
+        if (menu) {
+            ui_hudMenus.push_back(menu);
+        }
+    }
+    ui_weapHudTime      = 0;
+    ui_lastWeapHudOwned = ui_lastWeapHudEquipped = 0;
+}
+
+// all forgotten, the menus about to go (CL_ShutdownUI)
+static void UI_LegacyHud_Forget(void)
+{
+    hud_weapons = hud_health = hud_ammo = hud_compass = NULL;
+    ui_hudNames.clear();
+    ui_hudMenus.clear();
+    ui_legacyHudGeneration = -1;
+}
+
+// every stock HUD menu hidden (no HUD, a menu over the game, the intermission, ui_legacy 0)
+static void UI_LegacyHud_Hide(void)
+{
+    Menu *const menus[] = {hud_weapons, hud_health, hud_ammo, hud_compass};
+
+    for (Menu *menu : menus) {
+        if (menu && menu->isVisible()) {
+            menu->ForceHide();
+        }
+    }
+    for (Menu *menu : ui_hudMenus) {
+        if (menu->isVisible()) {
+            menu->ForceHide();
+        }
+    }
+    ui_weapHudTime = 0;
+}
+
+// the weapons bar: each slot's empty picture off with a weapon in it, its highlight on with it in hand
+static void UI_LegacyHud_Weapons(void)
+{
+    static const char *const slots[6] = {"pistol", "rifle", "smg", "mg", "grenade", "heavy"};
+    const int                owned    = cl.snap.ps.stats[STAT_WEAPONS] & 0x3F;
+    const int                equipped = cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 0x3F;
+    const int                ownedDiff    = owned ^ ui_lastWeapHudOwned;
+    const int                equippedDiff = equipped ^ ui_lastWeapHudEquipped;
+
+    if (!hud_weapons) {
+        return;
+    }
+    if (!ui_weaponsbar->integer || (cl.snap.ps.pm_flags & PMF_NO_WEAPONBAR)) {
+        if (hud_weapons->isVisible()) {
+            hud_weapons->ForceHide();
+        }
+        ui_weapHudTime = 0;
+        return;
+    }
+    if (ui_weaponsbar->integer == 2 || ownedDiff || equippedDiff) {
+        ui_weapHudTime = cls.realtime + ui_weaponsbartime->integer;
+    }
+    for (int i = 0; i < 6; i++) {
+        const int bit = 1 << i;
+
+        if (ownedDiff & bit) {
+            hud_weapons->PassEventToWidget(va("%s_empty", slots[i]), new Event(owned & bit ? EV_Widget_Disable : EV_Widget_Enable));
+        }
+        if (equippedDiff & bit) {
+            hud_weapons->PassEventToWidget(
+                va("%s_equipped", slots[i]), new Event(equipped & bit ? EV_Widget_Enable : EV_Widget_Disable)
+            );
+        }
+    }
+    ui_lastWeapHudOwned    = owned;
+    ui_lastWeapHudEquipped = equipped;
+
+    if (!ui_weapHudTime || ui_weapHudTime < cls.realtime) {
+        ui_weapHudTime = 0;
+        if (hud_weapons->isVisible()) {
+            hud_weapons->ProcessEvent(EV_HideMenu);
+        }
+    } else if (!hud_weapons->isVisible()) {
+        Event *event = new Event(EV_ShowMenu);
+
+        event->AddInteger(false);
+        hud_weapons->ProcessEvent(event);
+    }
+}
+
+// the ammo's menu: the weapon in hand's, else the one with no weapon's
+static void UI_LegacyHud_Ammo(void)
+{
+    const int weapon = cl.snap.ps.activeItems[ITEM_WEAPON];
+    const str ammo   = str("hud_ammo_") + (weapon >= 0 && weapon < MAX_WEAPONS ? CL_ConfigString(CS_WEAPONS + weapon) : "");
+    Menu     *menu;
+
+    if (hud_ammo && !hud_ammo->m_name.icmp(ammo)) {
+        return;
+    }
+    menu = menuManager.FindMenu(ammo);
+    if (!menu) {
+        menu = menuManager.FindMenu("hud_ammo_");
+    }
+    if (menu && menu != hud_ammo) {
+        if (hud_ammo) {
+            hud_ammo->ForceHide();
+        }
+        hud_ammo = menu;
+    }
+}
+
+static void UI_LegacyHud_Frame(void)
+{
+    UI_LegacyHud_Find();
+    UI_LegacyHud_Weapons();
+    if (hud_health && !hud_health->isVisible()) {
+        hud_health->ForceShow();
+    }
+    UI_LegacyHud_Ammo();
+    if (hud_ammo && !hud_ammo->isVisible()) {
+        hud_ammo->ForceShow();
+    }
+    if (hud_compass && (ui_compass->integer != 0) != hud_compass->isVisible()) {
+        if (ui_compass->integer) {
+            hud_compass->ForceShow();
+        } else {
+            hud_compass->ForceHide();
+        }
+    }
+    for (Menu *menu : ui_hudMenus) {
+        if (!menu->isVisible()) {
+            menu->ForceShow();
+        }
+    }
+}
+
+// the stock HUD drawn over the game with no menus (cls.no_menus): the health, the ammo, the compass
+static void UI_LegacyHud_Draw(void)
+{
+    Menu *const menus[] = {hud_health, hud_ammo, ui_compass->integer ? hud_compass : NULL};
+
+    UI_LegacyHud_Find();
+    UI_LegacyHud_Ammo();
+    for (Menu *menu : menus) {
+        if (menu) {
+            menu->ForceShow();
+            menu->GetContainerWidget()->Display(uWinMan.getFrame(), 1.0);
+        }
     }
 }
 
 /*
 ====================
-UI_DisplayHudList
+UI_LegacyCompass
+
+Added in MoH Arena: the stock compass's frame on the screen while it shows
+(ui_legacy 1), for the Competitive HUD's Classic places beside it
+(cl_uicomp.cpp)
 ====================
 */
-void UI_DisplayHudList(void)
+qboolean UI_LegacyCompass(UIRect2D *frame)
 {
-    for (int i = 1; i <= hudList.NumObjects(); i++) {
-        Menu     *pMenu   = hudList.ObjectAt(i);
-        UIWidget *pWidget = pMenu->GetContainerWidget();
+    if (!MoHArena_LegacyUI() || !hud_compass || !hud_compass->isVisible()) {
+        return qfalse;
+    }
+    *frame = hud_compass->GetContainerWidget()->getFrame();
+    return qtrue;
+}
 
-        pMenu->ForceShow();
-        pWidget->Display(uWinMan.getFrame(), 1.0);
+/*
+====================
+UI_AddHud_f / UI_RemoveHud_f
+
+Added back in MoH Arena (upstream removed them in 824f9fa7): a HUD menu
+shown with the stock HUD, until removed (the cgame's time limit, frag limit
+and score; a server's or a mod's). Nothing with ui_legacy 0, as upstream's
+====================
+*/
+static void UI_AddHud_f(void)
+{
+    const char *name = Cmd_Argv(1);
+
+    if (!MoHArena_LegacyUI() || !*name) {
+        return;
+    }
+    for (const str& known : ui_hudNames) {
+        if (!known.icmp(name)) {
+            return;
+        }
+    }
+    Menu *hud = menuManager.FindMenu(name);
+
+    if (!hud) {
+        Com_DPrintf("Hud %s not found in menu system.\n", name);
+        return;
+    }
+    ui_hudNames.push_back(name);
+    ui_hudMenus.push_back(hud);
+}
+
+static void UI_RemoveHud_f(void)
+{
+    const char *name = Cmd_Argv(1);
+    Menu       *hud  = MoHArena_LegacyUI() ? menuManager.FindMenu(name) : NULL;
+
+    for (size_t i = 0; i < ui_hudNames.size(); i++) {
+        if (!ui_hudNames[i].icmp(name)) {
+            ui_hudNames.erase(ui_hudNames.begin() + i);
+            break;
+        }
+    }
+    for (size_t i = 0; hud && i < ui_hudMenus.size(); i++) {
+        if (ui_hudMenus[i] == hud) {
+            hud->ForceHide();
+            ui_hudMenus.erase(ui_hudMenus.begin() + i);
+            break;
+        }
     }
 }
 
@@ -1391,7 +822,6 @@ void UI_PrintConsole(const char *msg)
     const UColor *pColor = NULL;
     const char   *pszString;
     char          szBlah[1024];
-    qboolean      bPrintedDMBox = qfalse;
 
     pszString = msg;
 
@@ -1401,15 +831,13 @@ void UI_PrintConsole(const char *msg)
         qboolean bBold          = qfalse;
         qboolean bDeathMessage  = qfalse;
 
+        // Added: the Competitive HUD's chat, game messages and kills
+        UI_CompHud_Print(msg);
+
         switch (*pszString) {
         case MESSAGE_YELLOW:
             bNormalMessage = qtrue;
             pColor         = &UHudColor;
-            // Added in MoH Arena: the modern UI only
-            if (MoHArena_ModernUI()) {
-                /* Added in Omaha: weapon pickups are yellow prints with the real item name. */
-                UIR_Hud_NotifyPickedUpWeapon(pszString + 1);
-            }
             break;
         case MESSAGE_CHAT_WHITE:
             bDMMessage = qtrue;
@@ -1443,61 +871,33 @@ void UI_PrintConsole(const char *msg)
         }
 
         //
-        // print to the deathmatch message box
+        // Added back in MoH Arena (upstream removed it in 824f9fa7): with ui_legacy 1 the chat and the kill
+        // lines to the stock chat box, the rest to the stock game-message box
         //
-        if (dmbox) {
-            // Changed in OPM
-            //  Avoid touching/copying buffers
-            /*
-            if (bDMMessage) {
-                *szString = MESSAGE_CHAT_WHITE;
-                dmbox->Print(szString);
-            } else if (bDeathMessage) {
-                *szString = bDeathMessage;
-                dmbox->Print(szString);
-            }
-            */
-
-            if (bDMMessage || bDeathMessage) {
-                dmbox->Print(msg);
-                bPrintedDMBox = qtrue;
-            }
+        if (dmbox && (bDMMessage || bDeathMessage)) {
+            dmbox->Print(msg);
+        } else if (gmbox && !bDMMessage && !bDeathMessage) {
+            gmbox->Print(bBold ? msg : pszString);
         }
 
         //
-        // print to the game message box
+        // a game message (the Competitive HUD shows it): its sound if bold,
+        // marked as one in the console
         //
-        if (gmbox && !bPrintedDMBox) {
+        if (!bDMMessage && !bDeathMessage) {
             if (bBold) {
-                // Changed in OPM
-                //  Avoid touching/copying buffers
-                //*szString = MESSAGE_WHITE;
-                //gmbox->Print(szString);
-
-                gmbox->Print(msg);
                 uii.Snd_PlaySound("objective_text");
-            } else {
-                gmbox->Print(pszString);
             }
 
-            if (!ui_gmboxspam->integer) {
-                return;
-            }
-
-            if (!bDMMessage) {
-                Q_strncpyz(szBlah, "Game Message: ", sizeof(szBlah));
-                Q_strcat(szBlah, sizeof(szBlah), pszString);
-                pszString = szBlah;
-            }
+            Q_strncpyz(szBlah, "Game Message: ", sizeof(szBlah));
+            Q_strcat(szBlah, sizeof(szBlah), pszString);
+            pszString = szBlah;
         }
     }
 
+    // (a line for FAKK's mini console, which the client no longer has: the console's, as other lines)
     if (*pszString == '\a') {
         pszString++;
-        if (mini_console) {
-            mini_console->Print(pszString);
-            return;
-        }
     }
 
     if (fakk_console) {
@@ -1508,70 +908,19 @@ void UI_PrintConsole(const char *msg)
         }
 
         fakk_console->AddText(pszString, pColor);
-
-        if (mini_console) {
-            mini_console->Print(pszString);
-        }
     } else {
         if (!s_intermediateconsole) {
             s_intermediateconsole = new str;
         }
 
-        *s_intermediateconsole = msg;
-    }
-}
-
-/*
-====================
-UI_PrintDeveloperConsole
-====================
-*/
-void UI_PrintDeveloperConsole(const char *msg)
-{
-    if (!developer_console) {
-        return;
-    }
-
-    developer_console->AddText(msg, NULL);
-}
-
-/*
-====================
-UI_UpdateContinueGame
-====================
-*/
-void UI_UpdateContinueGame(void)
-{
-    cvar_t     *var;
-    const char *name;
-    const char *archive_name;
-    int         length;
-    Event      *event;
-
-    var  = Cvar_Get("g_lastsave", "", 0);
-    name = var->string;
-
-    if (*name) {
-        archive_name = Com_GetArchiveFileName(name, "sav");
-        length       = FS_ReadFileEx(archive_name, NULL, qtrue);
-
-        if (length != -1) {
-            event = new Event(EV_Widget_Enable);
-            menuManager.PassEventToWidget("continue game", event);
-
-            event = new Event(EV_Widget_Disable);
-            menuManager.PassEventToWidget("new game", event);
-            return;
+        // Fixed: every message of the UI's start kept until the console is there (only the last one was); after
+        // the start, with no console (its window destroyed), only the last, as before (not a whole session's)
+        if (cls.uiStarted) {
+            *s_intermediateconsole = pszString;
+        } else {
+            *s_intermediateconsole += pszString;
         }
-
-        Cvar_Set("g_lastsave", "");
     }
-
-    event = new Event(EV_Widget_Disable);
-    menuManager.PassEventToWidget("continue game", event);
-
-    event = new Event(EV_Widget_Enable);
-    menuManager.PassEventToWidget("new game", event);
 }
 
 /*
@@ -1581,17 +930,7 @@ UI_MenuActive
 */
 qboolean UI_MenuActive(void)
 {
-    // Changed in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI() && CL_UIR_IsModernMainActive()) {
-        return qtrue;
-    }
     return menuManager.CurrentMenu() != NULL;
-}
-
-/* Added in Omaha: expose View3D letterbox for modern HUD suppress. */
-qboolean UI_LetterboxActive(void)
-{
-    return (view3d && view3d->LetterboxActive()) ? qtrue : qfalse;
 }
 
 /*
@@ -1602,10 +941,8 @@ UI_FocusMenuIfExists
 void UI_FocusMenuIfExists(void)
 {
     Menu *currentMenu;
-    int   r_mode;
 
     currentMenu = menuManager.CurrentMenu();
-    r_mode      = Cvar_VariableValue("r_mode");
 
     if (currentMenu) {
         IN_MouseOn();
@@ -1615,23 +952,9 @@ void UI_FocusMenuIfExists(void)
         }
 
         currentMenu->ActivateMenu();
-
-        if (ui_newvidmode->integer == -1) {
-            Cvar_Get("ui_newvidmode", va("%d", r_mode), CVAR_RESETSTRING);
-            Cvar_SetValue("ui_newvidmode", r_mode);
-        }
-    // Changed in MoH Arena: the next two branches are for the modern UI only
-    } else if (MoHArena_ModernUI() && CL_UIR_IsModernMainActive()) {
-        IN_MouseOn();
-        if (view3d && view3d->IsActive()) {
-            uWinMan.DeactivateCurrentControl();
-        }
-    } else if (MoHArena_ModernUI() && CL_UIMenu_HasPointerMenuOpen() && clc.state == CA_ACTIVE) {
-        CL_UIR_EnterModernInputModeKeepKeys();
     } else {
         UI_ActivateView3D();
         IN_MouseOff();
-        Cvar_SetValue("ui_newvidmode", -1);
     }
 }
 
@@ -1646,67 +969,15 @@ void UI_OpenConsole(void)
         return;
     }
 
+    // Fixed: the chat closed first. Closed by losing the keys to the console, it handed them to the 3D view before
+    // the console took them (ActivateControl): the console showed, and what was typed in it ran the game's binds
+    if (dm_console && dm_console->getShow()) {
+        UI_CloseDMConsole();
+    }
+
     fakk_console->setShow(true);
     uWinMan.ActivateControl(fakk_console);
     IN_MouseOn();
-    // Added in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI()) {
-        /*
-         * Fixed in Omaha: scoreboard OpenHold runs UpdateInputCatcher which clears
-         * KEYCATCH_UI while the console is closed. Opening the console must reclaim
-         * the catcher or CharEvent/KeyEvent never reach uWinMan until a click.
-         */
-        UI_WantsKeyboard();
-        /*
-         * Fixed in Omaha: yield scoreboard pointer mode in the same key event so the
-         * next ServiceEvents / Sync pass does not keep EnterModernInputModeKeepKeys
-         * fighting console focus during intermission.
-         */
-        CL_UIR_SyncPointerMenus();
-    }
-}
-
-/*
-====================
-UI_EnsureConsoleFocused
-
-Added in Omaha: re-assert fakk console activation if it is visible but lost focus
-(e.g. View3D / scoreboard pointer races during intermission).
-====================
-*/
-void UI_EnsureConsoleFocused(void)
-{
-    if (!fakk_console || !fakk_console->IsVisible()) {
-        return;
-    }
-    /*
-     * Fixed in Omaha: always reclaim KEYCATCH_UI while the console is visible.
-     * Focus alone is not enough — CharEvent is gated on the catcher.
-     */
-    UI_WantsKeyboard();
-    if (fakk_console->IsThisOrChildActive()) {
-        return;
-    }
-    uWinMan.ActivateControl(fakk_console);
-    IN_MouseOn();
-}
-
-/*
-====================
-UI_ConsoleAllowed
-
-Added in MoH Arena: the original UI turns the console on with a row in its
-options (ui_console). The modern UI has no such row, so the console is always
-there. The setting itself is not written: the original UI finds it as it was.
-====================
-*/
-qboolean UI_ConsoleAllowed(void)
-{
-    if (MoHArena_ModernUI()) {
-        return qtrue;
-    }
-
-    return (ui_console && ui_console->integer) ? qtrue : qfalse;
 }
 
 /*
@@ -1726,14 +997,6 @@ UI_ConsoleIsOpen
 */
 qboolean UI_ConsoleIsOpen(void)
 {
-    // Changed in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI()) {
-        /* Fixed in Omaha: floating console ActivateOrder focuses a child edit, so
-         * IsActive() on the window itself is false while typing. Treat console or
-         * any descendant as focused (same pattern as developer console). */
-        return fakk_console && fakk_console->IsVisible() && fakk_console->IsThisOrChildActive() ? qtrue
-                                                                                               : qfalse;
-    }
     return fakk_console && fakk_console->IsVisible() && fakk_console->IsActive();
 }
 
@@ -1744,16 +1007,8 @@ UI_CloseConsole
 */
 void UI_CloseConsole(void)
 {
-    // Changed in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI()) {
-        /* Changed in Omaha: always force-hide (startup intro path toggles it open). */
-        if (fakk_console) {
-            fakk_console->setShow(false);
-        }
-    } else {
-        if (fakk_console && fakk_console->getShow()) {
-            fakk_console->setShow(false);
-        }
+    if (fakk_console && fakk_console->getShow()) {
+        fakk_console->setShow(false);
     }
     UI_FocusMenuIfExists();
 }
@@ -1783,21 +1038,14 @@ UI_OpenDMConsole
 */
 void UI_OpenDMConsole(int iMode)
 {
-    /*
-     * Changed in Omaha: FAKK floating dm_console is legacy-HUD only.
-     * Modern packs use in-HUD compose when the pack defines hud_chat_input;
-     * never fall back to FAKK if the designer omitted it.
-     */
-    if (!CL_UIR_UseLegacyHud()) {
-        if (dm_console && dm_console->getShow()) {
-            dm_console->setShow(false);
-        }
-        CL_UIR_OpenHudChat(iMode);
+    if (!dm_console) {
         return;
     }
 
-    if (!dm_console) {
-        return;
+    // Added: the chat opens empty: a line typed and not sent (the chat left with Esc, or closed by a menu,
+    // the console or a change of its mode) isn't there again. Never while it is being typed in
+    if (dm_console->getConsole() && !dm_console->getConsole()->IsThisOrChildActive()) {
+        dm_console->getConsole()->ClearCurrentLine();
     }
 
     UI_SetDMConsoleMode(iMode);
@@ -1813,12 +1061,6 @@ UI_CloseDMConsole
 */
 void UI_CloseDMConsole(void)
 {
-    // Added in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI()) {
-        /* Added in Omaha: always clear in-HUD chat compose when closing DM console. */
-        CL_UIR_CloseHudChat();
-    }
-
     if (dm_console && dm_console->getShow()) {
         dm_console->setShow(false);
     }
@@ -1832,15 +1074,6 @@ UI_ToggleDMConsole
 */
 void UI_ToggleDMConsole(int iMode)
 {
-    /* Changed in Omaha: modern HUD never opens FAKK dm_console. */
-    if (!CL_UIR_UseLegacyHud()) {
-        if (dm_console && dm_console->getShow()) {
-            dm_console->setShow(false);
-        }
-        CL_UIR_ToggleHudChat(iMode);
-        return;
-    }
-
     if (!dm_console) {
         return;
     }
@@ -1858,159 +1091,12 @@ void UI_ToggleDMConsole(int iMode)
 
 /*
 ====================
-UI_OpenDeveloperConsole
-====================
-*/
-void UI_OpenDeveloperConsole(void)
-{
-    if (!developer_console) {
-        return;
-    }
-
-    developer_console->setShow(true);
-    uWinMan.ActivateControl(developer_console);
-    IN_MouseOn();
-}
-
-/*
-====================
-UI_CloseDeveloperConsole
-====================
-*/
-void UI_CloseDeveloperConsole(void)
-{
-    // Changed in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI()) {
-        /* Changed in Omaha: always force-hide; getShow() alone missed active-but-flagged cases. */
-        if (developer_console) {
-            developer_console->setShow(false);
-            if (developer_console->IsThisOrChildActive()) {
-                uWinMan.ActivateControl(NULL);
-            }
-        }
-    } else {
-        if (developer_console && developer_console->getShow()) {
-            developer_console->setShow(false);
-        }
-    }
-    UI_FocusMenuIfExists();
-}
-
-/*
-====================
-UI_ToggleDeveloperConsole_f
-====================
-*/
-void UI_ToggleDeveloperConsole_f(void)
-{
-    if (!developer_console) {
-        return;
-    }
-
-    if (developer_console->IsThisOrChildActive()) {
-        UI_CloseDeveloperConsole();
-    } else {
-        UI_OpenDeveloperConsole();
-    }
-}
-
-/*
-====================
-UI_LegacyOverlayOwnsInput
-
-Added in Omaha — true when a legacy dialog, non-main menu, loading/connecting
-menu, or DM/developer console is actively showing and should own keys/pointer
-instead of modern design UI.
-====================
-*/
-qboolean UI_LegacyOverlayOwnsInput(void)
-{
-    Menu *currentMenu;
-
-    if (uWinMan.DialogExists()) {
-        return qtrue;
-    }
-
-    if (dm_console && dm_console->IsVisible()) {
-        return qtrue;
-    }
-
-    if (developer_console && developer_console->IsThisOrChildActive()) {
-        return qtrue;
-    }
-
-    /*
-     * Fixed in Omaha: Continue is interactive before finishloadingscreen; block
-     * modern pause (pushmenu_teamselect) from stacking on top of it.
-     */
-    if (server_loading || server_loading_waiting) {
-        return qtrue;
-    }
-
-    currentMenu = menuManager.CurrentMenu();
-    if (!currentMenu) {
-        return qfalse;
-    }
-
-    if (ui_pLoadingMenu && currentMenu == ui_pLoadingMenu) {
-        return qtrue;
-    }
-    if (ui_pConnectingMenu && currentMenu == ui_pConnectingMenu) {
-        return qtrue;
-    }
-
-    /* Non-main menus (options, multiplayer, etc.) take input over modern main. */
-    if (Q_stricmp(currentMenu->m_name.c_str(), "main") != 0) {
-        return qtrue;
-    }
-
-    return qfalse;
-}
-
-/*
-====================
-UI_IsLoadingContinueVisible
-
-Added in Omaha — true while the loading plaque / Continue button still owns the
-screen (including server_loading_waiting after the map finishes loading).
-====================
-*/
-qboolean UI_IsLoadingContinueVisible(void)
-{
-    if (server_loading || server_loading_waiting) {
-        return qtrue;
-    }
-    if (cls.loading != LOAD_PROGRESS_FALSE) {
-        return qtrue;
-    }
-    if (ui_pLoadingMenu && menuManager.CurrentMenu() == ui_pLoadingMenu) {
-        return qtrue;
-    }
-    return qfalse;
-}
-
-/*
-====================
 UI_KeyEvent
 ====================
 */
-void UI_KeyEvent(int key, qboolean down, unsigned int time)
+void UI_KeyEvent(int key, unsigned int time)
 {
-    /*
-     * Changed in Omaha: route design keys whenever modern UI owns input (menus,
-     * pause, in-HUD chat), not only when disconnected/connected main is open.
-     * CharEvent already used ShouldOwnInput; KeyEvent must match or Enter never
-     * reaches focused <input> during gameplay compose.
-     */
-    // Changed in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI() && CL_UIR_ShouldOwnInput() && !CL_UIR_LegacyModalOwnsInput()) {
-        if (CL_UIR_KeyEvent(key, down, time)) {
-            return;
-        }
-    }
-    if (down) {
-        uWinMan.KeyEvent(key, time);
-    }
+    uWinMan.KeyEvent(key, time);
 }
 
 /*
@@ -2020,13 +1106,20 @@ UI_CharEvent
 */
 void UI_CharEvent(int ch)
 {
-    // Changed in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI() && CL_UIR_ShouldOwnInput()) {
-        if (CL_UIR_CharEvent(ch)) {
-            return;
-        }
-    }
     uWinMan.CharEvent(ch);
+}
+
+/*
+====================
+UI_TakesText
+
+Added: whether what's typed goes to a line or a field now (the console's, the chat's, a menu's), as CL_CharEvent
+hands it on: the input code turns the platform's text input on only then
+====================
+*/
+qboolean UI_TakesText(void)
+{
+    return (Key_GetCatcher() & KEYCATCH_UI) && uWinMan.TakesText() ? qtrue : qfalse;
 }
 
 /*
@@ -2041,22 +1134,6 @@ void UI_ClearBackground(void)
     re.SetColor(g_color_table[0]);
     re.DrawBox(0, 0, uid.vidWidth, uid.vidHeight);
     re.SetColor(NULL);
-}
-
-/*
-====================
-UI_ClearOrModernDisconnectedBackground
-
-Disconnected main uses the modern compositor when selected; otherwise solid clear.
-====================
-*/
-static void UI_ClearOrModernDisconnectedBackground(void)
-{
-    if (CL_UIR_ShouldRenderModernDisconnected()) {
-        CL_UIR_RenderDisconnectedMain();
-        return;
-    }
-    UI_ClearBackground();
 }
 
 /*
@@ -2076,97 +1153,6 @@ void UI_ActivateView3D(void)
 
 /*
 ====================
-UI_EnterModernInputMode
-
-Added in Omaha: GUI mouse + release View3D for modern UI (disconnected main / connected overlay).
-====================
-*/
-void UI_EnterModernInputMode(void)
-{
-    IN_MouseOn();
-    if (view3d && view3d->IsActive()) {
-        uWinMan.DeactivateCurrentControl();
-    }
-}
-
-/*
-====================
-UI_EnterModernInputModeKeepKeys
-
-Added in Omaha: same as UI_EnterModernInputMode but do not synthesize key-ups.
-Hold-TAB menus (scoreboard) must keep the binding key down.
-====================
-*/
-void UI_EnterModernInputModeKeepKeys(void)
-{
-    IN_MouseOnKeepKeys();
-    if (view3d && view3d->IsActive()) {
-        uWinMan.DeactivateCurrentControl();
-    }
-}
-
-/*
-====================
-UI_LeaveModernInputMode
-
-Added in Omaha: restore View3D capture after closing modern UI overlay.
-====================
-*/
-void UI_LeaveModernInputMode(void)
-{
-    UI_ActivateView3D();
-    IN_MouseOff();
-}
-
-/*
-====================
-UI_DrawIntro
-====================
-*/
-void UI_DrawIntro(void)
-{
-    if (clc.state == CA_CINEMATIC) {
-        view3d->setShow(true);
-        return;
-    }
-
-    view3d->setShow(false);
-    UI_ClearBackground();
-
-    if (cls.startStage < 3 || cls.startStage >= 12) {
-        return;
-    }
-
-    if (intro_stage.material->GetMaterial()) {
-        float  swidth;
-        float  sheight;
-        vec4_t color;
-
-        VectorSet4(color, 1, 1, 1, 1);
-        if (intro_stage.fadetime) {
-            float frac;
-
-            frac     = Q_clamp_float((cls.realtime - intro_stage.starttime) / intro_stage.fadetime, 0, 1);
-            color[0] = color[1] = color[2] =
-                intro_stage.alpha_start + frac * (intro_stage.alpha_end - intro_stage.alpha_start);
-        }
-
-        swidth  = view3d->getFrame().getMaxX();
-        sheight = view3d->getFrame().getMaxY();
-
-        re.SetColor(color);
-
-        re.DrawStretchPic(0.0, 0.0, swidth, sheight, 0.0, 0.0, 1.0, 1.0, intro_stage.material->GetMaterial());
-        re.SetColor(NULL);
-    }
-
-    if (cls.realtime >= intro_stage.endtime) {
-        CL_FinishedStartStage();
-    }
-}
-
-/*
-====================
 UI_MenuUp
 ====================
 */
@@ -2177,173 +1163,50 @@ qboolean UI_MenuUp()
 
 /*
 ====================
-UI_FullscreenMenuUp
-====================
-*/
-qboolean UI_FullscreenMenuUp()
-{
-    Menu *currentMenu = menuManager.CurrentMenu();
-
-    if (currentMenu) {
-        return currentMenu->isFullscreen();
-    }
-
-    return qfalse;
-}
-
-/*
-====================
 HDR calibration (r_hdrOutputTest)
 
-Menus built into the client, so they exist whatever the search path, two
-for HDR output and two for the HDR look (r_hdrOutput 2): the black level's
-(a slider on r_hdrBlack, Next) and the peak's (a slider on r_hdrPeak,
-Finish). Next pushes the peak's menu on top of the black level's, as the
+Two Reloaded menus (ui/hdr_calibrate_*.urc, built in; cl_uimain.cpp draws
+them): the black level's (r_hdrBlack, NEXT) and the peak's (r_hdrPeak,
+FINISH). NEXT pushes the peak's menu on top of the black level's, as the
 stock menus chain theirs (a pushmenu right after a popmenu is dropped: both
 lock the menus for their motion time), so Escape there goes back to the
-black level; Finish sets r_hdrOutputTest 0, and UI_HdrCalibrationUpdate
-closes them. Their widgets sit in the bottom fifth; the renderer draws the
-screen's pattern above them (r_hdrOutputTestPage, vk_output.c). A
-ui/<name>.urc of the same name replaces one.
+black level; FINISH sets r_hdrOutputTest 0, and UI_HdrCalibrationUpdate
+closes them. They draw in the bottom fifth; the renderer draws the
+screen's pattern above them (r_hdrOutputTestPage, vk_output.c)
 ====================
 */
-#define UI_HDR_MENU_BLACK     "hdr_calibrate_black"
-#define UI_HDR_MENU_PEAK      "hdr_calibrate_peak"
-// the HDR look's: SDR has no peak to find, its peak screen shows how far
-// r_hdrPeak lifts a bright surface toward white (VK_OutputSdrBox)
-#define UI_HDR_MENU_BLACK_SDR "hdr_calibrate_black_sdr"
-#define UI_HDR_MENU_PEAK_SDR  "hdr_calibrate_peak_sdr"
-
-// the peak sliders' range, VK_HDR_CAL_PEAK_MIN and MAX in vk_output.c
-#define UI_HDR_PEAK_MIN "100"
-#define UI_HDR_PEAK_MAX "10000"
-
-#define UI_HDR_MENU_HEADER(name) \
-    "menu \"" name "\" 640 480 NONE 0\n" \
-    "fullscreen 1\n" \
-    "bgcolor 0 0 0 1\n" \
-    "borderstyle NONE\n" \
-    "bgfill 0 0 0 1\n" \
-    "virtualres 1\n"
-
-#define UI_HDR_MENU_BODY(text, cvar, low, high, step, button, command) \
-    "resource\nLabel\n{\n" \
-    "name \"Default\"\n" \
-    "title \"" text "\"\n" \
-    "rect 70 392 500 16\n" \
-    "fgcolor 1.00 1.00 1.00 1.00\n" \
-    "bgcolor 0.00 0.00 0.00 0.00\n" \
-    "borderstyle \"NONE\"\n" \
-    "}\n" \
-    "resource\nSlider\n{\n" \
-    "name \"Default\"\n" \
-    "rect 170 412 300 32\n" \
-    "fgcolor 1.00 1.00 1.00 1.00\n" \
-    "bgcolor 0.50 0.50 0.50 0.00\n" \
-    "borderstyle \"NONE\"\n" \
-    "shader \"textures/menu/slider\"\n" \
-    "linkcvar \"" cvar "\"\n" \
-    "slidertype float\n" \
-    "setrange " low " " high "\n" \
-    "stepsize " step "\n" \
-    "}\n" \
-    "resource\nLabel\n{\n" \
-    "name \"Default\"\n" \
-    "rect 480 420 80 16\n" \
-    "fgcolor 1.00 1.00 1.00 1.00\n" \
-    "bgcolor 0.00 0.00 0.00 0.00\n" \
-    "borderstyle \"NONE\"\n" \
-    "linkcvar \"" cvar "\"\n" \
-    "}\n" \
-    "resource\nButton\n{\n" \
-    "title \"" button "\"\n" \
-    "name \"Default\"\n" \
-    "rect 272 448 96 24\n" \
-    "fgcolor 1.00 1.00 1.00 1.00\n" \
-    "bgcolor 0.25 0.25 0.25 1.00\n" \
-    "borderstyle \"3D_BORDER\"\n" \
-    "clicksound \"sound/menu/apply.wav\"\n" \
-    "stuffcommand \"" command "\"\n" \
-    "}\n" \
-    "end.\n"
-
-#define UI_HDR_BLACK_TEXT "Move the slider until the box in the middle is barely visible"
-
-#define UI_BUILTIN_MENU(name, text) {name, text, sizeof(text) - 1}
-
-static const struct {
-    const char *name;
-    const char *text;
-    int         length;
-} ui_builtinMenus[] = {
-    UI_BUILTIN_MENU(UI_HDR_MENU_BLACK, UI_HDR_MENU_HEADER(UI_HDR_MENU_BLACK) UI_HDR_MENU_BODY(
-        UI_HDR_BLACK_TEXT, "r_hdrBlack", "-0.5", "1", "0.05", "Next", "pushmenu " UI_HDR_MENU_PEAK
-    )),
-    UI_BUILTIN_MENU(UI_HDR_MENU_PEAK, UI_HDR_MENU_HEADER(UI_HDR_MENU_PEAK) UI_HDR_MENU_BODY(
-        "Raise the slider until the box disappears into the background",
-        "r_hdrPeak", UI_HDR_PEAK_MIN, UI_HDR_PEAK_MAX, "50", "Finish", "set r_hdrOutputTest 0"
-    )),
-    UI_BUILTIN_MENU(UI_HDR_MENU_BLACK_SDR, UI_HDR_MENU_HEADER(UI_HDR_MENU_BLACK_SDR) UI_HDR_MENU_BODY(
-        UI_HDR_BLACK_TEXT, "r_hdrBlack", "-0.5", "1", "0.05", "Next", "pushmenu " UI_HDR_MENU_PEAK_SDR
-    )),
-    UI_BUILTIN_MENU(UI_HDR_MENU_PEAK_SDR, UI_HDR_MENU_HEADER(UI_HDR_MENU_PEAK_SDR) UI_HDR_MENU_BODY(
-        "Raise the slider to lift the box toward the white around it",
-        "r_hdrPeak", UI_HDR_PEAK_MIN, UI_HDR_PEAK_MAX, "50", "Finish", "set r_hdrOutputTest 0"
-    )),
-};
-
-/*
-====================
-UI_LoadBuiltinMenus
-
-The client's own menus, after the ui/*.urc files: only those no file
-defines
-====================
-*/
-static void UI_LoadBuiltinMenus(void)
-{
-    size_t i;
-
-    for (i = 0; i < ARRAY_LEN(ui_builtinMenus); i++) {
-        if (!menuManager.FindMenu(ui_builtinMenus[i].name)) {
-            new UILayout(
-                va("ui/%s.urc", ui_builtinMenus[i].name), ui_builtinMenus[i].text, ui_builtinMenus[i].length
-            );
-        }
-    }
-}
+#define UI_HDR_MENU_BLACK "hdr_calibrate_black"
+#define UI_HDR_MENU_PEAK  "hdr_calibrate_peak"
 
 /*
 ====================
 UI_HdrCalibrationUpdate
 
-Every frame: r_hdrOutputTest 1 opens the black level's menu (the HDR
-look's with r_hdrOutput 2); when no calibration menu is on top any more
-(Escape on the black level's) r_hdrOutputTest goes back to 0, and while it
-is 0 (Finish, the console, the renderer refusing) the calibration menu on
-top is closed, one a frame (popping waits for the menus' lock).
-r_hdrOutputTestPage tells the renderer which pattern to draw: 1 black, 2
-peak, 0 none
+Every frame: r_hdrOutputTest 1 opens the black level's menu; when no
+calibration menu is on top any more (Escape on the black level's)
+r_hdrOutputTest goes back to 0, and while it is 0 (FINISH, the console,
+the renderer refusing) the calibration menu on top is closed, one a frame
+(popping waits for the menus' lock). r_hdrOutputTestPage tells the
+renderer which pattern to draw: 1 black, 2 peak, 0 none
 ====================
 */
 static void UI_HdrCalibrationUpdate(void)
 {
-    static cvar_t  *test, *page, *output;
+    static cvar_t  *test, *page;
     static qboolean wasOpen;
     Menu           *menu;
     int             onPage;
 
     if (!test) {
-        test   = Cvar_Get("r_hdrOutputTest", "0", 0);
-        page   = Cvar_Get("r_hdrOutputTestPage", "0", CVAR_ROM);
-        output = Cvar_Get("r_hdrOutput", "0", CVAR_ARCHIVE | CVAR_LATCH);
+        test = Cvar_Get("r_hdrOutputTest", "0", 0);
+        page = Cvar_Get("r_hdrOutputTestPage", "0", CVAR_ROM);
     }
 
     menu   = menuManager.CurrentMenu();
     onPage = 0;
-    if (menu && (!str::icmp(menu->m_name, UI_HDR_MENU_BLACK) || !str::icmp(menu->m_name, UI_HDR_MENU_BLACK_SDR))) {
+    if (menu && !str::icmp(menu->m_name, UI_HDR_MENU_BLACK)) {
         onPage = 1;
-    } else if (menu && (!str::icmp(menu->m_name, UI_HDR_MENU_PEAK) || !str::icmp(menu->m_name, UI_HDR_MENU_PEAK_SDR))) {
+    } else if (menu && !str::icmp(menu->m_name, UI_HDR_MENU_PEAK)) {
         onPage = 2;
     }
 
@@ -2351,13 +1214,9 @@ static void UI_HdrCalibrationUpdate(void)
         if (wasOpen) {
             // closed (Escape)
             Cvar_Set("r_hdrOutputTest", "0");
-        } else {
-            const char *first = output->integer == 2 ? UI_HDR_MENU_BLACK_SDR : UI_HDR_MENU_BLACK;
-
-            if (menuManager.FindMenu(first)) {
-                UI_PushMenu(first);
-                onPage = 1;
-            }
+        } else if (menuManager.FindMenu(UI_HDR_MENU_BLACK)) {
+            UI_PushMenu(UI_HDR_MENU_BLACK);
+            onPage = 1;
         }
     } else if (!test->integer && onPage) {
         UI_PopMenu(qfalse);
@@ -2367,6 +1226,38 @@ static void UI_HdrCalibrationUpdate(void)
     wasOpen = onPage != 0;
     if (page->integer != onPage) {
         Cvar_Set("r_hdrOutputTestPage", va("%i", onPage));
+    }
+}
+
+/*
+====================
+UI_StopBind
+
+Added: a key's box waiting for a key (Options' KEYS) given up, as Esc
+does, when a connect or a map's load takes the screen
+====================
+*/
+static void UI_StopBind(void)
+{
+    if (uWinMan.BindActive()) {
+        uWinMan.BindActive()->KeyEvent(K_ESCAPE, 0);
+    }
+}
+
+/*
+====================
+UI_ForgetLostSave
+
+The last save (g_lastsave: a mission's death loads it, the end screen's
+TRY AGAIN) forgotten when its file is gone; asked when the Esc menu opens
+====================
+*/
+static void UI_ForgetLostSave(void)
+{
+    const char *name = Cvar_Get("g_lastsave", "", 0)->string;
+
+    if (*name && FS_ReadFileEx(Com_GetArchiveFileName(name, "sav"), NULL, qtrue) == -1) {
+        Cvar_Set("g_lastsave", "");
     }
 }
 
@@ -2382,46 +1273,13 @@ void UI_Update(void)
     Menu    *currentMenu;
     UIRect2D frame;
 
-    /* Added in Omaha: ui_profile sample for legacy UIFAKK path (excludes modern overlay). */
-    CL_UIR_ProfileBeginSample("legacy_ui");
-
+    // Added: what an error in mid-draw left of the draw cache undone
+    UI_DrawReset();
+    // Added: the faces asked for at the UI's start registered (their texels made meanwhile), before anything is drawn
+    UI_BakeBatch(false);
     re.SetRenderTime(cls.realtime);
     CL_FillUIDef();
-    /* Added in Omaha: legacy-only sessions never reach CL_UIR_PushUiPxScale. */
-    UI_ApplyFakkOverlayUiScale();
-    // Changed in MoH Arena: the modern UI decides when the original widgets get events;
-    //  the original UI always serves them
-    if (MoHArena_ModernUI()) {
-        /*
-         * Fixed in Omaha: arm Continue only after MOUSE1 is up so Enable+leftover
-         * release cannot stuff finishloadingscreen.
-         */
-        if (server_loading_waiting && !server_loading_continue_armed && (cl.mouseButtons & 1) == 0) {
-            server_loading_continue_armed = qtrue;
-        }
-        /* Changed in Omaha: skip legacy mouse routing while modern UI owns input (connected
-         * overlay / disconnected main). Otherwise View3D::Pressed calls IN_MouseOff() and
-         * the design menu dies after the first click. Scoreboard (draw-order 4) uses the
-         * HasPointerMenuOpen path above ShouldOwnInput.
-         * Fixed in Omaha: still ServiceEvents when the console or a legacy overlay (loading
-         * Continue, dialogs) is up — pointer HUD must not starve them. */
-        {
-            const qboolean ptrOpen = CL_UIMenu_HasPointerMenuOpen();
-            const qboolean ownInput = CL_UIR_ShouldOwnInput();
-            const qboolean consoleVis = UI_ConsoleIsVisible();
-            const qboolean legacyOwns = UI_LegacyOverlayOwnsInput();
-            if (!ownInput && (!ptrOpen || consoleVis || legacyOwns)) {
-                UID_ProfileBegin(UID_PROF_LEGACY_EVENTS);
-                uWinMan.ServiceEvents();
-                UID_ProfileEnd(UID_PROF_LEGACY_EVENTS);
-            }
-            if (consoleVis) {
-                UI_EnsureConsoleFocused();
-            }
-        }
-    } else {
-        uWinMan.ServiceEvents();
-    }
+    uWinMan.ServiceEvents();
     UI_HdrCalibrationUpdate();
 
     //
@@ -2430,86 +1288,36 @@ void UI_Update(void)
     if (cls.no_menus && clc.state == CA_ACTIVE) {
         view3d->setShow(true);
         frame = uWinMan.getFrame();
-        view3d->Display(frame, 1.0); /* legacy_view3d inside View3D::Draw */
-
-        if (ui_hud && !view3d->LetterboxActive() && CL_UIR_UseLegacyHud()) {
-            UID_ProfileBegin(UID_PROF_LEGACY_URC);
-            // draw the health hud
-            if (hud_health) {
-                hud_health->ForceShow();
-                frame = uWinMan.getFrame();
-                hud_health->GetContainerWidget()->Display(frame, 1.0);
-            }
-
-            // draw the ammo hud
-            if (hud_ammo) {
-                hud_ammo->ForceShow();
-                frame = uWinMan.getFrame();
-                hud_ammo->GetContainerWidget()->Display(frame, 1.0);
-            }
-
-            // draw the compass hud
-            if (hud_compass) {
-                hud_compass->ForceShow();
-                frame = uWinMan.getFrame();
-                hud_compass->GetContainerWidget()->Display(frame, 1.0);
-            }
-            UID_ProfileEnd(UID_PROF_LEGACY_URC);
+        view3d->Display(frame, 1.0);
+        // Added back in MoH Arena (ui_legacy 1): the stock HUD's health, ammo and compass over it
+        if (MoHArena_LegacyUI() && ui_hud && !view3d->LetterboxActive()) {
+            UI_LegacyHud_Draw();
         }
 
-        CL_UIR_ProfileEndSample(CL_UIR_UseLegacyHud() ? "legacy_hud" : "legacy_view3d_only");
         return;
     }
 
-    UID_ProfileBegin(UID_PROF_LEGACY_MISC);
+    // Added: no HUD under the Reloaded weapon and Esc menus (cl_uimenus.cpp), the
+    // cgame's own told through ui_menucover (the stock HUD's spectator keys and vote, the crosshair)
+    const qboolean covered = UI_Menus_Covering();
+    {
+        static cvar_t *ui_menucover = Cvar_Get("ui_menucover", "0", CVAR_ROM);
 
-    if (fakk_console) {
-        if (ui_minicon->integer) {
-            // toggle the mini-console
-            if (mini_console) {
-                mini_console->setRealShow(fakk_console->getShow() ^ 1);
-            }
-        } else if (mini_console) {
-            mini_console->setRealShow(false);
+        if (ui_menucover->integer != covered) {
+            Cvar_Set("ui_menucover", covered ? "1" : "0");
         }
-    }
-
-    if (gmbox) {
-        gmbox->setRealShow(true);
-    }
-
-    if (dmbox) {
-        dmbox->setRealShow(true);
     }
 
     currentMenu = menuManager.CurrentMenu();
 
-    if (currentMenu == menuManager.FindMenu("main")) {
-        UI_MainMenuWidgetsUpdate();
-    } else if (currentMenu == menuManager.FindMenu("dm_main")) {
-        UI_MultiplayerMainMenuWidgetsUpdate();
-    }
-
-    // don't care about the intro
-    if (!CL_FinishedIntro()) {
-        UI_DrawIntro();
-    } else if (!server_loading && (clc.state == CA_CONNECTING || clc.state == CA_CHALLENGING) && ui_pConnectingMenu) {
+    if (!server_loading && (clc.state == CA_CONNECTING || clc.state == CA_CHALLENGING) && ui_pConnectingMenu) {
         view3d->setShow(false);
         UI_ClearBackground();
-
-        if (UI_BindActive()) {
-            Menu *bindMenu = menuManager.FindMenu("controls");
-
-            if (bindMenu) {
-                Event *event = new Event(EV_UIFakkBindList_StopBind);
-                bindMenu->PassEventToWidget("bindlist", event);
-            } else {
-                uWinMan.SetBindActive(NULL);
-            }
-        }
+        UI_StopBind();
 
         if (clc.connectStartTime >= cls.realtime - 1000 * cl_connect_timeout->integer) {
-            if (currentMenu != ui_pConnectingMenu) {
+            // Changed: the menu looked up now (the Reloaded connect screen shown for its name)
+            if (currentMenu != menuManager.FindMenu("connecting")) {
                 UI_ForceMenuOff(true);
                 UI_DeactiveFloatingWindows();
                 UI_ForceMenu("connecting");
@@ -2522,9 +1330,7 @@ void UI_Update(void)
         }
     } else {
         if (currentMenu && currentMenu->isFullscreen() && (!server_loading || !ui_pLoadingMenu)) {
-            // Changed in MoH Arena: the in-game menu of the modern UI handles the pause itself
-            if (com_sv_running->integer && clc.state == CA_ACTIVE
-                && !(MoHArena_ModernUI() && CL_UIR_IsConnectedOverlayOpen())) {
+            if (com_sv_running->integer && clc.state == CA_ACTIVE) {
                 Com_FakePause();
             }
 
@@ -2532,16 +1338,12 @@ void UI_Update(void)
         } else if (!server_loading) {
             if (clc.state <= CA_PRIMED) {
                 view3d->setShow(false);
-                // Changed in MoH Arena: the modern UI draws its own main menu here
-                if (MoHArena_ModernUI()) {
-                    UI_ClearOrModernDisconnectedBackground();
+                UI_ClearBackground();
+            } else if (clc.state == CA_ACTIVE) {
+                // Changed: the Reloaded Esc menu holds a mission as the stock menu did, the game shown under it
+                if (covered && com_sv_running->integer && !cg_gametype->integer) {
+                    Com_FakePause();
                 } else {
-                    UI_ClearBackground();
-                }
-            } else if (clc.state == CA_ACTIVE || clc.state == CA_CINEMATIC) {
-                // Changed in MoH Arena: the modern UI only
-                /* Changed in Omaha: the modern connected overlay owns the pause state. */
-                if (!(MoHArena_ModernUI() && CL_UIR_IsConnectedOverlayOpen())) {
                     Com_FakeUnpause();
                 }
                 view3d->setShow(true);
@@ -2552,17 +1354,7 @@ void UI_Update(void)
         } else {
             view3d->setShow(false);
             UI_ClearBackground();
-
-            if (UI_BindActive()) {
-                Menu *bindMenu = menuManager.FindMenu("controls");
-
-                if (bindMenu) {
-                    Event *event = new Event(EV_UIFakkBindList_StopBind);
-                    bindMenu->PassEventToWidget("bindlist", event);
-                }
-            } else {
-                uWinMan.SetBindActive(NULL);
-            }
+            UI_StopBind();
 
             if (ui_pLoadingMenu) {
                 if (currentMenu != ui_pLoadingMenu) {
@@ -2582,566 +1374,51 @@ void UI_Update(void)
     }
 
     // Hide the HUD when necessary
-    // Changed in MoH Arena: the two terms about the modern UI are false in the original UI
-    if (!ui_hud || clc.state != CA_ACTIVE || view3d->LetterboxActive() || (currentMenu && currentMenu->isFullscreen())
-        || (MoHArena_ModernUI() && CL_UIR_IsConnectedOverlayOpen()) || !CL_UIR_UseLegacyHud()
-        || server_loading || ((cl.snap.ps.pm_flags & PMF_NO_HUD) || (cl.snap.ps.pm_flags & PMF_INTERMISSION))) {
-        if (crosshairhud) {
-            crosshairhud->ForceHide();
-        }
-        if (hud_weapons) {
-            hud_weapons->ForceHide();
-            ui_weapHudTime = 0;
-        }
-        if (hud_items) {
-            hud_items->ForceHide();
-            ui_itemHudTime = 0;
-        }
-        if (hud_health) {
-            hud_health->ForceHide();
-        }
-        if (hud_ammo) {
-            hud_ammo->ForceHide();
-        }
-        if (hud_compass) {
-            hud_compass->ForceHide();
-        }
-        if (hud_boss) {
-            hud_boss->ForceHide();
-        }
-
-        UI_HideHudList();
+    if (!ui_hud || covered || clc.state != CA_ACTIVE || view3d->LetterboxActive() || (currentMenu && currentMenu->isFullscreen())
+        || server_loading) {
+        UI_CompHuds(false, false);
+        // Added back in MoH Arena: the stock HUD's (ui_legacy 1)
+        UI_LegacyHud_Hide();
+        UI_LegacyBoxes_Show(false);
     } else {
-        if (crosshairhud) {
-            if (ui_crosshair->integer && cl.snap.ps.stats[STAT_CROSSHAIR]) {
-                crosshairhud->ForceShow();
-            } else {
-                crosshairhud->ForceHide();
-            }
+        // Changed: the Competitive HUD's menus (cl_uicomp.cpp); with ui_legacy 1, those the stock HUD lacks
+        // (ui_compHudInLayout: Comp_Layout)
+        // Added: through the intermission its messages, chat, kills and vote stay
+        const bool messages = (cl.snap.ps.pm_flags & (PMF_NO_HUD | PMF_INTERMISSION)) != 0;
+
+        // Added back in MoH Arena: the stock HUD (ui_legacy 1), gone through the intermission as it was
+        if (!MoHArena_LegacyUI() || messages) {
+            UI_LegacyHud_Hide();
+        } else {
+            UI_LegacyHud_Frame();
         }
+        UI_CompHud_Frame();
+        UI_CompHuds(!messages, messages);
+        // Added back in MoH Arena: the stock game-message and chat boxes (ui_legacy 1), through the intermission
+        // too, as the Reloaded HUD's messages
+        UI_LegacyBoxes_Show(true);
+    }
 
-        //
-        // show and highlight all weapons that the player holds
-        //
-
-        //
-        // try to show the weapons bar
-        //
-        if (hud_weapons) {
-            if (ui_weaponsbar->integer && !(cl.snap.ps.pm_flags & PMF_NO_WEAPONBAR)) {
-                int iEquippedDiff = 0;
-                int iOwnedDiff    = 0;
-
-                if (ui_weaponsbar->integer == 2) {
-                    ui_weapHudTime = cls.realtime + ui_weaponsbartime->value;
-                } else if (ui_weaponsbar->integer != 3 && ui_itemHudTime && hud_items->isVisible()) {
-                    ui_weapHudTime = 0;
-                }
-
-                if (ui_lastWeapHudState_Owned != cl.snap.ps.stats[STAT_WEAPONS]
-                    || ui_lastWeapHudState_Equipped != cl.snap.ps.stats[STAT_EQUIPPED_WEAPON]) {
-                    iOwnedDiff    = cl.snap.ps.stats[STAT_WEAPONS] ^ ui_lastWeapHudState_Owned & 0x3F;
-                    iEquippedDiff = (ui_lastWeapHudState_Equipped ^ cl.snap.ps.stats[STAT_EQUIPPED_WEAPON]) & 0x3F;
-
-                    // if we have different equipment, reset the weapons hud time
-                    if (iOwnedDiff || iEquippedDiff) {
-                        ui_weapHudTime = cls.realtime + ui_weaponsbartime->integer;
-                    }
-                }
-
-                //
-                // show weapons that the player holds
-                //
-                if (iOwnedDiff) {
-                    if (iOwnedDiff & 1) {
-                        if (cl.snap.ps.stats[STAT_WEAPONS] & 1) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("pistol_empty", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("pistol_empty", event);
-                        }
-                    }
-                    if (iOwnedDiff & 2) {
-                        if (cl.snap.ps.stats[STAT_WEAPONS] & 2) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("rifle_empty", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("rifle_empty", event);
-                        }
-                    }
-                    if (iOwnedDiff & 4) {
-                        if (cl.snap.ps.stats[STAT_WEAPONS] & 4) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("smg_empty", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("smg_empty", event);
-                        }
-                    }
-                    if (iOwnedDiff & 8) {
-                        if (cl.snap.ps.stats[STAT_WEAPONS] & 8) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("mg_empty", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("mg_empty", event);
-                        }
-                    }
-                    if (iOwnedDiff & 16) {
-                        if (cl.snap.ps.stats[STAT_WEAPONS] & 16) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("grenade_empty", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("grenade_empty", event);
-                        }
-                    }
-                    if (iOwnedDiff & 32) {
-                        if (cl.snap.ps.stats[STAT_WEAPONS] & 32) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("heavy_empty", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("heavy_empty", event);
-                        }
-                    }
-                    ui_lastWeapHudState_Owned =
-                        cl.snap.ps.stats[STAT_WEAPONS] & 0x3F | ui_lastWeapHudState_Owned & ~0x3F;
-                }
-                //
-                // highlight currently equipped weapons
-                //
-                if (iEquippedDiff) {
-                    if (iEquippedDiff & 1) {
-                        if (cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 1) {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("pistol_equipped", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("pistol_equipped", event);
-                        }
-                    }
-                    if (iEquippedDiff & 2) {
-                        if (cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 2) {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("rifle_equipped", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("rifle_equipped", event);
-                        }
-                    }
-                    if (iEquippedDiff & 4) {
-                        if (cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 4) {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("smg_equipped", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("smg_equipped", event);
-                        }
-                    }
-                    if (iEquippedDiff & 8) {
-                        if (cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 8) {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("mg_equipped", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("mg_equipped", event);
-                        }
-                    }
-                    if (iEquippedDiff & 16) {
-                        if (cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 16) {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("grenade_equipped", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("grenade_equipped", event);
-                        }
-                    }
-                    if (iEquippedDiff & 32) {
-                        if (cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 32) {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("heavy_equipped", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("heavy_equipped", event);
-                        }
-                    }
-                    ui_lastWeapHudState_Equipped =
-                        cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 0x3F | ui_lastWeapHudState_Equipped & ~0x3F;
-                }
-
-                if (!ui_weapHudTime) {
-                    if (hud_weapons->isVisible()) {
-                        hud_weapons->ProcessEvent(EV_HideMenu);
-                    }
-                } else if (ui_weapHudTime < cls.realtime || ui_itemHudTime > ui_weapHudTime) {
-                    ui_weapHudTime = 0;
-
-                    if (hud_weapons->isVisible()) {
-                        hud_weapons->ProcessEvent(EV_HideMenu);
-                    }
-                } else if (!hud_weapons->isVisible()) {
-                    Event *event = new Event(EV_ShowMenu);
-                    event->AddInteger(false);
-                    hud_weapons->ProcessEvent(event);
-
-                    if (hud_items->isVisible()) {
-                        hud_items->ProcessEvent(EV_HideMenu);
-                    }
-                }
-            } else {
-                hud_weapons->ForceHide();
-                ui_weapHudTime = 0;
-            }
-        }
-
-        //
-        // try to show the item bar
-        //
-        if (hud_items) {
-            if (ui_weaponsbar->integer && ui_itemsbar->integer) {
-                int iEquippedDiff = 0;
-                int iOwnedDiff    = 0;
-
-                if (ui_weaponsbar->integer == 3) {
-                    ui_itemHudTime = cls.realtime + ui_weaponsbartime->integer;
-
-                    if (ui_weapHudTime && hud_weapons->isVisible()) {
-                        ui_itemHudTime = 0;
-                    }
-                }
-
-                if (ui_lastWeapHudState_Owned != cl.snap.ps.stats[STAT_WEAPONS]
-                    || ui_lastWeapHudState_Equipped != cl.snap.ps.stats[STAT_EQUIPPED_WEAPON]) {
-                    iOwnedDiff    = cl.snap.ps.stats[STAT_WEAPONS] ^ ui_lastWeapHudState_Owned & 0xF00;
-                    iEquippedDiff = (ui_lastWeapHudState_Equipped ^ cl.snap.ps.stats[STAT_EQUIPPED_WEAPON]) & 0xF00;
-
-                    // if we have different equipment, reset the weapons hud time
-                    if (iOwnedDiff || iEquippedDiff) {
-                        ui_weapHudTime = cls.realtime + ui_weaponsbartime->integer;
-                    }
-                }
-
-                //
-                // show items that the player holds
-                //
-                if (iOwnedDiff) {
-                    if (iOwnedDiff & 0x100) {
-                        if (cl.snap.ps.stats[STAT_WEAPONS] & 1) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("slot1_icon", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("slot1_icon", event);
-                        }
-                    }
-                    if (iOwnedDiff & 0x200) {
-                        if (cl.snap.ps.stats[STAT_WEAPONS] & 2) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("slot2_icon", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("slot2_icon", event);
-                        }
-                    }
-                    if (iOwnedDiff & 0x400) {
-                        if (cl.snap.ps.stats[STAT_WEAPONS] & 4) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("slot3_icon", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("slot3_icon", event);
-                        }
-                    }
-                    if (iOwnedDiff & 0x800) {
-                        if (cl.snap.ps.stats[STAT_WEAPONS] & 8) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("slot4_icon", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("slot4_icon", event);
-                        }
-                    }
-                    ui_lastWeapHudState_Owned =
-                        cl.snap.ps.stats[STAT_WEAPONS] & 0xF00 | (ui_lastWeapHudState_Owned & 0xF0);
-                }
-                //
-                // highlight currently equipped weapons
-                //
-                else if (iEquippedDiff) {
-                    if (iEquippedDiff & 0x100) {
-                        if (cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 1) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("slot1_highlight", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("slot1_highlight", event);
-                        }
-                    } else if (iEquippedDiff & 0x200) {
-                        if (cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 2) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("slot2_highlight", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("slot2_highlight", event);
-                        }
-                    } else if (iEquippedDiff & 0x400) {
-                        if (cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 4) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("slot3_highlight", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("slot3_highlight", event);
-                        }
-                    } else if (iEquippedDiff & 0x800) {
-                        if (cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 8) {
-                            Event *event = new Event(EV_Widget_Disable);
-                            hud_weapons->PassEventToWidget("slot4_highlight", event);
-                        } else {
-                            Event *event = new Event(EV_Widget_Enable);
-                            hud_weapons->PassEventToWidget("slot4_highlight", event);
-                        }
-                    } else {
-                        ui_lastWeapHudState_Equipped =
-                            cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] & 0xF00 | (ui_lastWeapHudState_Equipped & 0xF0);
-                    }
-                }
-
-                if (!ui_itemHudTime) {
-                    if (hud_items->isVisible()) {
-                        hud_items->ProcessEvent(EV_HideMenu);
-                    }
-                } else if (ui_itemHudTime < cls.realtime || ui_weapHudTime > ui_itemHudTime) {
-                    ui_itemHudTime = 0;
-
-                    if (hud_items->isVisible()) {
-                        hud_items->ProcessEvent(EV_HideMenu);
-                    }
-                } else if (!hud_items->isVisible()) {
-                    Event *event = new Event(EV_ShowMenu);
-                    event->AddInteger(false);
-                    hud_items->ProcessEvent(event);
-
-                    if (hud_weapons->isVisible()) {
-                        hud_weapons->ProcessEvent(EV_HideMenu);
-                    }
-                }
-            } else {
-                hud_items->ForceHide();
-                ui_itemHudTime = 0;
-            }
-        }
-
-        if (hud_health) {
-            hud_health->ForceShow();
-        }
-
-        //
-        // show the ammo hud
-        //
-        str ammo = "hud_ammo_";
-        ammo += CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[ITEM_WEAPON]);
-
-        if (!hud_ammo || hud_ammo->m_name.icmp(ammo)) {
-            Menu *ammoMenu = menuManager.FindMenu(ammo);
-            if (ammoMenu) {
-                if (ammoMenu != hud_ammo) {
-                    if (hud_ammo) {
-                        hud_ammo->ForceHide();
-                    }
-                    hud_ammo = ammoMenu;
-                }
-            } else {
-                ammoMenu = menuManager.FindMenu("hud_ammo_");
-                if (ammoMenu) {
-                    if (ammoMenu != hud_ammo) {
-                        if (hud_ammo) {
-                            hud_ammo->ForceHide();
-                        }
-                        hud_ammo = ammoMenu;
-                    }
-                }
-            }
-        }
-
-        if (hud_ammo) {
-            hud_ammo->ForceShow();
-        }
-
-        //
-        // show the compass
-        //
-        if (hud_compass) {
-            if (ui_compass->integer) {
-                hud_compass->ForceShow();
-            } else {
-                hud_compass->ForceHide();
-            }
-        }
-
-        //
-        // show the boss health
-        //
-        if (hud_boss) {
-            if (cl.snap.ps.stats[STAT_BOSSHEALTH] > 0 && !hud_boss->isVisible()) {
-                Event *event = new Event(EV_ShowMenu);
-                event->AddInteger(false);
-                hud_boss->ProcessEvent(event);
-            } else if (hud_boss->isVisible()) {
-                hud_boss->ProcessEvent(EV_HideMenu);
-            }
-        }
-
-        UI_ShowHudList();
+    // Added: the scoreboard's cursor off once it's gone, or a menu, the console or the chat took the mouse, or it was
+    // turned off (cl_scoreboardcursor)
+    if (scoreboard_cursor
+        && (!UI_ScoreboardShown() || UI_MenuActive() || Key_GetCatcher() || !in_guimouse || clc.state != CA_ACTIVE
+            || !cl_scoreboardcursor->integer)) {
+        UI_ScoreboardCursorOff();
     }
 
     //
     // show the scoreboard
     //
     if (scoreboard_menu) {
-        if (scoreboardlist && scoreboardlist->IsVisible()) {
+        if (UI_ScoreboardShown()) {
             scoreboard_menu->ForceShow();
         } else {
             scoreboard_menu->ForceHide();
         }
     }
 
-    UID_ProfileEnd(UID_PROF_LEGACY_MISC);
-
-    /* View3D → legacy_view3d; remaining widgets → legacy_urc (see UpdateViews). */
     uWinMan.UpdateViews();
-
-    // Changed in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI() && CL_UIR_ShouldRenderConnectedOverlay()) {
-        /* End legacy sample before modern overlay starts its own profile sample. */
-        CL_UIR_ProfileEndSample("legacy_ui");
-        CL_UIR_RenderModernOverlay();
-        /*
-         * Fixed in Omaha: connected modern overlay paints after uWinMan, which put
-         * the Fakk / developer consoles under the menu. Always keep modern overlay
-         * drawing in non-legacy mode; re-paint consoles on top afterward.
-         */
-        if (fakk_console && fakk_console->IsVisible()) {
-            fakk_console->Display(uWinMan.getFrame(), 1.0f);
-        }
-        if (developer_console && developer_console->IsVisible()) {
-            developer_console->Display(uWinMan.getFrame(), 1.0f);
-        }
-    } else {
-        CL_UIR_ProfileEndSample("legacy_ui");
-    }
-}
-
-/*
-====================
-UI_MultiplayerMenuWidgetsUpdate
-====================
-*/
-void UI_MultiplayerMenuWidgetsUpdate(void)
-{
-    Event *event;
-
-    // allow the map change widget when running in-game
-    if (com_sv_running->integer) {
-        event = new Event(EV_Widget_Disable);
-        menuManager.PassEventToWidget("startnew", event);
-
-        if (clc.state > CA_PRIMED && !cg_gametype->integer) {
-            event = new Event(EV_Widget_Disable);
-            menuManager.PassEventToWidget("changemap", event);
-        } else {
-            event = new Event(EV_Widget_Enable);
-            menuManager.PassEventToWidget("changemap", event);
-        }
-    } else {
-        event = new Event(EV_Widget_Disable);
-        menuManager.PassEventToWidget("changemap", event);
-
-        event = new Event(EV_Widget_Enable);
-        menuManager.PassEventToWidget("startnew", event);
-    }
-
-    // allow the disconnect widget when in-game
-    if (clc.state > CA_PRIMED) {
-        event = new Event(EV_Widget_Enable);
-        menuManager.PassEventToWidget("disconnect", event);
-    } else {
-        event = new Event(EV_Widget_Disable);
-        menuManager.PassEventToWidget("disconnect", event);
-    }
-
-    // allow the join widget when in-game
-    if (com_sv_running->integer || clc.state > CA_PRIMED) {
-        event = new Event(EV_Widget_Disable);
-        menuManager.PassEventToWidget("joinlan", event);
-
-        event = new Event(EV_Widget_Disable);
-        menuManager.PassEventToWidget("joininternet", event);
-    } else {
-        event = new Event(EV_Widget_Enable);
-        menuManager.PassEventToWidget("joinlan", event);
-
-        event = new Event(EV_Widget_Enable);
-        menuManager.PassEventToWidget("joininternet", event);
-    }
-}
-
-/*
-====================
-UI_MainMenuWidgetsUpdate
-====================
-*/
-void UI_MainMenuWidgetsUpdate(void)
-{
-    if (clc.state > CA_PRIMED) {
-        Event *event = new Event(EV_Widget_Enable);
-        menuManager.PassEventToWidget("backtogame", event);
-    } else {
-        Event *event = new Event(EV_Widget_Disable);
-        menuManager.PassEventToWidget("backtogame", event);
-    }
-
-    UI_UpdateContinueGame();
-}
-
-/*
-====================
-UI_MultiplayerMainMenuWidgetsUpdate
-====================
-*/
-// Added in 2.0
-void UI_MultiplayerMainMenuWidgetsUpdate(void)
-{
-    static const cvar_t *cg_allowvote = Cvar_Get("cg_allowvote", "1", 0);
-
-    if (cg_allowvote->integer) {
-        menuManager.PassEventToWidget("cantvote", new Event(EV_Widget_Disable));
-
-        if (atoi(CL_ConfigString(CS_VOTE_TIME))) {
-            menuManager.PassEventToWidget("callvotebutton", new Event(EV_Widget_Disable));
-
-            if (cl.snap.ps.voted) {
-                menuManager.PassEventToWidget("votebutton", new Event(EV_Widget_Disable));
-                menuManager.PassEventToWidget("alreadyvoted", new Event(EV_Widget_Enable));
-            } else {
-                menuManager.PassEventToWidget("votebutton", new Event(EV_Widget_Enable));
-                menuManager.PassEventToWidget("alreadyvoted", new Event(EV_Widget_Disable));
-            }
-        } else {
-            menuManager.PassEventToWidget("callvotebutton", new Event(EV_Widget_Enable));
-            menuManager.PassEventToWidget("votebutton", new Event(EV_Widget_Disable));
-            menuManager.PassEventToWidget("alreadyvoted", new Event(EV_Widget_Disable));
-        }
-    } else {
-        menuManager.PassEventToWidget("callvotebutton", new Event(EV_Widget_Disable));
-        menuManager.PassEventToWidget("votebutton", new Event(EV_Widget_Disable));
-        menuManager.PassEventToWidget("alreadyvoted", new Event(EV_Widget_Disable));
-        menuManager.PassEventToWidget("cantvote", new Event(EV_Widget_Enable));
-    }
-
-    UI_UpdateContinueGame();
 }
 
 /*
@@ -3160,7 +1437,8 @@ void UI_ToggleMenu(str name)
     if (menu) {
         UI_ForceMenuOff(false);
 
-        if (menu->m_name != name) {
+        // (the menu shown for the name: another's, cl_uimenus.cpp)
+        if (menu != menuManager.FindMenu(name)) {
             UI_PushMenu(name);
         }
     } else {
@@ -3192,36 +1470,17 @@ UI_PopMenu
 */
 void UI_PopMenu(qboolean restore_cvars)
 {
-    Menu *menu;
-
     //
     //  Added in OPM
     //   Close any active floating windows (e.g. maplist)
     //
     UI_DeactiveFloatingWindows();
 
-    if (uWinMan.DialogExists()) {
-        uWinMan.RemoveAllDialogBoxes();
-        return;
-    }
-
     if (menuManager.CurrentMenu()) {
         menuManager.PopMenu(restore_cvars);
     }
 
     UI_FocusMenuIfExists();
-
-    menu = menuManager.CurrentMenu();
-
-    if (menu) {
-        if (!str::cmp(menu->m_name, "main")) {
-            UI_MainMenuWidgetsUpdate();
-        } else if (!str::cmp(menu->m_name, "dm_main")) {
-            UI_MultiplayerMainMenuWidgetsUpdate();
-        } else if (!str::cmp(menu->m_name, "multiplayer")) {
-            UI_MultiplayerMenuWidgetsUpdate();
-        }
-    }
 }
 
 /*
@@ -3232,6 +1491,10 @@ UI_DeactiveFloatingWindows
 void UI_DeactiveFloatingWindows(void)
 {
     uWinMan.DeactiveFloatingWindows();
+    // Added: the chat closed too (stock's menus took its keys, which closed it; the Reloaded ones leave them)
+    if (dm_console && dm_console->getShow()) {
+        UI_CloseDMConsole();
+    }
 }
 
 /*
@@ -3244,68 +1507,11 @@ void UI_PushMenu(const char *name)
     Menu    *menu  = menuManager.CurrentMenu();
     qboolean bDiff = qfalse;
 
-    /* Modern disconnected main: route only the primary main menu names. */
-    if (!CL_UIR_UseLegacyMain() && clc.state == CA_DISCONNECTED && !server_loading
-        && name && (!Q_stricmp(name, "main") || !Q_stricmp(name, "dm_main"))) {
-        CL_UIR_ActivateModernMain();
-        UI_FocusMenuIfExists();
+    // Added: the Reloaded menus told what they are opened as (the team and
+    // weapon pages' preview; F2's, F3's and F4's pages and the vote menus
+    // shown instead)
+    if (!UI_Menus_Pushing(name)) {
         return;
-    }
-
-    if (!CL_UIR_UseLegacyMain() && clc.state == CA_ACTIVE && name
-        && !Q_stricmp(name, "main")) {
-        CL_UIR_OpenConnectedOverlay();
-        UI_FocusMenuIfExists();
-        return;
-    }
-
-    /*
-     * Changed in Omaha: modern HUD remaps classic pause tree into dm_pause panels
-     * (Escape + team/weapon/options/vote). Legacy HUD falls through to UIFAKK.
-     */
-    if (CL_UIR_UseModernHudPack() && clc.state == CA_ACTIVE && name && name[0]) {
-        if (!Q_stricmp(name, "dm_main")) {
-            CL_UIR_OpenDmPause("root");
-            UI_FocusMenuIfExists();
-            return;
-        }
-        if (!Q_stricmp(name, "SelectTeam") || !Q_stricmp(name, "SelectFFAModel")
-            || !Q_stricmp(name, "ObjSelectTeam")) {
-            CL_UIR_OpenDmPause("team");
-            UI_FocusMenuIfExists();
-            return;
-        }
-        if (!Q_stricmpn(name, "SelectPrimaryWeapon", 19)) {
-            CL_UIR_OpenDmPause("weapon");
-            UI_FocusMenuIfExists();
-            return;
-        }
-        if (!Q_stricmp(name, "mpoptions")) {
-            CL_UIR_OpenDmPause("options");
-            UI_FocusMenuIfExists();
-            return;
-        }
-        if (!Q_stricmp(name, "votemain")) {
-            CL_UIR_OpenDmPause("vote_call");
-            UI_FocusMenuIfExists();
-            return;
-        }
-        if (!Q_stricmp(name, "votecast")) {
-            CL_UIR_OpenDmPause("vote_cast");
-            UI_FocusMenuIfExists();
-            return;
-        }
-        if (!Q_stricmp(name, "votesublist") || !Q_stricmp(name, "votesubclient")) {
-            CL_UIR_OpenDmPause("vote_sub");
-            UI_FocusMenuIfExists();
-            return;
-        }
-        if (!Q_stricmp(name, "votesubtext") || !Q_stricmp(name, "votesubinteger")
-            || !Q_stricmp(name, "votesubfloat")) {
-            CL_UIR_OpenDmPause("vote_entry");
-            UI_FocusMenuIfExists();
-            return;
-        }
     }
 
     if (menu) {
@@ -3313,17 +1519,19 @@ void UI_PushMenu(const char *name)
     }
 
     if (!bDiff || !ui_pLoadingMenu || menu != ui_pLoadingMenu) {
-        menuManager.PushMenu(name);
+        // (Added: the Esc menu's weapon or main menu in its place, the keys to it at once)
+        const bool replace = UI_Menus_Replacing(name) != qfalse;
+
+        if (menuManager.PushMenu(name, replace) && replace) {
+            UI_Menus_TakeKeys();
+        }
     }
 
     UI_FocusMenuIfExists();
 
-    if (!str::cmp(name, "main")) {
-        UI_MainMenuWidgetsUpdate();
-    } else if (!str::cmp(name, "dm_main")) {
-        UI_MultiplayerMainMenuWidgetsUpdate();
-    } else if (!str::cmp(name, "multiplayer")) {
-        UI_MultiplayerMenuWidgetsUpdate();
+    // (the Esc menu)
+    if (!str::cmp(name, "dm_main")) {
+        UI_ForgetLostSave();
     }
 }
 
@@ -3337,19 +1545,8 @@ void UI_ForceMenu(const char *name)
     Menu    *menu  = menuManager.CurrentMenu();
     qboolean bDiff = qfalse;
 
-    /*
-     * Changed in Omaha: forcemenu for classic pause-tree names hits the same
-     * modern dm_pause remaps as pushmenu when modern HUD is on.
-     */
-    if (CL_UIR_UseModernHudPack() && clc.state == CA_ACTIVE && name && name[0]
-        && (!Q_stricmp(name, "votemain") || !Q_stricmp(name, "votecast")
-            || !Q_stricmp(name, "votesublist") || !Q_stricmp(name, "votesubtext")
-            || !Q_stricmp(name, "votesubinteger") || !Q_stricmp(name, "votesubfloat")
-            || !Q_stricmp(name, "votesubclient") || !Q_stricmp(name, "dm_main")
-            || !Q_stricmp(name, "SelectTeam") || !Q_stricmp(name, "SelectFFAModel")
-            || !Q_stricmp(name, "ObjSelectTeam") || !Q_stricmpn(name, "SelectPrimaryWeapon", 19)
-            || !Q_stricmp(name, "mpoptions"))) {
-        UI_PushMenu(name);
+    // Added: the Reloaded menus told what they are forced as (the cgame's vote menus: their page)
+    if (!UI_Menus_Pushing(name)) {
         return;
     }
 
@@ -3375,6 +1572,11 @@ void UI_ShowMenu(const char *name, qboolean bForce)
 
     pMenu = menuManager.FindMenu(name);
 
+    // Added: the Reloaded end of a mission's level pushed (cl_uimenus.cpp)
+    if (pMenu && UI_Menus_End(name, pMenu, qtrue)) {
+        return;
+    }
+
     if (pMenu) {
         if (bForce) {
             pMenu->ForceShow();
@@ -3396,6 +1598,11 @@ void UI_HideMenu(const char *name, qboolean bForce)
     Menu *pMenu;
 
     pMenu = menuManager.FindMenu(name);
+
+    // Added: the Reloaded end of a mission's level popped (cl_uimenus.cpp)
+    if (pMenu && UI_Menus_End(name, pMenu, qfalse)) {
+        return;
+    }
 
     if (pMenu) {
         if (bForce) {
@@ -3609,7 +1816,10 @@ void UI_GlobalWidgetCommand_f(void)
         event->AddToken(Cmd_Argv(i));
     }
 
-    uWinMan.PassEventToWidget(name, event);
+    // Added: freed when no widget has the name
+    if (!uWinMan.PassEventToWidget(name, event)) {
+        delete event;
+    }
 }
 
 /*
@@ -3634,66 +1844,6 @@ qboolean UI_BindActive(void)
 
 /*
 ====================
-UI_SetReturnMenuToCurrent
-====================
-*/
-void UI_SetReturnMenuToCurrent(void)
-{
-    Menu *currentMenu = menuManager.CurrentMenu();
-
-    if (currentMenu) {
-        Cvar_Set("ui_returnmenu", currentMenu->m_name);
-    } else {
-        Cvar_Set("ui_returnmenu", "");
-    }
-}
-
-/*
-====================
-UI_PushReturnMenu
-====================
-*/
-qboolean UI_PushReturnMenu()
-{
-    str sMenuName;
-
-    if (!ui_returnmenu->string || !*ui_returnmenu->string) {
-        return qfalse;
-    }
-
-    sMenuName = ui_returnmenu->string;
-
-    UI_PushMenu(sMenuName);
-    Cvar_Set("ui_returnmenu", "");
-    UI_FocusMenuIfExists();
-
-    if (!menuManager.CurrentMenu()) {
-        return qfalse;
-    }
-
-    if (!str::cmp(sMenuName, "main")) {
-        UI_MainMenuWidgetsUpdate();
-    } else if (!str::cmp(sMenuName, "dm_main")) {
-        UI_MultiplayerMainMenuWidgetsUpdate();
-    } else if (!str::cmp(sMenuName, "multiplayer")) {
-        UI_MultiplayerMenuWidgetsUpdate();
-    }
-
-    return qtrue;
-}
-
-/*
-====================
-UI_PushReturnMenu_f
-====================
-*/
-void UI_PushReturnMenu_f(void)
-{
-    UI_PushReturnMenu();
-}
-
-/*
-====================
 UI_MenuEscape
 ====================
 */
@@ -3704,13 +1854,12 @@ void UI_MenuEscape(const char *name)
     }
 
     if (uWinMan.BindActive()) {
-        /* Changed in Omaha: cancel bind with a real key-down Escape. */
-        UI_KeyEvent(K_ESCAPE, qtrue, 0);
+        UI_KeyEvent(K_ESCAPE, qfalse);
         return;
     }
 
-    // Changed in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI() && CL_UIR_IsModernMainActive() && clc.state == CA_DISCONNECTED) {
+    // Changed: the main menu looked up now (the Reloaded one shown for its name)
+    if (menuManager.CurrentMenu() == menuManager.FindMenu("main") && clc.state == CA_DISCONNECTED) {
         if (developer->integer) {
             if (UI_ConsoleIsVisible()) {
                 UI_CloseConsole();
@@ -3721,70 +1870,22 @@ void UI_MenuEscape(const char *name)
         return;
     }
 
-    if (menuManager.CurrentMenu() == mainmenu && clc.state == CA_DISCONNECTED) {
-        if (developer->integer) {
-            if (UI_ConsoleIsVisible()) {
-                UI_CloseConsole();
-            } else {
-                UI_OpenConsole();
-            }
-        }
-        return;
-    }
-
-    if (uWinMan.DialogExists()) {
-        uWinMan.RemoveAllDialogBoxes();
-        return;
-    }
-
-    if (!CL_UIR_UseLegacyMain() && CL_UIR_IsConnectedOverlayOpen()) {
-        CL_UIR_CloseConnectedOverlay();
-        return;
-    }
-
-    /* Added in Omaha: Escape closes modern dm_pause before opening another menu. */
-    if (CL_UIR_UseModernHudPack() && CL_UIR_IsDmPauseOpen()) {
-        CL_UIR_CloseDmPause();
-        return;
-    }
-
-    // Changed in MoH Arena: only with a HUD pack of the modern UI. Under the
-    //  stock HUD the modern scoreboard is not drawn, so it must not take the
-    //  key either.
-    if (CL_UIR_UseModernHudPack() && MoHArena_ModernUI() && CL_UIMenu_IsOpen(CL_UIR_ScoreboardMenuId())
-        && clc.state == CA_ACTIVE) {
+    // Added: the connect screen while it connects: given up (popped, it came back with the next frame)
+    if (clc.state != CA_DISCONNECTED && menuManager.CurrentMenu() == menuManager.FindMenu("connecting")) {
+        Cbuf_AddText("popmenu 0\ndisconnect\npushmenu main\n");
         return;
     }
 
     if (menuManager.CurrentMenu()) {
         menuManager.PopMenu(qtrue);
-    } else if (!Q_stricmp(name, "main") && clc.state > CA_PRIMED && cg_gametype->integer > 0) {
-        /* Changed in Omaha: modern HUD → dm_pause; legacy → retail dm_main. */
-        if (CL_UIR_UseModernHudPack()) {
-            CL_UIR_OpenDmPause("root");
-        } else {
-            // multiplayer
-            UI_PushMenu("dm_main");
-        }
-    } else if (!CL_UIR_UseLegacyMain() && clc.state == CA_DISCONNECTED
-               && name && (!Q_stricmp(name, "main") || !Q_stricmp(name, "dm_main"))) {
-        CL_UIR_ActivateModernMain();
+    } else if (!Q_stricmp(name, "main") && clc.state > CA_PRIMED) {
+        // in a game (Changed: single player's too, the Reloaded Esc menu shown for dm_main has a mission's own tiles)
+        UI_PushMenu("dm_main");
     } else {
-        // single-player
         UI_PushMenu(name);
     }
 
     UI_FocusMenuIfExists();
-
-    if (menuManager.CurrentMenu()) {
-        if (!str::cmp(name, "main")) {
-            UI_MainMenuWidgetsUpdate();
-        } else if (!str::cmp(name, "dm_main")) {
-            UI_MultiplayerMainMenuWidgetsUpdate();
-        } else if (!str::cmp(name, "multiplayer")) {
-            UI_MultiplayerMenuWidgetsUpdate();
-        }
-    }
 }
 
 /*
@@ -3800,143 +1901,12 @@ void UI_ForceMenuOff(bool force)
 
 /*
 ====================
-UI_UpdateConnectionString
-====================
-*/
-void UI_UpdateConnectionString(void) {}
-
-/*
-====================
-UI_ParseServerInfoMessage
-====================
-*/
-void UI_ParseServerInfoMessage(msg_t *msg) {}
-
-/*
-====================
-UI_DrawConnectText
-====================
-*/
-void UI_DrawConnectText(void) {}
-
-/*
-====================
 UI_DrawConnect
 ====================
 */
 void UI_DrawConnect(void)
 {
     Com_Printf("UI_DrawConnect called\n");
-}
-
-/*
-====================
-CL_PingServers_f
-====================
-*/
-void CL_PingServers_f(void)
-{
-    int         i;
-    netadr_t    adr;
-    char        name[32];
-    const char *adrstring;
-    cvar_t     *noudp;
-    cvar_t     *noipx;
-
-    Com_Printf("pinging broadcast...\n");
-
-    noudp = Cvar_Get("noudp", "0", CVAR_INIT);
-    if (!noudp->integer) {
-        adr.type = NA_BROADCAST;
-        adr.port = BigShort(12203);
-        CL_NET_OutOfBandPrint(adr, "info %i", 8);
-    }
-
-    noipx = Cvar_Get("noipx", "0", CVAR_INIT);
-    if (!noipx->integer) {
-        adr.type = NA_BROADCAST_IPX;
-        adr.port = BigShort(12203);
-        CL_NET_OutOfBandPrint(adr, "info %i", 8);
-    }
-
-    for (i = 0; i < 16; i++) {
-        Com_sprintf(name, sizeof(name), "adr%i", i);
-        adrstring = Cvar_VariableString(name);
-
-        if (adrstring && *adrstring) {
-            Com_Printf("pinging %s...\n", adrstring);
-
-            if (NET_StringToAdr(adrstring, &adr, NA_IP)) {
-                if (!adr.port) {
-                    adr.port = BigShort(12203);
-                }
-
-                CL_NET_OutOfBandPrint(adr, "info %i", 8);
-            } else {
-                Com_Printf("Bad address: %s\n", adrstring);
-            }
-        }
-    }
-}
-
-/*
-====================
-UI_MapList_f
-====================
-*/
-void UI_MapList_f(void)
-{
-    str mappath = "maps";
-
-    if (Cmd_Argc() == 2) {
-        mappath += "/";
-        mappath += Cmd_Argv(1);
-    }
-
-    MapRunnerClass *map = new MapRunnerClass;
-    map->Setup("maps", mappath, ".bsp", "_sml");
-
-    CL_SetMousePos(uid.vidWidth / 2, uid.vidHeight / 2);
-}
-
-/*
-====================
-UI_DMMapSelect_f
-====================
-*/
-void UI_DMMapSelect_f(void)
-{
-    str basepath = "maps";
-    str mappath;
-    str gametype;
-
-    if (Cmd_Argc() > 1) {
-        const char *path;
-
-        path = Cmd_Argv(1);
-
-        if (strcmp(path, ".")) {
-            basepath += "/";
-            basepath += path;
-        }
-
-        if (Cmd_Argc() > 2) {
-            path = Cmd_Argv(2);
-            if (strcmp(path, ".")) {
-                mappath += "maps/";
-                mappath += path;
-            }
-        }
-
-        if (Cmd_Argc() > 3) {
-            gametype = Cmd_Argv(3);
-        }
-    }
-
-    MpMapPickerClass *map = new MpMapPickerClass;
-    map->Setup(basepath, mappath, gametype);
-
-    CL_SetMousePos(uid.vidWidth / 2, uid.vidHeight / 2);
 }
 
 /*
@@ -4098,64 +2068,127 @@ void UI_StartDMMap_f(void)
 
 /*
 ====================
-UI_PlayerModel_f
+UI_MapList_f
+
+Added: maplist, a floating window of every map (as map's completion lists
+them); a double-click loads one with map (which checks the server has it),
+through rcon on another's server (the stock maplist, a developer's file
+picker, went with the others)
 ====================
 */
-void UI_PlayerModel_f(void)
+class UIMapList : public UIWidget
 {
-    qboolean bGermanModel;
-    str      modelpath = "models/player";
+public:
+    CLASS_PROTOTYPE(UIMapList);
 
-    bGermanModel = qfalse;
+    std::vector<str>      maps;
+    SafePtr<UIVertScroll> scroll;
+    int                   clicked = -1, clickedAt = 0;
 
-    if (Cmd_Argc() > 1) {
-        bGermanModel = atoi(Cmd_Argv(1)) ? qtrue : qfalse;
+    ~UIMapList() override;
+    void     Draw(void) override;
+    qboolean KeyEvent(int key, unsigned int time) override;
+    void     Pressed(Event *ev);
+    void     WindowGone(Event *ev);
+};
 
-        if (Cmd_Argc() == 3) {
-            modelpath += "/";
-            modelpath += Cmd_Argv(2);
-        }
+CLASS_DECLARATION(UIWidget, UIMapList, NULL) {
+    {&W_LeftMouseDown, &UIMapList::Pressed   },
+    {&W_Destroyed,     &UIMapList::WindowGone},
+    {NULL,             NULL                  }
+};
+
+static UIMapList *s_maplist;
+
+// (the UI's shutdown deletes it before its window, and its scroll bar before it)
+UIMapList::~UIMapList()
+{
+    if (s_maplist == this) {
+        s_maplist = NULL;
     }
-
-    PlayerModelPickerClass *picker = new PlayerModelPickerClass;
-    picker->Setup("models/player", modelpath, bGermanModel);
-
-    CL_SetMousePos(uid.vidWidth / 2, uid.vidHeight / 2);
+    delete scroll;
 }
 
-/*
-====================
-UI_ApplyPlayerModelsFromUi
-====================
-*/
-void UI_ApplyPlayerModelsFromUi(void)
+void UIMapList::Draw(void)
 {
-    const char *pszUIPlayerModel;
-    char        donotshowssindeorfr[64];
+    const int h = m_font->getHeight(getHighResScale()), top = scroll->getTopItem();
 
-    pszUIPlayerModel = CvarGetForUI("ui_dm_playermodel_set", "american_army");
-    Cvar_Set("dm_playermodel", pszUIPlayerModel);
+    // (gone once the mouse is the game's again: the console or a menu under it closed)
+    if (!uid.uiHasMouse) {
+        getParent()->getParent()->PostEvent(EV_Remove, 0);
+        return;
+    }
+    scroll->setPageHeight(m_frame.size.height / h);
+    m_font->setColor(m_foreground_color);
+    for (int i = top; i < (int)maps.size() && (i - top) * h < m_frame.size.height; i++) {
+        m_font->Print(4, (i - top) * h / getHighResScale()[1], maps[i].c_str(), -1, getHighResScale());
+    }
+}
 
-    pszUIPlayerModel = CvarGetForUI("ui_dm_playergermanmodel_set", "german_wehrmacht_soldier");
-    if (!Q_stricmpn(pszUIPlayerModel, "german_waffen_", 14)) {
-        Q_strncpyz(donotshowssindeorfr, "german_waffenss_", sizeof(donotshowssindeorfr));
-        Q_strcat(donotshowssindeorfr, sizeof(donotshowssindeorfr), pszUIPlayerModel + 14);
-        Cvar_Set("dm_playergermanmodel", donotshowssindeorfr);
+qboolean UIMapList::KeyEvent(int key, unsigned int time)
+{
+    if (key != K_MWHEELDOWN && key != K_MWHEELUP) {
+        return qfalse;
+    }
+    scroll->AttemptScrollTo(scroll->getTopItem() + (key == K_MWHEELDOWN ? 3 : -3));
+    return qtrue;
+}
+
+void UIMapList::Pressed(Event *ev)
+{
+    const int i = scroll->getTopItem() + (int)(MouseEventToClientPoint(ev).y / m_font->getHeight(getHighResScale()));
+
+    if (i != clicked || uid.time - clickedAt > 500) {
+        clicked   = i;
+        clickedAt = uid.time;
+    } else if (i < (int)maps.size()) {
+        Cbuf_AddText(va("%smap \"%s\"\n", clc.state >= CA_CONNECTED && !com_sv_running->integer ? "rcon " : "", maps[i].c_str()));
+        getParent()->getParent()->PostEvent(EV_Remove, 0);
+    }
+}
+
+// (its window closed or a map picked: the keys and the mouse back where they were)
+void UIMapList::WindowGone(Event *ev)
+{
+    s_maplist = NULL;
+    PostEvent(EV_Remove, 0);
+    if (UI_ConsoleIsVisible()) {
+        UI_OpenConsole();
     } else {
-        Cvar_Set("dm_playergermanmodel", pszUIPlayerModel);
+        UI_FocusMenuIfExists();
     }
 }
 
-/*
-====================
-UI_ApplyPlayerModel_f
-====================
-*/
-void UI_ApplyPlayerModel_f(void)
+// (not the smaller lightmaps' copies: map picks them; nor a name that would end
+// map's quoted argument, as a pk3's map can have)
+static void UI_MapListAdd(const char *map)
 {
-    /* Changed in Omaha: models and name are separate modern-UI commit paths. */
-    UI_ApplyPlayerModelsFromUi();
-    Cvar_Set("name", CvarGetForUI("ui_name", "UnnamedSoldier"));
+    if (!strstr(map, "_sml") && !strpbrk(map, "\"\n\r")) {
+        s_maplist->maps.push_back(map);
+    }
+}
+
+static void UI_MapList_f(void)
+{
+    if (!s_maplist) {
+        UIFloatingWindow *window = new UIFloatingWindow();
+
+        s_maplist = new UIMapList();
+        window->Create(
+            NULL, UIRect2D(uid.vidWidth / 3, uid.vidHeight / 4, uid.vidWidth / 3, uid.vidHeight / 2), "maplist", UWindowColor, UHudColor
+        );
+        s_maplist->InitFrame(window->getChildSpace(), window->getChildSpace()->getClientFrame(), 0);
+        s_maplist->setBackgroundColor(UColor(0.04f, 0.05f, 0.07f), true);
+        s_maplist->setForegroundColor(UHudColor);
+        s_maplist->AllowActivate(true);
+        window->Connect(s_maplist, W_Destroyed, W_Destroyed);
+        FS_FilenameCompletion("maps", "bsp", qtrue, UI_MapListAdd, qfalse, qtrue);
+        s_maplist->scroll = new UIVertScroll();
+        s_maplist->scroll->InitFrameAlignRight(s_maplist, 0, 0);
+        s_maplist->scroll->setNumItems(s_maplist->maps.size());
+    }
+    uWinMan.ActivateControl(s_maplist);
+    IN_MouseOn();
 }
 
 /*
@@ -4196,124 +2229,6 @@ void UI_GetPlayerModel_f(void)
 
 /*
 ====================
-UI_SoundPicker_f
-====================
-*/
-void UI_SoundPicker_f(void)
-{
-    new SoundPickerClass;
-}
-
-/*
-====================
-UI_ViewSpawnList_f
-====================
-*/
-void UI_ViewSpawnList_f(void)
-{
-    str modelpath = "models";
-
-    ViewSpawnerClass *picker = new ViewSpawnerClass;
-    picker->Setup("models", modelpath, ".tik");
-}
-
-/*
-====================
-UI_LODSpawnList_f
-====================
-*/
-void UI_LODSpawnList_f(void)
-{
-    str modelpath = "models";
-
-    LODSpawnerClass *picker = new LODSpawnerClass;
-    picker->Setup("models", modelpath, ".tik");
-}
-
-/*
-====================
-UI_Notepad_f
-====================
-*/
-void UI_Notepad_f(void)
-{
-    if (Cmd_Argc() > 1) {
-        UI_LoadNotepadFile(Cmd_Argv(1));
-    } else {
-        UI_LoadNotepadFile(NULL);
-    }
-}
-
-/*
-====================
-UI_EditScript_f
-====================
-*/
-void UI_EditScript_f(void)
-{
-    const char *info;
-    const char *mname;
-    str         mapname;
-    str         mappath;
-
-    // editscript only works in-game
-    if (clc.state != CA_ACTIVE) {
-        Com_Printf("You need to load a map to edit its script\n");
-        return;
-    }
-
-    mname   = Info_ValueForKey(&cl.gameState.stringData[cl.gameState.stringOffsets[CS_SERVERINFO]], "mapname");
-    mapname = mname;
-
-    // remove the spawnpoint name
-    if (strchr(mname, '$')) {
-        info                  = strchr(mname, '$');
-        mapname[info - mname] = 0;
-    }
-
-    // make sure the map is loaded
-    if (!strcmp(mapname, "")) {
-        Com_Printf("No map loaded?\n");
-        return;
-    }
-
-    mappath = "maps/" + mapname + ".scr";
-
-    if (!UI_LoadNotepadFile(mappath)) {
-        Com_Printf("Couldn't load/find script file for %s\n", mappath.c_str());
-    }
-}
-
-/*
-====================
-UI_EditShader_f
-====================
-*/
-void UI_EditShader_f(void)
-{
-    str shaderpath;
-
-    if (Cmd_Argc() != 2) {
-        Com_Printf("Usage: Editshader <file>\n");
-        return;
-    }
-
-    shaderpath = "scripts/" + str(Cmd_Argv(1)) + ".shader";
-
-    if (!UI_LoadNotepadFile(shaderpath)) {
-        Com_Printf("Couldn't open shader named %s\n", shaderpath.c_str());
-    }
-}
-
-/*
-====================
-UI_EditSpecificShader_f
-====================
-*/
-void UI_EditSpecificShader_f(void) {}
-
-/*
-====================
 UI_LoadMenu
 ====================
 */
@@ -4326,7 +2241,6 @@ void UI_LoadMenu(const char *name)
     Q_strcat(buffer, 256, ".urc");
 
     new UILayout(buffer);
-    CL_UIR_ProfileDumpLoad();
     uWinMan.CreateMenus();
     UI_FocusMenuIfExists();
 }
@@ -4397,6 +2311,10 @@ UI_WantsKeyboard
 */
 void UI_WantsKeyboard()
 {
+    // Added: not a click with the scoreboard's cursor (the keys stay the game's)
+    if (scoreboard_cursor) {
+        return;
+    }
     Key_SetCatcher(Key_GetCatcher() | KEYCATCH_UI);
 }
 
@@ -4440,124 +2358,11 @@ void UI_Cvar_Set(const char *var_name, const char *value)
 
 /*
 ====================
-UI_ApplyHighResScalingFromUid
-
-Added in Omaha: same high-res rules as UI_ResolutionChange.
-====================
-*/
-static void UI_ApplyHighResScalingFromUid(void)
-{
-    if (uid.vidWidth > maxWidthRes && uid.vidHeight > maxHeightRes) {
-        const float vidRatio = (float)uid.vidWidth / (float)uid.vidHeight;
-
-        uid.scaleRes[0]     = (float)uid.vidWidth / (maxHeightRes * vidRatio);
-        uid.scaleRes[1]     = (float)uid.vidHeight / maxHeightRes;
-        uid.bHighResScaling = qtrue;
-    } else {
-        uid.scaleRes[0]     = 1;
-        uid.scaleRes[1]     = 1;
-        uid.bHighResScaling = qfalse;
-    }
-}
-
-/*
-====================
-UI_RefreshLegacyFramesForUiVidSize
-
-Added in Omaha: when modern surface size S changes, re-frame legacy winman
-widgets that were created against the previous uid.vid.
-====================
-*/
-static void UI_RefreshLegacyFramesForUiVidSize(void)
-{
-    UIRect2D frame;
-
-    if (fakk_console) {
-        frame = getDefaultConsoleRectangle();
-        fakk_console->setFrame(frame);
-    }
-
-    if (dm_console) {
-        if (dm_console->GetQuickMessageMode()) {
-            frame = getQuickMessageDMConsoleRectangle();
-        } else {
-            frame = getDefaultDMConsoleRectangle();
-        }
-
-        dm_console->setFrame(frame);
-    }
-
-    if (developer_console) {
-        frame = getDefaultConsoleRectangle();
-        developer_console->setFrame(frame);
-    }
-
-    if (view3d) {
-        frame = UIRect2D(0, 0, uid.vidWidth, uid.vidHeight);
-        view3d->setFrame(frame);
-    }
-
-    if (gmbox) {
-        frame = getDefaultGMBoxRectangle();
-        gmbox->setFrame(frame);
-    }
-
-    if (dmbox) {
-        frame = getDefaultDMBoxRectangle();
-        dmbox->setFrame(frame);
-    }
-
-    menuManager.RealignMenus();
-}
-
-/*
-====================
 CL_FillUIDef
 ====================
 */
 void CL_FillUIDef(void)
 {
-    // Added in MoH Arena: the modern UI has its own UI size and maps the mouse into it;
-    //  the original UI keeps the original text below
-    if (MoHArena_ModernUI()) {
-        static int s_lastUiVidW = -1;
-        static int s_lastUiVidH = -1;
-        int        vidW         = 0;
-        int        vidH         = 0;
-        float      mx;
-        float      my;
-
-        CL_GetMouseState(&uid.mouseX, &uid.mouseY, &uid.mouseFlags);
-        CL_UIR_GetUiVidSize(&vidW, &vidH);
-        uid.vidWidth   = vidW;
-        uid.vidHeight  = vidH;
-        uid.time       = cls.realtime;
-        uid.uiHasMouse = in_guimouse != qfalse;
-
-        /*
-         * Added in Omaha: modern maps a copy of window-space mouse into S for winman.
-         * UpdateModern/HudMenus map from cl.mouse* separately — do not remapping uid.
-         */
-        if (!CL_UIR_UseLegacyMain()) {
-            mx = (float)uid.mouseX;
-            my = (float)uid.mouseY;
-            CL_UIR_MapMouseToUiVid(&mx, &my);
-            uid.mouseX = (int)mx;
-            uid.mouseY = (int)my;
-
-            if (vidW != s_lastUiVidW || vidH != s_lastUiVidH) {
-                s_lastUiVidW = vidW;
-                s_lastUiVidH = vidH;
-                UI_ApplyHighResScalingFromUid();
-                UI_RefreshLegacyFramesForUiVidSize();
-            }
-        } else {
-            s_lastUiVidW = vidW;
-            s_lastUiVidH = vidH;
-        }
-        return;
-    }
-
     CL_GetMouseState(&uid.mouseX, &uid.mouseY, &uid.mouseFlags);
     uid.time       = cls.realtime;
     uid.vidHeight  = cls.glconfig.vidHeight;
@@ -4617,6 +2422,16 @@ void UI_StartLocalSoundDialog(const char *sound_name)
 
 /*
 ====================
+UI_PickFile
+
+Changed: nothing, the file picker (a developer's tool) is gone; the UI
+import table keeps its slot (uii.File_PickFile)
+====================
+*/
+static void UI_PickFile(const char *name, Listener *obj, Event& event) {}
+
+/*
+====================
 CL_FillUIImports
 ====================
 */
@@ -4642,7 +2457,7 @@ void CL_FillUIImports(void)
     uii.Cvar_Reset                  = Cvar_Reset;
     uii.Cvar_Find                   = Cvar_FindVar;
     uii.Cvar_Set                    = UI_Cvar_Set;
-    uii.File_PickFile               = PickFile;
+    uii.File_PickFile               = UI_PickFile;
     uii.File_FreeFile               = FS_FreeFile;
     uii.File_ListFiles              = ListFilesForUI;
     uii.File_OpenFile               = FS_ReadFile;
@@ -4679,6 +2494,12 @@ void CL_FillUIImports(void)
     uii.IsRendererLoaded  = CL_IsRendererLoaded;
     uii.Rend_LoadRawImage = re.LoadRawImage;
     uii.Rend_FreeRawImage = re.FreeRawImage;
+    uii.Rend_RegisterImage2D = re.RegisterImage2D;
+    uii.Rend_Begin2DList     = re.Begin2DList;
+    uii.Rend_End2DList       = re.End2DList;
+    uii.Rend_Draw2DList      = re.Draw2DList;
+    uii.Rend_Free2DList      = re.Free2DList;
+    uii.Cmd_CompleteLine     = UI_CompleteLine;
 
     uii.Rend_Set2DStartTime = re.Set2DInitialShaderTime;
 }
@@ -4688,20 +2509,13 @@ void CL_FillUIImports(void)
 CL_BeginRegistration
 ====================
 */
-static int cl_beginRegistrationDepth;
-
-qboolean CL_IsBeginRegistrationActive(void)
-{
-    return cl_beginRegistrationDepth > 0 ? qtrue : qfalse;
-}
-
 void CL_BeginRegistration(void)
 {
-    cl_beginRegistrationDepth++;
     // init console stuff
     re.BeginRegistration(&cls.glconfig);
-    cl_beginRegistrationDepth--;
     uWinMan.CleanupShadersFromList();
+    // Added: the baked pictures' shaders are looked up again
+    UI_BakeForget();
 }
 
 /*
@@ -4729,41 +2543,6 @@ void CL_EndRegistration(void)
 
 /*
 ====================
-UI_CreateDialog
-====================
-*/
-void UI_CreateDialog(
-    const char *title,
-    char       *cvarname,
-    const char *command,
-    const char *cancelCommand,
-    int         width,
-    int         height,
-    const char *shader,
-    const char *okshader,
-    const char *cancelshader
-)
-{
-    UIDialog *dlg     = new UIDialog;
-    UIRect2D  rect    = UIRect2D((uid.vidWidth - width) / 2, (uid.vidHeight - height) / 2, width, height);
-    UColor    bgColor = UWindowColor;
-
-    dlg->Create(NULL, rect, title, bgColor, UHudColor);
-    dlg->LinkCvar(cvarname);
-    dlg->SetOKCommand(command);
-    dlg->SetCancelCommand(cancelCommand);
-    dlg->SetLabelMaterial(uWinMan.RegisterShader(shader));
-    dlg->SetOkMaterial(uWinMan.RegisterShader(okshader));
-
-    if (cancelshader) {
-        dlg->SetCancelMaterial(uWinMan.RegisterShader(cancelshader));
-    }
-
-    uWinMan.ActivateControl(dlg);
-}
-
-/*
-====================
 UI_ResolutionChange
 ====================
 */
@@ -4771,20 +2550,8 @@ void UI_ResolutionChange(void)
 {
     UIRect2D frame;
 
-    if (com_target_game->integer >= TG_MOHTA) {
-        ui_compass_scale = Cvar_Get("ui_compass_scale", "0.75", CVAR_ARCHIVE | CVAR_LATCH);
-    } else {
-        // Older version doesn't have an adjustable compass, so assume 0.5 by default
-        ui_compass_scale = Cvar_Get("ui_compass_scale", "0.55", CVAR_ARCHIVE | CVAR_LATCH);
-    }
-
     CL_FillUIImports();
     CL_FillUIDef();
-
-    // Added in MoH Arena: the modern UI is told about the new size
-    if (MoHArena_ModernUI()) {
-        CL_UIR_OnResolutionChanged();
-    }
 
     // Added in OPM
     //  Scaling for high resolutions
@@ -4821,11 +2588,15 @@ void UI_ResolutionChange(void)
         dm_console->setFrame(frame);
     }
 
-    if (developer_console) {
-        frame = getDefaultConsoleRectangle();
-        developer_console->setFrame(frame);
+    // Added back in MoH Arena: the stock game-message and chat boxes (ui_legacy 1)
+    if (gmbox) {
+        gmbox->setFrame(getDefaultGMBoxRectangle());
+    }
+    if (dmbox) {
+        dmbox->setFrame(getDefaultDMBoxRectangle());
     }
 
+    // Added back: the stock scoreboard list (ui_legacy 1)
     if (scoreboardlist) {
         delete scoreboardlist;
         scoreboardlist = NULL;
@@ -4840,15 +2611,12 @@ void UI_ResolutionChange(void)
         view3d->setFrame(frame);
     }
 
-    if (gmbox) {
-        frame = getDefaultGMBoxRectangle();
-        gmbox->setFrame(frame);
-    }
-
-    if (dmbox) {
-        frame = getDefaultDMBoxRectangle();
-        dmbox->setFrame(frame);
-    }
+    // Added: the Competitive HUD baked at the new size
+    UI_CompHud_PreBake(qfalse);
+    // Added: the Reloaded menus too
+    UI_Menus_PreBake();
+    // Added: the HUD's extras too (the zoom overlays' masks)
+    UI_Extras_PreBake(qfalse);
 }
 
 /*
@@ -4858,19 +2626,6 @@ UI_FinishLoadingScreen_f
 */
 void UI_FinishLoadingScreen_f(void)
 {
-    // Added in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI()) {
-        /*
-         * Fixed in Omaha: reject finishloadingscreen until Continue is click-armed.
-         * Root cause: enabling continuebutton under a held/released MOUSE1 ran
-         * UIButtonBase::Action → stuffcommand finishloadingscreen, dismissed Continue,
-         * then stock pushmenu_weaponselect opened dm_pause on the loading screen.
-         */
-        if (server_loading_waiting && !server_loading_continue_armed) {
-            return;
-        }
-    }
-
     Com_Unpause();
     UI_ForceMenuOff(qtrue);
 
@@ -4880,13 +2635,6 @@ void UI_FinishLoadingScreen_f(void)
     server_loading_waiting = qfalse;
 
     UI_ActivateView3D();
-
-    // Added in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI()) {
-        server_loading_continue_armed = qfalse;
-        /* Fixed in Omaha: allow deferred team/weapon pause opens after Continue. */
-        CL_UIR_NotifyMapLoadFinished();
-    }
 }
 
 /*
@@ -4947,56 +2695,25 @@ void UI_ServerLoaded(void)
         return;
     }
 
-    // Changed in MoH Arena: the modern UI waits for Continue only in the
-    //  single-player game, where the loading screen is the briefing. Omaha waited
-    //  on every loading screen that has the button, on servers too. The original
-    //  UI also waits in a local multiplayer game for one player.
-    if (MoHArena_ModernUI()) {
-        if (!com_sv_running->integer || pMaxClients->integer > 1 || ui_sCurrentLoadingMenu == "loading_default"
-            || Cvar_VariableIntegerValue("g_gametype") != 0) {
-            UI_FinishLoadingScreen_f();
-            return;
-        }
+    pCurrentMenu = menuManager.CurrentMenu();
 
-        /*
-         * Fixed in Omaha: BeginLoad ForceMenuOff's the stack and only ForceMenu's the
-         * loading plaque from UI_Update while server_loading. ServerLoaded often ran
-         * with CurrentMenu != ui_pLoadingMenu (or loading_default) and auto-finished
-         * — mapReady flipped true ~1s later and pushmenu_weaponselect opened over the
-         * Continue art. Force the loading menu current and wait whenever it has a
-         * continuebutton.
-         */
-        if (menuManager.CurrentMenu() != ui_pLoadingMenu) {
-            UI_ForceMenuOff(true);
-            UI_DeactiveFloatingWindows();
-            UI_ForceMenu(ui_sCurrentLoadingMenu);
-        }
-        pCurrentMenu = menuManager.CurrentMenu();
+    // Changed: the Reloaded load screen has no continuebutton, so a level starts once loaded;
+    // ui_holdload 1 holds it until finishloadingscreen as the stock CONTINUE did (port/shot.sh's
+    // fixed views: the same game time in every run)
+    static cvar_t *ui_holdload = Cvar_Get("ui_holdload", "0", 0);
 
-        if (!pCurrentMenu || pCurrentMenu != ui_pLoadingMenu
-            || !ui_pLoadingMenu->GetNamedWidget("continuebutton")) {
-            UI_FinishLoadingScreen_f();
-            return;
-        }
-
-        server_loading_waiting        = qtrue;
-        server_loading_continue_armed = qfalse;
-    } else {
-        pCurrentMenu = menuManager.CurrentMenu();
-
-        if (pCurrentMenu != ui_pLoadingMenu || !pCurrentMenu->GetNamedWidget("continuebutton") || !com_sv_running->integer
-            || pMaxClients->integer > 1) {
-            UI_FinishLoadingScreen_f();
-            return;
-        }
-
-        if (ui_sCurrentLoadingMenu == "loading_default") {
-            UI_FinishLoadingScreen_f();
-            return;
-        }
-
-        server_loading_waiting = qtrue;
+    if (pCurrentMenu != ui_pLoadingMenu || (!pCurrentMenu->GetNamedWidget("continuebutton") && !ui_holdload->integer)
+        || !com_sv_running->integer || pMaxClients->integer > 1) {
+        UI_FinishLoadingScreen_f();
+        return;
     }
+
+    if (ui_sCurrentLoadingMenu == "loading_default") {
+        UI_FinishLoadingScreen_f();
+        return;
+    }
+
+    server_loading_waiting = qtrue;
 
     event = new Event(EV_Widget_Enable);
     ui_pLoadingMenu->PassEventToWidget("continuebutton", event);
@@ -5106,17 +2823,6 @@ void UI_LocationPrint_f(void)
 
 /*
 ====================
-UI_LoadInventory_f
-====================
-*/
-void UI_LoadInventory_f(void)
-{
-    UI_CloseInventory();
-    CL_LoadInventory(ui_inventoryfile->string, &client_inv);
-}
-
-/*
-====================
 UI_ClearState
 ====================
 */
@@ -5124,94 +2830,15 @@ void UI_ClearState(void)
 {
     S_FadeSound(0.0);
     UI_ClearCenterPrint();
+    UI_CompHud_Clear();
 
+    // Added back in MoH Arena: the stock game-message and chat boxes (ui_legacy 1)
     if (gmbox) {
         gmbox->Clear();
     }
-
     if (dmbox) {
         dmbox->Clear();
     }
-
-    // Added in OPM
-    SCR_StopCinematic();
-}
-
-/*
-====================
-UI_CheckRestart
-====================
-*/
-void UI_CheckRestart(void)
-{
-    if (UI_ConsoleAllowed() && !fakk_console) {
-        fakk_console = getNewConsole();
-    }
-
-    if (!dm_console) {
-        dm_console = getNewDMConsole();
-    }
-
-    if (!UI_ConsoleAllowed() && fakk_console) {
-        fakk_console->SendSignal(W_Destroyed);
-    }
-
-    if (ui_minicon->integer) {
-        if (!mini_console) {
-            UISize2D size;
-            UColor   back = UColor(0.0, 0.5, 1.0, 1.0);
-
-            size.width  = 500;
-            size.height = 100;
-
-            mini_console = new FakkMiniconsole;
-            mini_console->Create(size, UHudColor, back, 0.3f);
-            mini_console->setAlwaysOnBottom(true);
-            mini_console->setBorderStyle(border_none);
-        }
-    } else if (mini_console) {
-        delete mini_console;
-        mini_console = NULL;
-    }
-
-    if (ui_gmbox->integer) {
-        if (!gmbox) {
-            UIRect2D frame;
-
-            gmbox = new UIGMBox;
-            frame = getDefaultGMBoxRectangle();
-
-            gmbox->Create(frame, UHudColor, UHudColor, 0);
-            gmbox->setAlwaysOnBottom(true);
-            gmbox->setBorderStyle(border_none);
-        }
-    } else if (gmbox) {
-        delete gmbox;
-        gmbox = NULL;
-    }
-
-    if (!dmbox) {
-        UIRect2D frame;
-
-        dmbox = new UIDMBox;
-        frame = getDefaultDMBoxRectangle();
-
-        dmbox->Create(frame, UHudColor, UHudColor, 0);
-        dmbox->setAlwaysOnBottom(true);
-        dmbox->setBorderStyle(border_outline);
-    }
-
-    menuManager.CheckRestart();
-}
-
-/*
-====================
-UI_ResetCvars
-====================
-*/
-void UI_ResetCvars(void)
-{
-    menuManager.ResetCVars();
 }
 
 /*
@@ -5239,89 +2866,7 @@ void UI_HideMouse_f(void)
     }
 }
 
-class TestListItem : public UIListCtrlItem
-{
-    str strings[3];
-
-public:
-    virtual griditemtype_t getListItemType(int which) const;
-    virtual str            getListItemString(int i) const;
-    virtual int            getListItemValue(int which) const;
-    virtual void           DrawListItem(int iColumn, const UIRect2D& drawRect, bool bSelected, UIFont *pFont);
-    virtual qboolean       IsHeaderEntry(void) const;
-};
-
-/*
-====================
-UI_TestListCtrl_f
-====================
-*/
-void UI_TestListCtrl_f(void)
-{
-    UIFloatingWindow *wnd = new UIFloatingWindow;
-    UIListCtrl       *control;
-    UIRect2D          frame = UIRect2D(20, 20, 400, 300);
-    TestListItem     *i1, *i2, *i3;
-
-    wnd->Create(NULL, frame, "Test list control", UWindowColor, UHudColor);
-
-    control = new UIListCtrl;
-    control->InitFrame(
-        wnd->getChildSpace(), frame.pos.x, frame.pos.y, frame.size.width, frame.size.height, border_none, "verdana-12"
-    );
-    control->setBackgroundColor(UWhite, true);
-    control->AddColumn("name", 0, 100, false, false);
-    control->AddColumn("ping", 1, 64, false, false);
-    control->AddColumn("IP", 2, 64, false, false);
-
-    for (int i = 0; i < 100; i++) {
-        i1 = new TestListItem;
-        control->AddItem(i1);
-
-        i2 = new TestListItem;
-        control->AddItem(i2);
-
-        i3 = new TestListItem;
-        control->AddItem(i3);
-    }
-}
-
-class StatsUpdater : public Listener
-{
-public:
-    CLASS_PROTOTYPE(StatsUpdater);
-
-    void UpdateStats(Event *ev);
-};
-
-Event EV_StatsUpdater_UpdateStats("updatestats", EV_DEFAULT, NULL, NULL, "Update the stats on the missionLog");
-
-CLASS_DECLARATION(Listener, StatsUpdater, NULL) {
-    {NULL, NULL}
-};
-
-static StatsUpdater statsUpdater;
-static str          loadName;
-
-void StatsUpdater::UpdateStats(Event *ev)
-{
-    cvar_t *pMaxClients = Cvar_Get("sv_maxclients", "1", 0);
-
-    if (!com_sv_running->integer || pMaxClients->integer > 1) {
-        return;
-    }
-
-    if (paused && !paused->integer) {
-        CL_AddReliableCommand("stats", qfalse);
-    }
-
-    Event *event = new Event(EV_StatsUpdater_UpdateStats);
-    PostEvent(event, 2.0);
-}
-
-static int  statsRequestTime;
-static bool intermission_stats_up;
-static bool isMissionLogVisible;
+static str loadName;
 
 /*
 ====================
@@ -5330,10 +2875,6 @@ UI_ShowScoreboard_f
 */
 void UI_ShowScoreboard_f(const char *pszMenuName)
 {
-    if (!CL_UIR_UseLegacyHud()) {
-        return;
-    }
-
     if (pszMenuName) {
         if (scoreboard_menuname.length() && str::icmp(scoreboard_menuname, pszMenuName) && scoreboard_menu) {
             scoreboard_menu->ForceHide();
@@ -5354,6 +2895,7 @@ void UI_ShowScoreboard_f(const char *pszMenuName)
         if (scoreboardlist && scoreboardlist->IsVisible()) {
             scoreboardlist->setShow(false);
         }
+        scoreboard_up = qfalse;
     } else {
         if (scoreboard_menuname.length()) {
             scoreboard_menu = menuManager.FindMenu(scoreboard_menuname);
@@ -5367,10 +2909,87 @@ void UI_ShowScoreboard_f(const char *pszMenuName)
             }
         }
 
-        if (scoreboardlist && !scoreboardlist->IsVisible()) {
+        scoreboard_up = qtrue;
+        if (UI_Menus_Scoreboard(scoreboard_menuname.c_str())) {
+            // (the Reloaded scoreboard: the stock list stays hidden)
+            if (scoreboardlist && scoreboardlist->IsVisible()) {
+                scoreboardlist->setShow(false);
+            }
+        } else if (scoreboardlist && !scoreboardlist->IsVisible()) {
             scoreboardlist->setShow(true);
         }
     }
+}
+
+/*
+====================
+UI_ScoreboardShown
+====================
+*/
+qboolean UI_ScoreboardShown(void)
+{
+    if (UI_Menus_Scoreboard(scoreboard_menuname.c_str())) {
+        return scoreboard_up && scoreboard_menu ? qtrue : qfalse;
+    }
+    return scoreboardlist && scoreboardlist->IsVisible() ? qtrue : qfalse;
+}
+
+/*
+====================
+UI_ScoreboardCursor
+
+Added: the scoreboard's cursor, CS2's, with cl_scoreboardcursor 1 (Options:
+Gameplay, Scoreboard Cursor; off by default, the right button the game's):
+a right click while the scoreboard shows (nothing else open) puts a cursor
+on it, its columns' names then sort it (cl_uimenus.cpp). The mouse moves the cursor and clicks (the view
+stays, nothing fires), the keys still play (TAB, moving). Off with
+another right click or when the scoreboard goes; a menu, the console or
+the chat opened over it takes the mouse
+====================
+*/
+qboolean UI_ScoreboardCursor(void)
+{
+    return scoreboard_cursor;
+}
+
+static void UI_ScoreboardCursorOff(void)
+{
+    if (!scoreboard_cursor) {
+        return;
+    }
+    scoreboard_cursor = qfalse;
+    // (the mouse the game's again, unless what opened over it has it)
+    if (!UI_MenuActive() && !Key_GetCatcher()) {
+        IN_MouseOff();
+    }
+}
+
+qboolean UI_ScoreboardKey(int key, qboolean down, unsigned time)
+{
+    if (key != K_MOUSE2 || !down) {
+        return qfalse;
+    }
+    if (scoreboard_cursor) {
+        UI_ScoreboardCursorOff();
+        return qtrue;
+    }
+    // (not the stock scoreboard's, ui_legacy 1: its list doesn't take the mouse)
+    if (!cl_scoreboardcursor || !cl_scoreboardcursor->integer || in_guimouse || Key_GetCatcher() || UI_MenuActive() || clc.state != CA_ACTIVE
+        || !UI_ScoreboardShown() || !UI_Menus_Scoreboard(scoreboard_menuname.c_str())) {
+        return qfalse;
+    }
+    // the other buttons held let go (a shot held stops), not the keys (IN_MouseOn's): TAB and moving go on
+    for (int k = K_MOUSE1; k <= K_MOUSE5; k++) {
+        if (k != key && keys[k].down) {
+            CL_KeyEvent(k, qfalse, time);
+        }
+    }
+    in_guimouse       = qtrue;
+    scoreboard_cursor = qtrue;
+    // (from the middle)
+    cl.mousex = cls.glconfig.vidWidth / 2;
+    cl.mousey = cls.glconfig.vidHeight / 2;
+    return qtrue;
 }
 
 /*
@@ -5380,11 +2999,8 @@ UI_HideScoreboard_f
 */
 void UI_HideScoreboard_f(void)
 {
-    // Changed in MoH Arena: the stock scoreboard is hidden under every HUD
-    //  style. Omaha returned here under a HUD pack, so a stock scoreboard that
-    //  was up when the player changed from the stock HUD to a HUD pack was
-    //  never hidden. Hiding one that is not shown changes nothing.
-
+    scoreboard_up = qfalse;
+    UI_ScoreboardCursorOff();
     if (scoreboardlist) {
         scoreboardlist->setShow(false);
     }
@@ -5485,7 +3101,8 @@ void UI_CreateScoreboard(void)
     float       fFontR, fFontG, fFontB, fFontA;
     const char *pszColumnName;
 
-    if (!cge) {
+    // Changed in MoH Arena: only with ui_legacy 1, the stock scoreboard (the Reloaded one is a menu, cl_uimenus.cpp)
+    if (!cge || !MoHArena_LegacyUI()) {
         return;
     }
 
@@ -5496,7 +3113,11 @@ void UI_CreateScoreboard(void)
     scoreboard_w = w;
     scoreboard_h = h;
 
-    SCR_AdjustFrom640(&x, &y, &w, &h);
+    // (from 640x480 to the screen: upstream removed SCR_AdjustFrom640, cbedfb6a)
+    x *= uid.vidWidth / 640.0f;
+    w *= uid.vidWidth / 640.0f;
+    y *= uid.vidHeight / 480.0f;
+    h *= uid.vidHeight / 480.0f;
     fColumnScale = uid.vidWidth / 640.0;
     cge->CG_GetScoreBoardColor(&fR, &fG, &fB, &fA);
     cge->CG_GetScoreBoardFontColor(&fFontR, &fFontG, &fFontB, &fFontA);
@@ -5547,7 +3168,8 @@ void UI_SetScoreBoardItem(
     float               x, y, w, h;
     ScoreboardListItem *pItem;
 
-    if (iItemNumber >= 64) {
+    // Changed in MoH Arena: the list only with ui_legacy 1 (UI_CreateScoreboard)
+    if (iItemNumber >= 64 || !cge || !MoHArena_LegacyUI()) {
         return;
     }
 
@@ -5627,6 +3249,10 @@ UI_DeleteScoreBoardItems
 */
 void UI_DeleteScoreBoardItems(int iMaxIndex)
 {
+    // Fixed: no list (the Reloaded UI)
+    if (!scoreboardlist) {
+        return;
+    }
     while (iMaxIndex + 1 <= scoreboardlist->getNumItems()) {
         scoreboardlist->DeleteItem(scoreboardlist->getNumItems());
     }
@@ -5639,53 +3265,12 @@ UI_Hud_f
 */
 void UI_Hud_f(void)
 {
-    qboolean hide;
-
     if (Cmd_Argc() != 2) {
         Com_Printf("Usage: ui_hud [1|0]");
         return;
     }
 
     ui_hud = atoi(Cmd_Argv(1));
-    hide   = !ui_hud;
-
-    if (hud_weapons && hide) {
-        hud_weapons->ForceHide();
-        ui_weapHudTime = 0;
-    }
-
-    if (hud_items && hide) {
-        hud_items->ForceHide();
-        ui_itemHudTime = 0;
-    }
-
-    if (hud_health) {
-        if (hide) {
-            hud_health->ForceHide();
-        } else {
-            hud_health->ForceShow();
-        }
-    }
-    if (hud_ammo) {
-        if (hide) {
-            hud_ammo->ForceHide();
-        } else {
-            hud_ammo->ForceShow();
-        }
-    }
-    if (hud_compass) {
-        if (hide) {
-            hud_compass->ForceHide();
-        } else {
-            hud_compass->ForceShow();
-        }
-    }
-
-    if (hide) {
-        UI_HideHudList();
-    } else {
-        UI_ShowHudList();
-    }
 
     if (ui_hud) {
         Cvar_Set("cg_hud", "1");
@@ -5709,347 +3294,6 @@ void UI_ClearConsole_f(void)
         dm_console->Clear();
     }
 
-    if (developer_console) {
-        developer_console->Clear();
-    }
-}
-
-/*
-====================
-CL_FinishedIntro
-====================
-*/
-qboolean CL_FinishedIntro(void)
-{
-    return cls.startStage == 0;
-}
-
-/*
-====================
-CL_FinishedStartStage
-====================
-*/
-void CL_FinishedStartStage(void)
-{
-    int wait;
-
-    switch (cls.startStage++) {
-    case 1:
-        Cbuf_ExecuteText(EXEC_NOW, "cinematic EAlogo.RoQ\n");
-        break;
-    case 2:
-        intro_stage.alpha_start = 0.0;
-        intro_stage.alpha_end   = 1.0;
-
-        wait                  = ui_titlescreen_fadein->value * 1000.0;
-        intro_stage.fadetime  = wait;
-        intro_stage.starttime = cls.realtime;
-        intro_stage.endtime   = cls.realtime + wait;
-
-        intro_stage.material = uWinMan.RegisterShader("mohaa_title");
-        break;
-    case 3:
-        intro_stage.alpha_start = 1.0;
-        intro_stage.alpha_end   = 1.0;
-
-        wait                  = ui_legalscreen_stay->value * 1000.0;
-        intro_stage.fadetime  = 0.0;
-        intro_stage.starttime = cls.realtime;
-        intro_stage.endtime   = cls.realtime + wait;
-        break;
-    case 4:
-        intro_stage.alpha_start = 1.0;
-        intro_stage.alpha_end   = 0.0;
-
-        wait                  = ui_titlescreen_fadeout->value * 1000.0;
-        intro_stage.fadetime  = wait;
-        intro_stage.starttime = cls.realtime;
-        intro_stage.endtime   = cls.realtime + wait;
-        break;
-    case 5:
-        intro_stage.alpha_start = 0.0;
-        intro_stage.alpha_end   = 1.0;
-
-        wait                  = ui_legalscreen_fadein->value * 1000.0;
-        intro_stage.fadetime  = wait;
-        intro_stage.starttime = cls.realtime;
-        intro_stage.endtime   = cls.realtime + wait;
-
-        intro_stage.material = uWinMan.RegisterShader("legal");
-        break;
-    case 6:
-        intro_stage.alpha_start = 1.0;
-        intro_stage.alpha_end   = 1.0;
-
-        wait                  = ui_legalscreen_stay->value * 1000.0;
-        intro_stage.fadetime  = 0.0;
-        intro_stage.starttime = cls.realtime;
-        intro_stage.endtime   = cls.realtime + wait;
-        break;
-    case 7:
-        intro_stage.alpha_start = 1.0;
-        intro_stage.alpha_end   = 0.0;
-
-        wait                  = ui_legalscreen_fadeout->value * 1000.0;
-        intro_stage.fadetime  = wait;
-        intro_stage.starttime = cls.realtime;
-        intro_stage.endtime   = cls.realtime + wait;
-        break;
-    case 8:
-        if (com_target_game->integer >= target_game_e::TG_MOHTA) {
-            cls.startStage = 0;
-            return;
-        }
-
-        Cbuf_ExecuteText(EXEC_NOW, "cinematic 2015intro.RoQ\n");
-        break;
-    case 9:
-        Cbuf_ExecuteText(EXEC_NOW, "cinematic intro.RoQ\n");
-        break;
-    case 10:
-        cls.startStage = 0;
-        break;
-    default:
-        break;
-    }
-}
-
-/*
-====================
-UI_StartStageKeyEvent
-====================
-*/
-void UI_StartStageKeyEvent(void)
-{
-    switch (cls.startStage) {
-    case 2:
-        if (ui_skip_eamovie->integer) {
-            SCR_StopCinematic();
-        }
-        break;
-    case 3:
-    case 4:
-    case 5:
-        if (ui_skip_titlescreen->integer) {
-            cls.startStage = 5;
-            CL_FinishedStartStage();
-        }
-        break;
-    case 6:
-    case 7:
-    case 8:
-        if (ui_skip_legalscreen->integer) {
-            cls.startStage = 8;
-            CL_FinishedStartStage();
-        }
-        break;
-    case 9:
-    case 10:
-        SCR_StopCinematic();
-        break;
-    default:
-        break;
-    }
-}
-
-/*
-====================
-UI_StartIntro_f
-====================
-*/
-void UI_StartIntro_f(void)
-{
-    cls.startStage = 1;
-    IN_MouseOff();
-    CL_FinishedStartStage();
-}
-
-/*
-====================
-CL_TryStartIntro
-====================
-*/
-void CL_TryStartIntro(void)
-{
-    // the console opens at startup only in developer mode (upstream opened it whenever no intro played)
-    if (developer->integer) {
-        UI_ToggleConsole();
-    } else if (cl_playintro->integer) {
-        // FIXME: no intro from now
-        Cvar_Set(cl_playintro->name, "0");
-        UI_StartIntro_f();
-    }
-}
-
-/*
-====================
-SaveConsoleRectangle
-====================
-*/
-static void SaveConsoleRectangle(void)
-{
-    bool     wasMinimized;
-    UIRect2D r;
-
-    if (!fakk_console) {
-        return;
-    }
-
-    wasMinimized = fakk_console->IsMinimized();
-
-    if (wasMinimized) {
-        fakk_console->ProcessEvent(UIFloatingWindow::W_MinimizePressed);
-    }
-
-    if (!fakk_console->IsMinimized()) {
-        r = fakk_console->getFrame();
-
-        Cvar_Set(
-            "ui_consoleposition", va("%d %d %d %d", (int)r.pos.x, (int)r.pos.y, (int)r.size.width, (int)r.size.height)
-        );
-
-        if (wasMinimized) {
-            fakk_console->ProcessEvent(UIFloatingWindow::W_MinimizePressed);
-        }
-    }
-}
-
-/*
-====================
-LoadConsoleRectangle
-====================
-*/
-static void LoadConsoleRectangle(void)
-{
-    bool wasMinimized;
-
-    if (!fakk_console) {
-        return;
-    }
-
-    wasMinimized = fakk_console->IsMinimized();
-
-    if (wasMinimized) {
-        fakk_console->ProcessEvent(UIFloatingWindow::W_MinimizePressed);
-    }
-
-    if (!fakk_console->IsMinimized() && wasMinimized) {
-        fakk_console->ProcessEvent(UIFloatingWindow::W_MinimizePressed);
-    }
-}
-
-/*
-====================
-UI_AddHud_f
-====================
-*/
-void UI_AddHud_f(void)
-{
-    Menu *hud = menuManager.FindMenu(Cmd_Argv(1));
-
-    if (hud) {
-        if (!hudList.ObjectInList(hud)) {
-            hudList.AddObject(hud);
-        }
-
-        hud->ShowMenu(NULL);
-    } else {
-        Com_DPrintf("Hud %s not found in menu system.\n", Cmd_Argv(1));
-    }
-}
-
-/*
-====================
-UI_RemoveHud_f
-====================
-*/
-void UI_RemoveHud_f(void)
-{
-    Menu *hud = menuManager.FindMenu(Cmd_Argv(1));
-
-    if (hud && hudList.ObjectInList(hud)) {
-        hud->ForceHide();
-        hudList.RemoveObject(hud);
-    }
-}
-
-/*
-====================
-UI_StartServer_f
-====================
-*/
-void UI_StartServer_f(void)
-{
-    const char *map = Cmd_Argv(1);
-
-    if (strlen(map)) {
-        Cbuf_AddText(va("map %s\n", map));
-    }
-}
-
-/*
-====================
-UI_ShowStatistics_f
-====================
-*/
-void UI_ShowStatistics_f()
-{
-    cvar_t *pMaxClients = Cvar_Get("sv_maxclients", "1", 0);
-
-    if (!com_sv_running->integer || pMaxClients->integer > 1) {
-        return;
-    }
-
-    if (missionLog && !isMissionLogVisible) {
-        isMissionLogVisible = true;
-        missionLog->ShowMenu(NULL);
-        IN_MouseOn();
-    }
-
-    if (statsRequestTime + 2000 <= cls.realtime) {
-        if (paused && !paused->integer) {
-            statsRequestTime = cls.realtime;
-            CL_AddReliableCommand("stats", qfalse);
-            Event *event = new Event(EV_StatsUpdater_UpdateStats);
-            statsUpdater.PostEvent(event, 2.0);
-        }
-    }
-}
-
-/*
-====================
-UI_HideStatistics_f
-====================
-*/
-void UI_HideStatistics_f()
-{
-    cvar_t *pMaxClients = Cvar_Get("sv_maxclients", "1", 0);
-
-    if (!com_sv_running->integer || pMaxClients->integer > 1) {
-        return;
-    }
-
-    if (missionLog) {
-        isMissionLogVisible = false;
-        missionLog->HideMenu(&EV_HideMenu);
-        IN_MouseOff();
-    }
-
-    statsUpdater.CancelEventsOfType(EV_StatsUpdater_UpdateStats);
-}
-
-/*
-====================
-UI_SalesScreen_f
-====================
-*/
-void UI_SalesScreen_f()
-{
-    if (random() > 0.5) {
-        Cbuf_AddText("pushmenu sales_splash1\n");
-    } else {
-        Cbuf_AddText("pushmenu sales_splash2\n");
-    }
 }
 
 /*
@@ -6059,6 +3303,7 @@ CL_ShutdownUI
 */
 void CL_ShutdownUI(void)
 {
+    UI_CompHud_Shutdown();
     if (!cls.uiStarted) {
         return;
     }
@@ -6077,50 +3322,20 @@ void CL_ShutdownUI(void)
     Cmd_RemoveCommand("listmenus");
     Cmd_RemoveCommand("togglemenu");
     Cmd_RemoveCommand("loadmenu");
-    Cmd_RemoveCommand("maplist");
-    Cmd_RemoveCommand("dmmapselect");
     Cmd_RemoveCommand("ui_startdmmap");
-    Cmd_RemoveCommand("viewspawnlist");
-    Cmd_RemoveCommand("lod_spawnlist");
-    Cmd_RemoveCommand("soundpicker");
-    Cmd_RemoveCommand("notepad");
-    Cmd_RemoveCommand("editscript");
-    Cmd_RemoveCommand("editshader");
-    Cmd_RemoveCommand("inv_restart");
+    Cmd_RemoveCommand("maplist");
     Cmd_RemoveCommand("ui_showmouse");
     Cmd_RemoveCommand("ui_hidemouse");
-    Cmd_RemoveCommand("ui_saveconsolepos");
-    Cmd_RemoveCommand("ui_loadconsolepos");
-    Cmd_RemoveCommand("ui_testlist");
     Cmd_RemoveCommand("clear");
+    Cmd_RemoveCommand("toggleconsole");
     Cmd_RemoveCommand("ui_hud");
-    Cmd_RemoveCommand("ui_resetcvars");
-    Cmd_RemoveCommand("ui_checkrestart");
     Cmd_RemoveCommand("ui_addhud");
     Cmd_RemoveCommand("ui_removehud");
     Cmd_RemoveCommand("centerprint");
     Cmd_RemoveCommand("locationprint");
-    Cmd_RemoveCommand("startserver");
     Cmd_RemoveCommand("finishloadingscreen");
-    Cmd_RemoveCommand("playermodel");
-    Cmd_RemoveCommand("ui_applyplayermodel");
     Cmd_RemoveCommand("ui_getplayermodel");
-    Cmd_RemoveCommand("devcon");
-    Cmd_RemoveCommand("+statistics");
-    Cmd_RemoveCommand("-statistics");
 
-    for (int i = 0; i < hudList.NumObjects(); i++) {
-        hudList.RemoveObjectAt(i);
-    }
-
-    // Removed in 2.0
-    //  Crosshair is now handled by the cgame module
-    //crosshairhud       = menuManager.FindMenu("crosshair");
-    hud_weapons        = menuManager.FindMenu("hud_weapons");
-    hud_items          = menuManager.FindMenu("hud_items");
-    hud_health         = menuManager.FindMenu("hud_health");
-    hud_compass        = menuManager.FindMenu("hud_compass");
-    hud_boss           = menuManager.FindMenu("hud_boss");
     ui_pConnectingMenu = menuManager.FindMenu("connecting");
 
     // delete base hud
@@ -6136,43 +3351,13 @@ void CL_ShutdownUI(void)
         delete dm_console;
         dm_console = NULL;
     }
-    if (developer_console) {
-        delete developer_console;
-        developer_console = NULL;
-    }
-    if (mini_console) {
-        delete mini_console;
-        mini_console = NULL;
-    }
-
-    // delete game hud
-    if (crosshairhud) {
-        crosshairhud = NULL;
-    }
-    if (hud_weapons) {
-        hud_weapons = NULL;
-    }
-    if (hud_items) {
-        hud_items = NULL;
-    }
-    if (hud_health) {
-        hud_health = NULL;
-    }
-    if (hud_ammo) {
-        hud_ammo = NULL;
-    }
-    if (hud_compass) {
-        hud_compass = NULL;
-    }
-    if (hud_boss) {
-        hud_boss = NULL;
-    }
 
     // delete informations hud
     if (scoreboardlist) {
         delete scoreboardlist;
         scoreboardlist = NULL;
     }
+    // Added back in MoH Arena: the stock game-message and chat boxes (ui_legacy 1)
     if (gmbox) {
         delete gmbox;
         gmbox = NULL;
@@ -6181,9 +3366,8 @@ void CL_ShutdownUI(void)
         delete dmbox;
         dmbox = NULL;
     }
-
-    // clear inventory
-    client_inv.Clear();
+    // Added back in MoH Arena: the stock HUD's menus forgotten (the cgame adds its own again)
+    UI_LegacyHud_Forget();
 
     // shutdown the UI
     uie.Shutdown();
@@ -6191,9 +3375,107 @@ void CL_ShutdownUI(void)
     // delete all menus
     menuManager.DeleteAllMenus();
 
-    CL_UIR_Shutdown();
-
     cls.uiStarted = false;
+}
+
+/*
+====================
+UI_StockMenuGone
+
+Added: a stock menu file nothing shows any more (the Reloaded menus and
+the URC HUD are its screens): not loaded. Named one by one, the games'
+own (Allied Assault's, Spearhead's and Breakthrough's pk3s): a map's or a
+mod's menus load, under these names too (FS_FileInGamePak). What still loads: the load screens (the Reloaded load
+screen shows their pictures), the end of a level's (StatsScreen_*,
+mission_*: the end screen's) and what the game scripts show (the
+briefings, the title cards, credits1, dday1 and 2); none of the developer
+tools' menus
+====================
+*/
+static qboolean UI_StockMenuGone(const char *file)
+{
+    static const char *const gone[] = {
+        // the stock HUD's (the URC HUD in its place)
+        "hud_ammo_15cmc36", "hud_ammo_aagun", "hud_ammo_abturretmain", "hud_ammo_abturretmini", "hud_ammo_bar",
+        "hud_ammo_bazooka", "hud_ammo_beretta", "hud_ammo_bohler", "hud_ammo_bomba", "hud_ammo_bombabreda",
+        "hud_ammo_breda", "hud_ammo_carcano", "hud_ammo_colt45", "hud_ammo_delisle", "hud_ammo_empty",
+        "hud_ammo_flak88", "hud_ammo_g43", "hud_ammo_garand", "hud_ammo_granatwerfer", "hud_ammo_kar98",
+        "hud_ammo_kar98mortar", "hud_ammo_kar98sniper", "hud_ammo_l42a1", "hud_ammo_landmineallies",
+        "hud_ammo_landmineaxis", "hud_ammo_lee-enfield", "hud_ammo_m2grenade", "hud_ammo_mg42",
+        "hud_ammo_mills_grenade", "hud_ammo_minedetector", "hud_ammo_minedetector_axis", "hud_ammo_modello",
+        "hud_ammo_moschetto", "hud_ammo_mosinnagantrifle", "hud_ammo_mp40", "hud_ammo_mp44",
+        "hud_ammo_nagantrevolver", "hud_ammo_nebelhandgranate", "hud_ammo_nebelwerfer", "hud_ammo_p38",
+        "hud_ammo_panzercannon", "hud_ammo_panzerschreck", "hud_ammo_piat", "hud_ammo_portableturret",
+        "hud_ammo_ppsh", "hud_ammo_pzb41", "hud_ammo_rdg-1smokegrenade", "hud_ammo_russian_f1_grenade",
+        "hud_ammo_shotgun", "hud_ammo_silencedpistol", "hud_ammo_smokegrenade", "hud_ammo_springfield",
+        "hud_ammo_steilhandgranate", "hud_ammo_sten", "hud_ammo_svt", "hud_ammo_t34_dtm", "hud_ammo_t34cannon",
+        "hud_ammo_thompson", "hud_ammo_vickers", "hud_ammo_webleyrevolver", "hud_compass", "hud_fraglimit",
+        "hud_fuse", "hud_fuse_wet", "hud_health", "hud_items", "hud_score", "hud_stopwatch", "hud_timelimit",
+        "hud_weapons",
+        // the main menu's pages, Options' and the old Campaign's (the Reloaded menus' screens; Training's end, its
+        // briefing room, Campaign's missions)
+        "main", "options_main", "advancedoptions", "audio options", "video options", "controls", "calibrate_monitor",
+        "loadsave", "loadsave_mp", "medals", "war_records", "briefing_room", "mission1difficulty", "mission2difficulty",
+        "mission3difficulty", "mission4difficulty", "mission5difficulty", "mission6difficulty", "missiont1difficulty",
+        "mission1_briefing", "mission2_briefing", "mission3_briefing", "mission4_briefing", "mission5_briefing",
+        "mission6_briefing",
+        // Multiplayer's: the browsers, Host, the map rotation, Instant Action
+        "multiplayer", "multiplayeroptions", "multiplayerstart", "multiplayerstart_ffa", "multiplayerstart_lib",
+        "multiplayerstart_obj", "multiplayerstart_round", "multiplayerstart_team", "multiplayerstart_tow",
+        "joingame", "joininternetgame", "joinlangame", "joinnetgame", "filtermenu", "map_rotation_setup",
+        "instant_action_menu",
+        // a game's: the Esc menu, the team and weapon menus, the scoreboards, the votes
+        "dm_main", "dm_teamselect", "obj_teamselect", "dm_ffamodelselect", "dm_primaryselect",
+        "dm_primaryselect_british", "dm_primaryselect_german", "dm_primaryselect_italian",
+        "dm_primaryselect_russian", "dm_scoreboard", "dm_round_scoreboard", "obj_scoreboard", "tow_scoreboard",
+        "lib_scoreboard", "votemain", "votecast", "votesubclient", "votesubfloat", "votesubinteger", "votesublist",
+        "votesubtext",
+        // the connect's boxes
+        "connecting", "errormessage", "badserveraddy", "disconnected", "serverdisconnected", "servertimeout",
+        "serverfull", "wrongversion",
+        // screens no game shows: the startup's logo, the demo's help, the update check's, the stock crosshair, briefing
+        // slides no briefing uses
+        "eascreen", "patch_available", "demohelp", "crosshair", "briefing2c", "briefing2d", "briefing3f", "briefing3g",
+        "briefing3h",
+        // the developer tools whose button only ran a removed file picker: the animation viewer's (viewspawnlist), the
+        // LOD tool's (lod_spawnlist)
+        "animate2", "lodtool",
+        // the developer tools made of the stock pull-down menus (removed): the decal, emitter and smoke editors, the
+        // sound editor (its soundpicker removed too)
+        "decals", "emitter", "smoke", "zound",
+        // the last developer tools, the only users of the stock field, checkbox, list and list box (removed): the
+        // camera tool and its quick menu, the level designers' F1 menu, a test page
+        "cinematicmenu", "cinemaquickmenu", "leveldesign", "greytest",
+    };
+    char name[MAX_QPATH];
+
+    COM_StripExtension(file, name, sizeof(name));
+    // Added in MoH Arena: ui_legacy 1 shows the stock HUD, its hud_* files loaded (but hud_items, the single
+    // player's inventory, whose widget is gone)
+    if (MoHArena_LegacyUI() && !Q_stricmpn(name, "hud_", 4) && Q_stricmp(name, "hud_items")) {
+        return qfalse;
+    }
+    // and its stock scoreboards (dm_, dm_round_, obj_, tow_ and lib_scoreboard), with their list (UI_CreateScoreboard),
+    // and its stock team and weapon menus (dm_, obj_teamselect, dm_ffamodelselect, dm_primaryselect[_<nation>]):
+    // UI_Menus_Alias shows them for their names
+    if (MoHArena_LegacyUI()) {
+        const size_t len = strlen(name);
+
+        if (len > 11 && !Q_stricmp(name + len - 11, "_scoreboard")) {
+            return qfalse;
+        }
+        if (!Q_stricmp(name, "dm_teamselect") || !Q_stricmp(name, "obj_teamselect")
+            || !Q_stricmp(name, "dm_ffamodelselect") || !Q_stricmpn(name, "dm_primaryselect", 16)) {
+            return qfalse;
+        }
+    }
+    for (size_t i = 0; i < ARRAY_LEN(gone); i++) {
+        if (!Q_stricmp(name, gone[i])) {
+            // Fixed: only the games' own file (a mod's or a map's of the same name was skipped too)
+            return FS_FileInGamePak(va("ui/%s", file));
+        }
+    }
+    return qfalse;
 }
 
 /*
@@ -6210,24 +3492,18 @@ void CL_InitializeUI(void)
     int    i;
 
     // Register all variables
-    ui_minicon         = Cvar_Get("ui_minicon", "0", 1);
-    ui_gmbox           = Cvar_Get("ui_gmbox", "1", 1);
-    ui_consoleposition = Cvar_Get("ui_consoleposition", "", 1);
-    // the console key works by default (MoHAA Reloaded's default, upstream's is 0)
-    ui_console         = Cvar_Get("ui_console", "1", 1);
-    ui_crosshair       = Cvar_Get("ui_crosshair", "1", 1);
-    ui_weaponsbar      = Cvar_Get("ui_weaponsbar", "1", 1);
-    ui_weaponsbartime  = Cvar_Get("ui_weaponsbartime", "2500", 1);
-    ui_itemsbar        = Cvar_Get("ui_itemsbar", "0", 1);
-    sound_overlay      = Cvar_Get("soundoverlay", "0", 0);
+    con_scrollback     = Cvar_Get("con_scrollback", va("%d", MAX_CONSOLE_ITEMS), CVAR_ARCHIVE);
     ui_debugload       = Cvar_Get("ui_debugload", "0", 0);
-    Cvar_Get("ui_signshader", "", 0);
-    ui_compass             = Cvar_Get("ui_compass", "1", 0);
-    ui_newvidmode          = Cvar_Get("ui_newvidmode", "-1", 0);
-    ui_inventoryfile       = Cvar_Get("ui_inventoryfile", "global/inventory.txt", 0);
+    // (the Competitive HUD's compass, shown with no radar; the stock HUD's, ui_legacy 1)
+    ui_compass = Cvar_Get("ui_compass", "1", 0);
+    // Added back in MoH Arena (upstream removed them in 824f9fa7 and d7e81a90): the stock HUD's (ui_legacy 1): the
+    // weapons bar (0 never, 1 a while after a weapon's picked up or changed, 2 always), how long, and Spearhead's
+    // and Breakthrough's compass's size (hud_compass.urc's scalecvar; Allied Assault's is the menu's own)
+    ui_weaponsbar     = Cvar_Get("ui_weaponsbar", "1", CVAR_ARCHIVE);
+    ui_weaponsbartime = Cvar_Get("ui_weaponsbartime", "2500", 0);
+    Cvar_Get("ui_compass_scale", com_target_game->integer >= TG_MOHTA ? "0.75" : "0.55", CVAR_ARCHIVE | CVAR_LATCH);
     ui_drawcoords          = Cvar_Get("ui_drawcoords", "0", 0);
-    ui_health_start        = Cvar_Get("ui_health_start", "0", 0);
-    ui_health_end          = Cvar_Get("ui_health_end", "0", 0);
+    cl_scoreboardcursor    = Cvar_Get("cl_scoreboardcursor", "0", CVAR_ARCHIVE);
     ui_GunneryEvaluation   = Cvar_Get("ui_GunneryEvaluation", "0", 0);
     ui_GroinShots          = Cvar_Get("ui_GroinShots", "0", 0);
     ui_RightArmShots       = Cvar_Get("ui_RightArmShots", "0", 0);
@@ -6245,35 +3521,22 @@ void CL_InitializeUI(void)
     ui_NumComplete         = Cvar_Get("ui_NumComplete", "0", 0);
     ui_NumHits             = Cvar_Get("ui_NumHits", "0", 0);
     ui_NumShotsFired       = Cvar_Get("ui_NumShotsFired", "0", 0);
-    ui_gmboxspam           = Cvar_Get("ui_gmboxspam", "1", 0);
+    UI_CompHud_Init();
+    UI_Menus_Init();
     ui_gotmedal            = Cvar_Get("ui_gotmedal", "0", 0);
     ui_success             = Cvar_Get("ui_success", "0", 0);
     ui_failed              = Cvar_Get("ui_failed", "0", 0);
-    ui_returnmenu          = Cvar_Get("ui_returnmenu", "0", 0);
-    ui_skip_eamovie        = Cvar_Get("ui_skip_eamovie", "1", 0);
-    ui_skip_titlescreen    = Cvar_Get("ui_skip_titlescreen", "1", 0);
-    ui_skip_legalscreen    = Cvar_Get("ui_skip_legalscreen", "1", 0);
-    ui_titlescreen_fadein  = Cvar_Get("ui_titlescreen_fadein", "1", 0);
-    ui_titlescreen_fadeout = Cvar_Get("ui_titlescreen_fadeout", "1", 0);
-    ui_titlescreen_stay    = Cvar_Get("ui_titlescreen_stay", "3", 0);
-    ui_legalscreen_fadein  = Cvar_Get("ui_legalscreen_fadein", "1", 0);
-    ui_legalscreen_fadeout = Cvar_Get("ui_legalscreen_fadeout", "1", 0);
-    ui_legalscreen_stay    = Cvar_Get("ui_legalscreen_stay", "3", 0);
     cl_greenfps            = Cvar_Get("cl_greenfps", "0", 1);
-    // no intro videos unless asked for (MoHAA Reloaded's default, upstream's is 1)
-    cl_playintro           = Cvar_Get("cl_playintro", "0", 0);
-    cl_movieaudio          = Cvar_Get("cl_movieaudio", "1", 0);
-    Cvar_Get("ui_startmap", "", 1);
-    Cvar_Get("dlg_badsave", "This save game is invalid", 0);
 
     Cvar_Set("cg_hud", ui_hud ? "1" : "0");
 
     CL_FillUIDef();
     CL_FillUIImports();
     UI_InitExports();
+    // Added: the head icons' pictures (the outlines baked)
+    UI_CompHud_HeadIcons();
     uie.Init();
 
-    UI_LoadInventory_f();
     UI_CreateScoreboard();
 
     // New since mohta
@@ -6293,58 +3556,22 @@ void CL_InitializeUI(void)
     Cmd_AddCommand("listmenus", UI_ListMenus_f);
     Cmd_AddCommand("togglemenu", UI_ToggleMenu_f);
     Cmd_AddCommand("loadmenu", UI_LoadMenu_f);
-    Cmd_AddCommand("maplist", UI_MapList_f);
-    Cmd_AddCommand("dmmapselect", UI_DMMapSelect_f);
     Cmd_AddCommand("ui_startdmmap", UI_StartDMMap_f);
-    Cmd_AddCommand("viewspawnlist", UI_ViewSpawnList_f);
-    Cmd_AddCommand("lod_spawnlist", UI_LODSpawnList_f);
-    Cmd_AddCommand("soundpicker", UI_SoundPicker_f);
-    Cmd_AddCommand("notepad", UI_Notepad_f);
-    Cmd_AddCommand("editscript", UI_EditScript_f);
-    Cmd_AddCommand("editshader", UI_EditShader_f);
-    Cmd_AddCommand("editspecificshader", UI_EditSpecificShader_f);
-    Cmd_AddCommand("inv_restart", UI_LoadInventory_f);
+    Cmd_AddCommand("maplist", UI_MapList_f);
     Cmd_AddCommand("ui_showmouse", UI_ShowMouse_f);
     Cmd_AddCommand("ui_hidemouse", UI_HideMouse_f);
-    Cmd_AddCommand("ui_saveconsolepos", SaveConsoleRectangle);
-    Cmd_AddCommand("ui_loadconsolepos", LoadConsoleRectangle);
-    Cmd_AddCommand("ui_testlist", UI_TestListCtrl_f);
     Cmd_AddCommand("clear", UI_ClearConsole_f);
+    // Added: the console on a key of the player's own (Options' KEYS), beside the key left of 1
+    Cmd_AddCommand("toggleconsole", UI_ToggleConsole);
     Cmd_AddCommand("ui_hud", UI_Hud_f);
-    Cmd_AddCommand("ui_resetcvars", UI_ResetCvars);
-    Cmd_AddCommand("ui_checkrestart", UI_CheckRestart);
-    Cmd_AddCommand("centerprint", UI_CenterPrint_f);
-    Cmd_AddCommand("locationprint", UI_LocationPrint_f);
+    // Added back in MoH Arena (upstream removed them in 824f9fa7): the stock HUD's menus the cgame and the server add
+    // (ui_legacy 1)
     Cmd_AddCommand("ui_addhud", UI_AddHud_f);
     Cmd_AddCommand("ui_removehud", UI_RemoveHud_f);
-    Cmd_AddCommand("startserver", UI_StartServer_f);
+    Cmd_AddCommand("centerprint", UI_CenterPrint_f);
+    Cmd_AddCommand("locationprint", UI_LocationPrint_f);
     Cmd_AddCommand("finishloadingscreen", UI_FinishLoadingScreen_f);
-    Cmd_AddCommand("playermodel", UI_PlayerModel_f);
-    Cmd_AddCommand("ui_applyplayermodel", UI_ApplyPlayerModel_f);
     Cmd_AddCommand("ui_getplayermodel", UI_GetPlayerModel_f);
-    Cmd_AddCommand("+statistics", UI_ShowStatistics_f);
-    Cmd_AddCommand("-statistics", UI_HideStatistics_f);
-    Cmd_AddCommand("setreturnmenu", UI_SetReturnMenuToCurrent);
-    Cmd_AddCommand("gotoreturnmenu", UI_PushReturnMenu_f);
-    Cmd_AddCommand("salesscreen", UI_SalesScreen_f);
-    Cmd_AddCommand("launchgamespy", UI_LaunchGameSpy_f);
-
-    if (developer->integer) {
-        UColor bgColor;
-
-        Cmd_AddCommand("devcon", UI_ToggleDeveloperConsole_f);
-
-        developer_console = new UIFloatingConsole;
-
-        bgColor = UWindowColor;
-
-        developer_console->Create(NULL, getDefaultConsoleRectangle(), "Developer Console", bgColor, UHudColor);
-        developer_console->setConsoleHandler(ConsoleCommandHandler);
-        developer_console->setConsoleBackground(UBlack, 0.800000011920929);
-        developer_console->setShow(false);
-        developer_console->Connect(&s_consolehider, UIFloatingWindow::W_ClosePressed, UIFloatingWindow::W_ClosePressed);
-        developer_console->Connect(&s_consolehider, W_Destroyed, W_Destroyed);
-    }
 
     // Create the 3D view
     view3d = new View3D;
@@ -6353,111 +3580,60 @@ void CL_InitializeUI(void)
     view3d->setName("view3d");
     view3d->InitSubtitle();
 
-    memset(&intro_stage, 0, sizeof(intro_stage));
-
     // Register the loading material
     ui_static_materials.loading = uWinMan.RegisterShader("textures/menu/loading");
 
-    if (UI_ConsoleAllowed() || developer->integer > 0) {
-        UColor bgColor = UWindowColor;
-
-        // Create the console
-        fakk_console = getNewConsole();
-
-        bgColor = UColor(0.0, 0.5, 1.0, 1.0);
-
-        // Create the mini console
-        mini_console = new FakkMiniconsole;
-        mini_console->Create(UISize2D(500, 100), UWhite, bgColor, 0.2f);
-        mini_console->setAlwaysOnBottom(true);
-        mini_console->setBorderStyle(border_none);
-    }
+    // Create the console. Changed: always (upstream only with ui_console 1 or developer: the console key did
+    // nothing in a config that had saved its 0)
+    fakk_console = getNewConsole();
 
     // Create the dm console
     if (!dm_console) {
         dm_console = getNewDMConsole();
     }
 
-    // Create the game message box
-    if (ui_gmbox->integer && !gmbox) {
-        gmbox = new UIGMBox;
-        gmbox->Create(getDefaultGMBoxRectangle(), UHudColor, UHudColor, 0.0);
-        gmbox->setAlwaysOnBottom(true);
-        gmbox->setBorderStyle(border_none);
-    }
-
-    // Create the deathmatch message box
-    if (!dmbox) {
-        dmbox = new UIDMBox;
-        dmbox->Create(getDefaultDMBoxRectangle(), UHudColor, UHudColor, 0.0);
-        dmbox->setAlwaysOnBottom(true);
-        dmbox->setBorderStyle(border_outline);
-    }
+    // Added back in MoH Arena: the stock game-message and chat boxes (ui_legacy 1)
+    UI_LegacyBoxes();
 
     // Load all urc files
+    // Added: their faces baked meanwhile on worker threads (registered at the first frame, in the order asked for)
+    UI_BakeBatch(true);
     filenames = FS_ListFiles("ui/", "urc", qfalse, &nfiles);
 
     for (i = 0; i < nfiles; i++) {
         char szFilename[MAX_QPATH];
 
+        if (UI_StockMenuGone(filenames[i])) {
+            continue;
+        }
         Com_sprintf(szFilename, sizeof(szFilename), "ui/%s", filenames[i]);
         new UILayout(szFilename);
-        CL_UIR_ProfileDumpLoad();
     }
 
     FS_FreeFileList(filenames);
 
-    UI_LoadBuiltinMenus();
-
     uWinMan.CreateMenus();
 
-    // find the crosshair
-    // Removed in 2.0
-    //  Crosshair is now handled by the cgame module
-    //crosshairhud = menuManager.FindMenu("crosshair");
-    // find weapons hud
-    hud_weapons = menuManager.FindMenu("hud_weapons");
-    // find items hud
-    hud_items = menuManager.FindMenu("hud_items");
-    // find the health hud
-    hud_health = menuManager.FindMenu("hud_health");
-    // find the compass hud
-    hud_compass = menuManager.FindMenu("hud_compass");
-    // find the boss health hud
-    hud_boss = menuManager.FindMenu("hud_boss");
-    // find the stats screen
-    missionLog = menuManager.FindMenu("StatsScreen");
     // find the connection menu
     ui_pConnectingMenu = menuManager.FindMenu("connecting");
-
-    if (crosshairhud) {
-        crosshairhud->ShowMenu(NULL);
-    }
-    if (hud_health) {
-        hud_health->ShowMenu(NULL);
-    }
-    if (hud_compass) {
-        hud_compass->ShowMenu(NULL);
-    }
-
-    // find the main menu
-    mainmenu = menuManager.FindMenu("main");
 
     IN_MouseOn();
 
     // realign menus
     menuManager.RealignMenus();
 
+    // Added: the Competitive HUD's pictures begun ahead of the first map's load
+    UI_CompHud_PreBake(qtrue);
+
     // clear input
     CL_ClearButtons();
 
     cls.uiStarted = qtrue;
 
-    if (!com_dedicated->integer) {
-        CL_TryStartIntro();
+    // the console opens at startup in developer mode (upstream opened it whenever no intro played)
+    if (!com_dedicated->integer && developer->integer) {
+        UI_ToggleConsole();
     }
-
-    CL_UIR_Init();
 }
 
 //
@@ -6484,6 +3660,8 @@ static unsigned int  currentLoadTime;
 static char        **loadStrings;
 static unsigned int *loadTimes;
 static char         *loadStringsBuffer;
+// Added: the start of the name of the resource loading (UI_LoadProgress)
+static char          ui_loadWhat[4];
 
 class LoadResourceInfo
 {
@@ -6675,6 +3853,8 @@ void UI_LoadResource(const char *name)
     if (cls.loading == LOAD_PROGRESS_FALSE) {
         return;
     }
+    // Added: what loads (the Reloaded load screen's line)
+    Q_strncpyz(ui_loadWhat, name, sizeof(ui_loadWhat));
 
     if (cls.loading == LOAD_PROGRESS_SAVE) {
         UI_EndLoadResource();
@@ -6686,6 +3866,24 @@ void UI_LoadResource(const char *name)
     }
 
     UI_TestUpdateScreen(33);
+}
+
+/*
+====================
+UI_LoadProgress
+====================
+*/
+float UI_LoadProgress(const char **what)
+{
+    *what = ui_loadWhat;
+    switch (cls.loading) {
+    case LOAD_PROGRESS_LOAD:
+        return totalLoadTime ? (float)currentLoadTime / (float)totalLoadTime : 0.0f;
+    case LOAD_PROGRESS_FALSE:
+        return 1.0f;
+    default:
+        return -1.0f;
+    }
 }
 
 /*
@@ -6735,6 +3933,11 @@ bool UI_ParseLoadMapinfo(Script *scr)
     size       = scr->GetInteger(false);
     scr->SkipWhiteSpace(true);
 
+    // (a pk3 can carry the file: the counts within reason, each name inside the buffer)
+    if (!loadNumber || loadNumber > 65536 || size <= 0 || size > 0x1000000) {
+        return false;
+    }
+
     allocLen          = size + sizeof(loadStrings[0]) * loadNumber + sizeof(loadTimes[0]) * loadNumber;
     loadStrings       = (char **)Z_Malloc(allocLen);
     loadTimes         = (unsigned int *)(loadStrings + loadNumber);
@@ -6745,7 +3948,11 @@ bool UI_ParseLoadMapinfo(Script *scr)
     index         = 0;
 
     do {
-        token  = scr->GetToken(true);
+        token = scr->GetToken(true);
+        if (strlen(token) >= (size_t)(loadStringsBuffer + size - pos)) {
+            UI_FreeLoadStrings();
+            return false;
+        }
         newPos = &pos[strlen(token) + 1];
         strcpy(pos, token);
         loadStrings[index] = pos;
@@ -6814,9 +4021,16 @@ bool UI_ArchiveLoadMapinfo(const char *mapname)
 UI_BeginLoad
 ====================
 */
-void UI_BeginLoad(const char *pszMapName)
+void UI_BeginLoad(const char *pszMapNameIn)
 {
-    str mapfile;
+    str  mapfile;
+    char pszMapName[MAX_QPATH];
+
+    // Added: a copy, taken first. The caller's is often Info_ValueForKey's, whose two buffers take turns: the load
+    // screen's own lookups below (UI_Menus_Loading: the game type, then the server's name) wrote the server's name
+    // over it, and its loading bar's file was saved as maps/<the server's name>.min (on Windows a fatal error when
+    // that name had | or :, as "[FORTE] FFA Arena | Discord: dsc.gg/ForteFFA")
+    Q_strncpyz(pszMapName, pszMapNameIn, sizeof(pszMapName));
 
     if (cls.loading != LOAD_PROGRESS_FALSE) {
         if (cls.loading == LOAD_PROGRESS_SAVE) {
@@ -6830,12 +4044,6 @@ void UI_BeginLoad(const char *pszMapName)
     server_loading         = qtrue;
     server_loading_waiting = qfalse;
     strcpy(server_mapname, pszMapName);
-    // Added in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI()) {
-        server_loading_continue_armed = qfalse;
-        /* Fixed in Omaha: block team/weapon dm_pause until Continue / finishloadingscreen. */
-        CL_UIR_NotifyMapLoadBegin();
-    }
 
     if (str::icmp(ui_sCurrentLoadingMenu, server_mapname)) {
         ui_sCurrentLoadingMenu = server_mapname;
@@ -6846,6 +4054,17 @@ void UI_BeginLoad(const char *pszMapName)
         ui_sCurrentLoadingMenu = "loading_default";
         ui_pLoadingMenu        = menuManager.FindMenu(ui_sCurrentLoadingMenu);
     }
+
+    // Added: the Reloaded load screen, the stock one's pictures in it (cl_uimenus.cpp)
+    {
+        const char *ours = UI_Menus_Loading(ui_pLoadingMenu, pszMapName);
+
+        if (ours) {
+            ui_sCurrentLoadingMenu = ours;
+            ui_pLoadingMenu        = menuManager.FindMenu(ui_sCurrentLoadingMenu);
+        }
+    }
+    ui_loadWhat[0] = 0;
 
     UI_ForceMenuOff(true);
     UI_DeactiveFloatingWindows();
@@ -7020,49 +4239,12 @@ void UI_EndLoad(void)
 
 /*
 ====================
-UI_AbortLoad
-====================
-*/
-void UI_AbortLoad(void)
-{
-    if (cls.loading != LOAD_PROGRESS_FALSE) {
-        if (cls.loading == LOAD_PROGRESS_SAVE) {
-            UI_DeleteLoadInfo();
-        }
-        cls.loading = LOAD_PROGRESS_FALSE;
-    }
-}
-
-/*
-====================
 CL_FontStringWidth
 ====================
 */
 int CL_FontStringWidth(fontheader_t *pFont, const char *pszString, int iMaxLen)
 {
     return uie.FontStringWidth(pFont, pszString, iMaxLen);
-}
-
-griditemtype_t TestListItem::getListItemType(int which) const
-{
-    return TYPE_STRING;
-}
-
-str TestListItem::getListItemString(int i) const
-{
-    return strings[i];
-}
-
-int TestListItem::getListItemValue(int i) const
-{
-    return atoi(strings[i]);
-}
-
-void TestListItem::DrawListItem(int iColumn, const UIRect2D& drawRect, bool bSelected, UIFont *pFont) {}
-
-qboolean TestListItem::IsHeaderEntry(void) const
-{
-    return qfalse;
 }
 
 void ScoreboardListItem::SetListItemStrings(

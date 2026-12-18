@@ -22,6 +22,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // cl_parse.c  -- parse a message received from the server
 
 #include "client.h"
+#include "cl_lagometer.h"
+#include "cl_uicomp.h"
+#include "cl_uimenus.h"
 #include "cl_ui.h"
 #include "../qcommon/bg_compat.h"
 
@@ -342,6 +345,12 @@ void CL_ParseSnapshot( msg_t *msg ) {
 	} else {
 		MSG_ReadDeltaPlayerstate( msg, NULL, &newSnap.ps, cls.serverFrameTime);
 	}
+
+	// the player's client number indexes the per-client tables (the HUD's, cgame's): its field holds up to 255
+	if ( newSnap.ps.clientNum < 0 || newSnap.ps.clientNum >= MAX_CLIENTS ) {
+		Com_Error( ERR_DROP, "CL_ParseSnapshot: Invalid client number %d.", newSnap.ps.clientNum );
+		return;
+	}
 	// get normalized flags
 	newSnap.ps.pm_flags = CPT_NormalizePlayerStateFlags(newSnap.ps.net_pm_flags);
 	newSnap.ps.iViewModelAnim = CPT_NormalizeViewModelAnim(newSnap.ps.iNetViewModelAnim);
@@ -355,6 +364,8 @@ void CL_ParseSnapshot( msg_t *msg ) {
 	// if not valid, dump the entire thing now that it has
 	// been properly read
 	if ( !newSnap.valid ) {
+		// Added: the lagometer counts it as lost (Project: Omaha's netgraph)
+		CL_Lagometer_Snapshot( newSnap.serverTime, newSnap.messageNum, 0, newSnap.snapFlags, qfalse );
 		return;
 	}
 
@@ -381,6 +392,12 @@ void CL_ParseSnapshot( msg_t *msg ) {
 	// calculate ping time
 	for ( i = 0 ; i < PACKET_BACKUP ; i++ ) {
 		packetNum = ( clc.netchan.outgoingSequence - 1 - i ) & PACKET_MASK;
+		// a packet without a new usercmd (a reliable command's own) only
+		// repeats the last one: the ping counts from the packet that first
+		// carried it
+		if ( cl.outPackets[ packetNum ].p_cmdNumber == cl.outPackets[ ( packetNum - 1 ) & PACKET_MASK ].p_cmdNumber ) {
+			continue;
+		}
 		if ( cl.snap.ps.commandTime >= cl.outPackets[ packetNum ].p_serverTime ) {
 			cl.snap.ping = cls.realtime - cl.outPackets[ packetNum ].p_realtime;
 			break;
@@ -388,6 +405,9 @@ void CL_ParseSnapshot( msg_t *msg ) {
 	}
 	// save the frame off in the backup array for later delta comparisons
 	cl.snapshots[cl.snap.messageNum & PACKET_MASK] = cl.snap;
+
+	// Added: the lagometer, as it arrives (Project: Omaha's netgraph)
+	CL_Lagometer_Snapshot( cl.snap.serverTime, cl.snap.messageNum, cl.snap.ping, cl.snap.snapFlags, qtrue );
 
 	if (cl_shownet->integer == 3) {
 		Com_Printf( "   snapshot:%i  delta:%i  ping:%i\n", cl.snap.messageNum,
@@ -397,7 +417,12 @@ void CL_ParseSnapshot( msg_t *msg ) {
 	cl.newSnapshots = qtrue;
 	
 	// read radar info about invisible clients
-	CL_ReadNonPVSClient(cl.snap.ps.radarInfo);
+	// Added: on Spearhead's and Breakthrough's protocol only. Allied Assault's
+	// sends no radarInfo (MSG_GetPlayerStateFields), and its 0 read as client
+	// 0 a million units away put a teammate who is client 0 on the radar's rim
+	if (com_protocol->integer >= protocol_e::PROTOCOL_MOHTA_MIN) {
+		CL_ReadNonPVSClient(cl.snap.ps.radarInfo);
+	}
 }
 
 
@@ -509,25 +534,6 @@ void CL_SystemInfoChanged( void ) {
 
 /*
 ==================
-CL_ParseServerInfo
-==================
-*/
-static void CL_ParseServerInfo(void)
-{
-	const char *serverInfo;
-
-	serverInfo = cl.gameState.stringData
-		+ cl.gameState.stringOffsets[ CS_SERVERINFO ];
-
-	clc.sv_allowDownload = atoi(Info_ValueForKey(serverInfo,
-		"sv_allowDownload"));
-	Q_strncpyz(clc.sv_dlURL,
-		Info_ValueForKey(serverInfo, "sv_dlURL"),
-		sizeof(clc.sv_dlURL));
-}
-
-/*
-==================
 CL_ParseGamestate
 ==================
 */
@@ -595,6 +601,8 @@ void CL_ParseGamestate( msg_t *msg ) {
 		}
 	}
 
+	UI_CompHud_ConfigString();
+	UI_Menus_ConfigString();
 	clc.clientNum = MSG_ReadLong(msg);
 	// read the checksum feed
 	clc.checksumFeed = MSG_ReadLong( msg );
@@ -619,7 +627,10 @@ void CL_ParseGamestate( msg_t *msg ) {
     if (!com_sv_running->integer)
     {
         const char *info = cl.gameState.stringData + cl.gameState.stringOffsets[CS_SERVERINFO];
-		const char *mapname = Info_ValueForKey(info, "mapname");
+		char mapname[MAX_QPATH];
+
+		// (copied: Info_ValueForKey's buffers are reused by the next lookups, UI_BeginLoad's among them)
+		Q_strncpyz(mapname, Info_ValueForKey(info, "mapname"), sizeof(mapname));
 		// Added in 2.0
 		Cvar_Set("mapname", mapname);
 
@@ -1087,7 +1098,7 @@ void CL_ParseServerMessage( msg_t *msg ) {
 		}
 
 		if ( cl_shownet->integer >= 2 ) {
-			if ( !svc_strings[cmd] ) {
+			if ( cmd < 0 || !svc_strings[cmd] ) {
 				Com_Printf( "%3i:BAD CMD %i\n", msg->readcount-1, cmd );
 			} else {
 				SHOWNET( msg, svc_strings[cmd] );

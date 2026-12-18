@@ -55,8 +55,8 @@ void R_Bind( image_t *image ) {
 		ri.Printf( PRINT_WARNING, "R_Bind: NULL image\n" );
 		bound = tr.defaultImage;
 	} else {
-		bound = image;
-		image->UseCount++;
+		// an image in a 2D atlas page is drawn from the page
+		bound = image->atlas ? image->atlas : image;
 	}
 
 	if ( r_nobind->integer && tr.dlightImage ) {		// performance evaluation option
@@ -64,8 +64,10 @@ void R_Bind( image_t *image ) {
 	}
 
 	if ( glState.currenttextures[glState.currenttmu] != bound->texnum ) {
-		if (image) {
-			image->frameUsed = tr.frameCount;
+		// Count a texture once per completed swap, including split lists.
+		if ( backEnd.countTexels && image && (unsigned int)image->frameUsed != backEnd.imageFrame + 1 ) {
+			image->frameUsed = (int)( backEnd.imageFrame + 1 );
+			backEnd.pc.texels += (uint64_t)image->uploadWidth * image->uploadHeight;
 		}
 		glState.currenttextures[glState.currenttmu] = bound->texnum;
 		vk_bind_texture( glState.currenttmu, bound );
@@ -106,11 +108,16 @@ void R_EnableTexture( qboolean enable ) {
 ** R_Cull
 */
 void R_Cull( int cullType ) {
-	if ( glState.faceCulling == cullType ) {
+	// a mirror view, or a mirrored first-person entity (the left-handed view
+	// weapon) in a view that isn't: the other faces are the front ones
+	qboolean mirror = ( backEnd.viewParms.isMirror != 0 ) != ( backEnd.entityMirrored != 0 );
+
+	if ( glState.faceCulling == cullType && glState.faceCullingMirror == mirror ) {
 		return;
 	}
 
 	glState.faceCulling = cullType;
+	glState.faceCullingMirror = mirror;
 
 	if ( cullType == CT_TWO_SIDED ) 
 	{
@@ -120,7 +127,7 @@ void R_Cull( int cullType ) {
 	{
 		if ( cullType == CT_BACK_SIDED )
 		{
-			if ( backEnd.viewParms.isMirror )
+			if ( mirror )
 			{
 				vk_set_cull( CULL_FRONT );
 			}
@@ -131,7 +138,7 @@ void R_Cull( int cullType ) {
 		}
 		else
 		{
-			if ( backEnd.viewParms.isMirror )
+			if ( mirror )
 			{
 				vk_set_cull( CULL_BACK );
 			}
@@ -619,14 +626,40 @@ static void RB_Hyperspace( void ) {
 
 /*
 =================
-RB_SetDepthHackProjection
+RB_DepthHackProjection
 
-Added in MoH Arena, from Omaha (commit 35f58e8): the world projection may use a
-reduced near plane, depth-hacked view models keep the configured one
+The draws with the depth hack (the first-person weapon, its flash) have the
+weapon's own projection when the view has one (viewParms.vmProjection), and
+its last frame's for the motion vectors; the others the view's
 =================
 */
-static void RB_SetDepthHackProjection( qboolean depthHack ) {
-	RB_SetProjection( depthHack ? backEnd.viewParms.weaponProjectionMatrix : backEnd.viewParms.projectionMatrix );
+static void RB_DepthHackProjection( qboolean depthHack ) {
+	if ( !backEnd.viewParms.vmProjection ) {
+		return;
+	}
+	RB_SetProjection( depthHack ? backEnd.viewParms.vmProjectionMatrix : backEnd.viewParms.projectionMatrix );
+	if ( backEnd.temporalScene ) {
+		vk_set_prev_projection( depthHack ? RB_TemporalPrevVmProjection() : NULL );
+	}
+}
+
+/*
+=================
+RB_EntityMirrored
+
+Whether the current entity is a first-person one with a mirrored axis (the
+left-handed view weapon, cg_righthand 0): R_Cull turns its culling around.
+Only first-person ones: mirrored effects (splash drops) are drawn as before
+=================
+*/
+static qboolean RB_EntityMirrored( const trRefEntity_t *ent ) {
+	vec3_t c;
+
+	if ( !( ent->e.renderfx & RF_FIRST_PERSON ) ) {
+		return qfalse;
+	}
+	CrossProduct( ent->e.axis[0], ent->e.axis[1], c );
+	return DotProduct( c, ent->e.axis[2] ) < 0;
 }
 
 static void SetViewportAndScissor( void ) {
@@ -760,6 +793,18 @@ static ID_INLINE void RB_AddSurface( surfaceType_t *surface ) {
 
 /*
 ==================
+RB_WorldSpace
+
+Whether an entity's surfaces are in world space: the world's and those of
+the entities that aren't models (sprites, beams); a model's are in its own
+==================
+*/
+static qboolean RB_WorldSpace( int entityNum, qboolean bStaticModel ) {
+	return !bStaticModel && ( entityNum == ENTITYNUM_WORLD || backEnd.refdef.entities[entityNum].e.reType != RT_MODEL );
+}
+
+/*
+==================
 RB_RenderDrawSurfList
 ==================
 */
@@ -813,10 +858,11 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		//
 		// change the tess parameters if needed
 		// a "entityMergable" shader is a shader that can have surfaces from seperate
-		// entities merged into a single batch, like smoke and blood puff sprites
+		// entities merged into a single batch, like smoke and blood puff sprites;
+		// not models, whose transforms, lights and bones are their own
 		if (shader != oldShader || dlightMap != oldDlightMap || (oldShader->flags & 1)
-			|| ( entityNum != oldEntityNum && !shader->entityMergable )
-			|| ( bStaticModel != oldbStaticModel && !shader->entityMergable )) {
+			|| ( ( entityNum != oldEntityNum || bStaticModel != oldbStaticModel )
+				&& !( shader->entityMergable && RB_WorldSpace( entityNum, bStaticModel ) && RB_WorldSpace( oldEntityNum, oldbStaticModel ) ) )) {
 			// static models drawn from the static geometry with the same
 			// shader can share a batch (tr_staticgeom.c)
 			if (shader != oldShader || dlightMap != oldDlightMap || (oldShader->flags & 1)
@@ -843,6 +889,7 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		//
 		if ( entityNum != oldEntityNum || bStaticModel != oldbStaticModel ) {
 			depthRange = qfalse;
+			backEnd.entityMirrored = qfalse;
 
 			if (bStaticModel) {
 				backEnd.shaderStartTime = 0.0;
@@ -869,6 +916,7 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 						// hack the depth range to prevent view model from poking into walls
 						depthRange = qtrue;
 					}
+					backEnd.entityMirrored = RB_EntityMirrored( backEnd.currentEntity );
 				}
 				else {
 					backEnd.currentEntity = &tr.worldEntity;
@@ -891,7 +939,7 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 				} else {
 					vk_set_depth_range (0, 1.0);
 				}
-				RB_SetDepthHackProjection( depthRange );	// Added in MoH Arena, from Omaha
+				RB_DepthHackProjection( depthRange );
 				oldDepthRange = depthRange;
 			}
 
@@ -911,14 +959,10 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		}
 		else if (backEnd.currentEntity->e.tiki)
 		{
-			if (shader->needsLGrid
-				|| shader->needsLSpherical && r_fastentlight->integer
-				|| !r_drawspherelights->integer)
-			{
-				backEnd.currentSphere->TessFunction = RB_CalcLightGridColor;
-				RB_Grid_SetupEntity();
-			}
-			else if (shader->needsLSpherical)
+			// lit by sphere as the scene was fixed when made, as the front end
+			// found it choosing the entity's lights (R_SphereSetupScene,
+			// R_SphereLights)
+			if (R_SphereLitSurface(&backEnd.refdef, shader, backEnd.currentEntity))
 			{
 				if (backEnd.refdef.rdflags & RDF_HUD)
 				{
@@ -948,6 +992,11 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 					RB_Sphere_SetupEntity();
 				}
 			}
+			else if (shader->needsLGrid || shader->needsLSpherical || !r_drawspherelights->integer)
+			{
+				backEnd.currentSphere->TessFunction = RB_CalcLightGridColor;
+				RB_Grid_SetupEntity();
+			}
 		}
 
 		if (*drawSurf->surface == SF_SPRITE) {
@@ -967,8 +1016,9 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	RB_SetModelview( backEnd.viewParms.world.modelMatrix );
 	if ( depthRange ) {
 		vk_set_depth_range (0, 1.0);
-		RB_SetDepthHackProjection( qfalse );	// Added in MoH Arena, from Omaha
+		RB_DepthHackProjection( qfalse );
 	}
+	backEnd.entityMirrored = qfalse;
 
 	// the ambient occlusion of a view without blended surfaces
 	if ( backEnd.temporalPrimary ) {
@@ -1048,7 +1098,7 @@ void RB_RenderSpriteSurfList(drawSurf_t* drawSurfs, int numDrawSurfs) {
 			} else {
                 vk_set_depth_range(0.0, 1.0);
 			}
-            RB_SetDepthHackProjection(depthRange); // Added in MoH Arena, from Omaha
+			RB_DepthHackProjection( depthRange );
 
             oldDepthRange = depthRange;
         }
@@ -1070,7 +1120,7 @@ void RB_RenderSpriteSurfList(drawSurf_t* drawSurfs, int numDrawSurfs) {
 	// go back to the previous depth range
 	if (depthRange) {
 		vk_set_depth_range(0.0, 1.0);
-		RB_SetDepthHackProjection(qfalse);	// Added in MoH Arena, from Omaha
+		RB_DepthHackProjection( qfalse );
 	}
 }
 
@@ -1306,10 +1356,13 @@ const void	*RB_DrawSurfs( const void *data ) {
 	backEnd.in2D = qfalse;
 	backEnd.refdef = cmd->refdef;
 	backEnd.viewParms = cmd->viewParms;
-	// r_smp: the terrain slots this scene changed (RB_TerrainPool)
-	backEnd.terrainChanges = cmd->terrainChanges;
-	backEnd.numTerrainChanges = cmd->numTerrainChanges;
-	backEnd.terrainChangesAll = cmd->terrainChangesAll;
+	// r_smp: the terrain slots this scene changed go to the thread's copy of
+	// the pool now, whether it draws terrain or not: the sky portal's scene
+	// draws none and comes first, made within the main view's after its
+	// tessellation (R_Sky_Render), so it carries the main view's slots
+	if ( glConfig.smpActive ) {
+		vk_terrain_shadow_changes( cmd->terrainChanges, cmd->numTerrainChanges, cmd->terrainChangesAll );
+	}
 
 	// the temporal path's scene (tr_temporal.c)
 	RB_TemporalBeginView();
@@ -1501,6 +1554,7 @@ const void	*RB_SwapBuffers( const void *data ) {
 	RB_TakePendingScreenshots();
 
 	cmd = (const swapBuffersCommand_t *)data;
+	backEnd.pc.token = cmd->frameToken;
 
 	// we measure overdraw by reading back the stencil buffer and
 	// counting up the number of increments that have happened: recorded
@@ -1526,8 +1580,6 @@ const void	*RB_SwapBuffers( const void *data ) {
 
 	vk_end_frame();
 
-	VKimp_EndFrame();
-
 	backEnd.in2D = qfalse;
 
 	return (const void *)(cmd + 1);
@@ -1543,6 +1595,7 @@ smp extensions, or asynchronously by another thread.
 */
 void RB_ExecuteRenderCommands( const void *data ) {
 	int		t1, t2;
+	qboolean swapped = qfalse;
 
 	t1 = ri.Milliseconds ();
 
@@ -1575,8 +1628,17 @@ void RB_ExecuteRenderCommands( const void *data ) {
 		case RC_DRAW_BUFFER:
 			data = RB_DrawBuffer( data );
 			break;
+		case RC_FRAMELOG_BEGIN:
+			data = RB_FrameLogBegin( data );
+			break;
+		case RC_FRAMELOG_SWAP:
+			data = RB_SwapBuffers( data );
+			RB_FrameLogEnd();
+			swapped = qtrue;
+			break;
 		case RC_SWAP_BUFFERS:
 			data = RB_SwapBuffers( data );
+			swapped = qtrue;
 			break;
 		case RC_SCREENSHOT:
 			data = RB_TakeScreenshotCmd( data );
@@ -1605,14 +1667,23 @@ void RB_ExecuteRenderCommands( const void *data ) {
 		case RC_2D_WINDOW:
 		case RC_2D_SCISSOR:
 		case RC_2D_SHADER_TIME:
+		case RC_2D_LIST:
+		case RC_2D_POLYGON:
 		case RC_SET_RENDER_TIME:
+		case RC_2D_RADAR_HEIGHT:
 			data = RB_2DCommand( data );
 			break;
 		case RC_END_OF_LIST:
 		default:
 			// stop rendering
 			t2 = ri.Milliseconds ();
-			backEnd.pc.msec = t2 - t1;
+			backEnd.pc.msec += t2 - t1;
+			if ( swapped ) {
+				// A partial list for the next frame must not replace this result.
+				backEnd.completed = backEnd.pc;
+				Com_Memset( &backEnd.pc, 0, sizeof( backEnd.pc ) );
+				backEnd.imageFrame++;
+			}
 			return;
 		}
 	}

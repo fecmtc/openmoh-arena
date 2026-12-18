@@ -21,14 +21,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "cl_ui.h"
-#include "cl_uirender.h"
+#include "cl_uimenus.h"
+#include "cl_uiextras.h"
+#include "../uilib/uibake.h"
 #include "../qcommon/localization.h"
-#include "../uidesign/uid_profile.h"
-#include "cl_messages_host.h"
-#include "cl_uivars.h"
-#include "cl_uiperf.h"
-
-#include "../server/server.h"
 
 // Added in Omaha: mixer debug overlays (omaha/snd_omaha_overlay.cpp)
 void S_OMAHA_DrawOverlays(void);
@@ -93,15 +89,6 @@ void View3D::FrameInitialized(void)
 
 void View3D::Pressed(Event *ev)
 {
-    /*
-     * Fixed in Omaha: while the fakk console (or another legacy overlay) is up,
-     * do not reclaim capture — ServiceEvents can deliver a spurious hit on the
-     * full-screen View3D and steal console focus mid-intermission.
-     */
-    // Changed in MoH Arena: the modern UI only
-    if (MoHArena_ModernUI() && (UI_ConsoleIsVisible() || UI_LegacyOverlayOwnsInput())) {
-        return;
-    }
     IN_MouseOff();
     OnActivate(ev);
 }
@@ -111,7 +98,6 @@ void View3D::OnActivate(Event *ev)
     UIWidget         *wid;
     UList<UIWidget *> widgets;
 
-    UI_CloseInventory();
     Key_SetCatcher(Key_GetCatcher() & ~KEYCATCH_UI);
 
     for (wid = getParent()->getFirstChild(); wid; wid = getParent()->getNextChild(wid)) {
@@ -134,643 +120,26 @@ void View3D::OnDeactivate(Event *ev)
 
 void View3D::DrawFPS(void)
 {
-    char string[128];
+    // Changed: the frame rate alone and whole (Com_PresentMark counts it four times a second, slow enough to read), in
+    // the bottom left corner: on the Competitive HUD's left line, in the gap under the health's bar (32 in, 13 up to its
+    // middle, of 1920x1080). Any fps on draws this (no fps_location, no fps 2 counts, no fps 3 band); the font made
+    // once, not each frame (it loads itself again after a restart)
+    static UIFont font("verdana-14");
+    const float  *vs = getHighResScale();
+    const float   s  = UI_DesignScale(1920.0f, 1080.0f);
 
-    setFont("verdana-14");
-    // Changed in OPM
-    //  1 just shows simple FPS
-    //  2 displays the number of tris
-    //  3 displays a black box at the bottom to correctly see the FPS counter
-    if (fps->integer == 3) {
-        re.SetColor(UBlack);
-        re.DrawBox(
-            0.0,
-            m_frame.pos.y + m_frame.size.height - m_font->getHeight() * 4.0,
-            m_frame.pos.x + m_frame.size.width,
-            m_font->getHeight() * 4.0
-        );
-    }
-
-    Com_sprintf(string, sizeof(string), "FPS %4.1f", currentfps);
-    if (currentfps > 23.94) {
-        if (cl_greenfps->integer) {
-            m_font->setColor(UGreen);
-        } else {
-            m_font->setColor(UWhite);
-        }
-    } else if (currentfps > 18.0) {
-        m_font->setColor(UYellow);
-    } else {
-        // low fps
-        m_font->setColor(URed);
-    }
-
-    // Added in OPM (fps_location)
-    //  0 = default (bottom left)
-    //  1 = bottom right
-    //  2 = top right under the time limit
-    switch(fps_location->integer) {
-    case 0:
-    default:
-        m_font->Print(
-            m_font->getHeight(getHighResScale()) * 10.0 / getHighResScale()[0],
-            (m_frame.pos.y + m_frame.size.height - m_font->getHeight(getHighResScale()) * 3.0) / getHighResScale()[1],
-            string,
-            -1,
-            getHighResScale()
-        );
-        break;
-    case 1:
-        m_font->Print(
-            (m_frame.pos.x + m_frame.size.width - m_font->getWidth(string, -1) * getHighResScale()[0] - m_font->getHeight(getHighResScale())) / getHighResScale()[0],
-            (m_frame.pos.y + m_frame.size.height - m_font->getHeight(getHighResScale()) * 3.0) / getHighResScale()[1],
-            string,
-            -1,
-            getHighResScale()
-        );
-        break;
-    case 2:
-        m_font->Print(
-            (m_frame.pos.x + m_frame.size.width - m_font->getWidth(string, -1) * getHighResScale()[0] - m_font->getHeight(getHighResScale())) / getHighResScale()[0],
-            (m_frame.pos.y + 40.0 * getHighResScale()[0]) / getHighResScale()[1],
-            string,
-            -1,
-            getHighResScale()
-        );
-        break;
-    }
-
-    // Draw elements count
-    if (cl_greenfps->integer) {
-        m_font->setColor(UGreen);
-    } else {
-        m_font->setColor(UWhite);
-    }
-
-    if (fps->integer >= 2) {
-        Com_sprintf(string, sizeof(string), "wt%5d wv%5d cl%d", cls.world_tris, cls.world_verts, cls.character_lights);
-
-        // Added in OPM (fps_location)
-        switch(fps_location->integer) {
-        case 0:
-        default:
-            m_font->Print(
-                (m_font->getHeight(getHighResScale()) * 10.0) / getHighResScale()[0],
-                (m_frame.pos.y + m_frame.size.height - m_font->getHeight(getHighResScale()) * 2.0) / getHighResScale()[1],
-                string,
-                -1,
-                getHighResScale()
-            );
-            break;
-        case 1:
-            m_font->Print(
-                (m_frame.pos.x + m_frame.size.width - m_font->getWidth(string, -1) * getHighResScale()[0] - m_font->getHeight(getHighResScale())) / getHighResScale()[0],
-                (m_frame.pos.y + m_frame.size.height - m_font->getHeight(getHighResScale()) * 2.0) / getHighResScale()[1],
-                string,
-                -1,
-                getHighResScale()
-            );
-            break;
-        case 2:
-            m_font->Print(
-                (m_frame.pos.x + m_frame.size.width - m_font->getWidth(string, -1) * getHighResScale()[0] - m_font->getHeight(getHighResScale())) / getHighResScale()[0],
-                (m_frame.pos.y + 40 * getHighResScale()[0] + m_font->getHeight(getHighResScale())) / getHighResScale()[1],
-                string,
-                -1,
-                getHighResScale()
-            );
-            break;
-        }
-
-        Com_sprintf(
-            string,
-            sizeof(string),
-            "t%5d v%5d Mtex%5.2f",
-            cls.total_tris,
-            cls.total_verts,
-            (float)cls.total_texels * 0.00000095367432
-        );
-
-        // Added in OPM (fps_location)
-        switch(fps_location->integer) {
-        case 0:
-        default:
-            m_font->Print(
-                (m_font->getHeight(getHighResScale()) * 10.0) / getHighResScale()[0],
-                (m_frame.pos.y + m_frame.size.height - m_font->getHeight(getHighResScale())) / getHighResScale()[1],
-                string,
-                -1,
-                getHighResScale()
-            );
-            break;
-        case 1:
-            m_font->Print(
-                (m_frame.pos.x + m_frame.size.width - m_font->getWidth(string, -1) * getHighResScale()[0] - m_font->getHeight(getHighResScale())) / getHighResScale()[0],
-                (m_frame.pos.y + m_frame.size.height - m_font->getHeight(getHighResScale())) / getHighResScale()[1],
-                string,
-                -1,
-                getHighResScale()
-            );
-            break;
-        case 2:
-            m_font->Print(
-                (m_frame.pos.x + m_frame.size.width - m_font->getWidth(string, -1) * getHighResScale()[0] - m_font->getHeight(getHighResScale())) / getHighResScale()[0],
-                (m_frame.pos.y + 40.0 * getHighResScale()[0] + m_font->getHeight(getHighResScale()) * 2.0) / getHighResScale()[1],
-                string,
-                -1,
-                getHighResScale()
-            );
-            break;
-        }
-    }
-
-    m_font->setColor(UBlack);
-}
-
-/*
-void ProfPrint(UIFont* m_font, float minY, int line, char* label, prof_var_t* var, int level)
-{
-
-}
-*/
-
-void View3D::DrawProf(void)
-{
-	const UiPerfWindow *w;
-	char                buf[512];
-	float               y;
-	float               lineH;
-	const float        *scale;
-	int                 hud;
-	const char         *hudLabel;
-
-	// Added in MoH Arena: the original UI draws nothing here
-	if (!MoHArena_ModernUI()) {
-		// FIXME: unimplemented
-		return;
-	}
-
-	hud = CL_UIPerf_HudInteger();
-	if (!hud) {
-		return;
-	}
-	w = CL_UIPerf_Window();
-	if (!w) {
-		return;
-	}
-
-	setFont("verdana-14");
-	m_font->setColor(UWhite);
-	scale = getHighResScale();
-	lineH = m_font->getHeight(scale);
-	y = (m_frame.pos.y + 40.0f) / scale[1];
-
-	hudLabel = CL_UIR_UseLegacyHud() ? "legacy" : "modern";
-
-	if (CL_UIR_UseLegacyHud()) {
-		Com_sprintf(
-			buf,
-			sizeof(buf),
-			"UIPERF hud=%s  frame %6.0fus  render %6.0fus  ui      -  cg2d %6.0fus",
-			hudLabel,
-			w->frameUs,
-			w->renderUs,
-			w->cg2dUs
-		);
-	} else {
-		Com_sprintf(
-			buf,
-			sizeof(buf),
-			"UIPERF hud=%s  frame %6.0fus  render %6.0fus  ui %6.0fus  cg2d %6.0fus",
-			hudLabel,
-			w->frameUs,
-			w->renderUs,
-			w->uiTotalUs,
-			w->cg2dUs
-		);
-	}
-	m_font->Print(m_frame.pos.x / scale[0], y, buf, -1, scale);
-	y += lineH / scale[1];
-
-	if (CL_UIR_UseLegacyHud()) {
-		Com_sprintf(buf, sizeof(buf), "sync      -   paint      -  overlay      -  replay   -");
-	} else {
-		Com_sprintf(
-			buf,
-			sizeof(buf),
-			"sync %6.0fus (hudcvar %6.0f  bind %6.0f  layout %6.0f  layouts/s %d)   paint %6.0fus  overlay %6.0fus  replay %5.0f%%  reg %d/%d",
-			w->syncUs,
-			w->hudCvarUs,
-			w->bindUs,
-			w->layoutUs,
-			w->layoutRunsPerSec,
-			w->paintUs,
-			w->overlayUs,
-			w->replayHitPct,
-			w->regionDirty,
-			w->regionTotal
-		);
-	}
-	m_font->Print(m_frame.pos.x / scale[0], y, buf, -1, scale);
-	y += lineH / scale[1];
-
-	Com_sprintf(
-		buf,
-		sizeof(buf),
-		"gl/frame: draws %d  verts %d  scissor %d  fbo %d  set2d %d  issue %d  gets %d  imm %d  tgt %d/%d  layers %d  stencil %d",
-		w->gl.drawElements,
-		w->gl.drawVerts,
-		w->gl.scissorCalls,
-		w->gl.fboBinds,
-		w->gl.set2DWindow,
-		w->gl.issuePending,
-		w->gl.glQueries,
-		w->gl.immediateQuads,
-		w->gl.targetBegins,
-		w->gl.targetEnds,
-		w->gl.layerBegins,
-		w->gl.stencilBegins
-	);
-	m_font->Print(m_frame.pos.x / scale[0], y, buf, -1, scale);
-	y += lineH / scale[1];
-
-	if (ui_perf_gpu && ui_perf_gpu->integer && w->gl.gpuSamplesValid) {
-		Com_sprintf(
-			buf,
-			sizeof(buf),
-			"gpu: ui %6.0fus  resolve %6.0fus  layers %6.0fus",
-			(double)w->gl.gpuUiNs / 1000.0,
-			(double)w->gl.gpuResolveNs / 1000.0,
-			(double)w->gl.gpuLayerNs / 1000.0
-		);
-	} else {
-		Com_sprintf(buf, sizeof(buf), "gpu: off");
-	}
-	m_font->Print(m_frame.pos.x / scale[0], y, buf, -1, scale);
-	y += lineH / scale[1];
-
-	if (hud >= 2) {
-		Com_sprintf(
-			buf,
-			sizeof(buf),
-			"[verbose] resolvePx %d  hitRatioFrames %d/%d  maxFrame %6.0fus",
-			w->gl.resolvePixels,
-			w->replayHits,
-			w->replayTotal,
-			w->maxFrameUs
-		);
-		m_font->Print(m_frame.pos.x / scale[0], y, buf, -1, scale);
-	}
-
-	m_font->setColor(UBlack);
-}
-
-void View3D::PrintSound(int channel, const char *name, float vol, int rvol, float pitch, float base, int& line)
-{
-    char  buf[255];
-    float x;
-    float xStep;
-    float height;
-
-    height = m_font->getHeight(getHighResScale());
-    xStep  = height;
-
-    x = 0;
-    Com_sprintf(buf, sizeof(buf), "%d", channel);
-    m_font->Print(x, height * line + m_frame.pos.y, buf, -1, getHighResScale());
-
-    x += xStep + xStep;
-    Com_sprintf(buf, sizeof(buf), "%s", name);
-    m_font->Print(x, height * line + m_frame.pos.y, buf, -1, getHighResScale());
-
-    x += xStep * 30.0;
-    Com_sprintf(buf, sizeof(buf), "vol:%.2f", vol);
-    m_font->Print(x, height * line + m_frame.pos.y, buf, -1, getHighResScale());
-
-    x += xStep * 8;
-    Com_sprintf(buf, sizeof(buf), "rvol:%.2f", (float)(rvol / 128.f));
-    m_font->Print(x, height * line + m_frame.pos.y, buf, -1, getHighResScale());
-
-    x += xStep * 5;
-    Com_sprintf(buf, sizeof(buf), "pit:%.2f", pitch);
-    m_font->Print(x, height * line + m_frame.pos.y, buf, -1, getHighResScale());
-
-    x += xStep * 5;
-    Com_sprintf(buf, sizeof(buf), "base:%d", (int)base);
-    m_font->Print(x, height * line + m_frame.pos.y, buf, -1, getHighResScale());
-
-    line++;
-}
-
-void View3D::DrawSoundOverlay(void)
-{
-    setFont("verdana-14");
-    m_font->setColor(UWhite);
-
-    // FIXME: Unimplemented
-    if (sound_overlay->integer) {
-        Com_Printf("sound_overlay isn't supported right now.\n");
-        Cvar_Set("sound_overlay", "0");
-    }
-}
-
-void DisplayServerNetProfileInfo(UIFont *font, float y, netprofclient_t *netprofile)
-{
-    font->Print(104, y, va("%i", netprofile->upstream.packetsPerSec));
-    font->Print(144, y, va("%i", netprofile->downstream.packetsPerSec));
-    font->Print(184, y, va("%i", netprofile->upstream.packetsPerSec + netprofile->downstream.packetsPerSec));
-    font->Print(234, y, va("%i", netprofile->upstream.percentFragmented));
-    font->Print(264, y, va("%i", netprofile->downstream.percentFragmented));
-    font->Print(
-        294,
-        y,
-        va("%i",
-           (unsigned int)((float)(netprofile->downstream.numFragmented + netprofile->upstream.numFragmented)
-                          / (float)(netprofile->upstream.totalPackets + netprofile->downstream.totalPackets))),
-        -1
+    font.setColor(currentfps > 23.94f ? (cl_greenfps->integer ? UGreen : UWhite) : currentfps > 18.0f ? UYellow : URed);
+    font.Print(
+        floorf(32.0f * s) / vs[0],
+        floorf(m_frame.pos.y + m_frame.size.height - 13.0f * s - font.getHeight(vs) * 0.5f) / vs[1],
+        va("FPS %d", (int)(currentfps + 0.5f)),
+        -1,
+        vs
     );
-    font->Print(334, y, va("%i", netprofile->upstream.percentDropped));
-    font->Print(364, y, va("%i", netprofile->downstream.percentDropped));
-    font->Print(
-        394,
-        y,
-        va("%i",
-           (unsigned int)((float)(netprofile->downstream.numDropped + netprofile->upstream.numDropped)
-                          / (float)(netprofile->upstream.totalPackets + netprofile->downstream.totalPackets))),
-        -1
-    );
-    font->Print(434, y, va("%i", netprofile->upstream.percentDropped));
-    font->Print(464, y, va("%i", netprofile->downstream.percentDropped));
-    font->Print(
-        494,
-        y,
-        va("%i",
-           (unsigned int)((float)(netprofile->downstream.totalBytesConnectionLess
-                                  + netprofile->upstream.totalBytesConnectionLess)
-                          / (float)(netprofile->downstream.totalSize + netprofile->upstream.totalSize))),
-        -1
-    );
-    font->Print(534, y, va("%i", netprofile->upstream.bytesPerSec));
-    font->Print(594, y, va("%i", netprofile->downstream.bytesPerSec));
-    font->Print(654, y, va("%i", netprofile->downstream.bytesPerSec + netprofile->upstream.bytesPerSec));
-    font->Print(714, y, va("%i", netprofile->rate));
-}
-
-void DisplayClientNetProfile(UIFont *font, float x, float y, netprofclient_t *netprofile)
-{
-    float columns[5];
-    float fontHeight;
-    float columnHeight;
-
-    fontHeight   = font->getHeight();
-    columns[0]   = x + 120;
-    columns[1]   = x + 230;
-    columns[2]   = x + 330;
-    columns[3]   = x + 430;
-    columns[4]   = x + 530;
-    columnHeight = y;
-
-    font->Print(x, y, va("Rate: %i", netprofile->rate));
-
-    columnHeight += fontHeight * 1.5;
-    font->Print(x, columnHeight, "Data Type");
-    font->Print(columns[0], columnHeight, "Packets per Sec");
-    font->Print(columns[1], columnHeight, "% Fragmented");
-    font->Print(columns[2], columnHeight, "% Dropped");
-    font->Print(columns[3], columnHeight, "% OOB data");
-    font->Print(columns[4], columnHeight, "Data per Sec");
-
-    columnHeight += fontHeight * 0.5;
-    font->Print(x, columnHeight, "----------");
-    font->Print(columns[0], columnHeight, "----------");
-    font->Print(columns[1], columnHeight, "----------");
-    font->Print(columns[2], columnHeight, "----------");
-    font->Print(columns[3], columnHeight, "----------");
-    font->Print(columns[4], columnHeight, "----------");
-
-    columnHeight += fontHeight;
-    font->Print(x, columnHeight, "Data In");
-    font->Print(columns[0], columnHeight, va("%i", netprofile->downstream.packetsPerSec));
-    font->Print(columns[1], columnHeight, va("%i%%", netprofile->downstream.percentFragmented));
-    font->Print(columns[2], columnHeight, va("%i%%", netprofile->downstream.percentDropped));
-    font->Print(columns[3], columnHeight, va("%i%%", netprofile->downstream.percentConnectionLess));
-    font->Print(columns[4], columnHeight, va("%i", netprofile->downstream.bytesPerSec));
-
-    columnHeight += fontHeight;
-    font->Print(x, columnHeight, "Data Out");
-    font->Print(columns[0], columnHeight, va("%i", netprofile->upstream.packetsPerSec));
-    font->Print(columns[1], columnHeight, va("%i%%", netprofile->upstream.percentFragmented));
-    font->Print(columns[2], columnHeight, va("%i%%", netprofile->upstream.percentDropped));
-    font->Print(columns[3], columnHeight, va("%i%%", netprofile->upstream.percentConnectionLess));
-    font->Print(columns[4], columnHeight, va("%i", netprofile->upstream.bytesPerSec));
-
-    columnHeight += fontHeight;
-
-    font->Print(x, columnHeight, "Total Data");
-
-    font->Print(
-        columns[0], columnHeight, va("%i", netprofile->upstream.packetsPerSec + netprofile->downstream.packetsPerSec)
-    );
-    font->Print(
-        columns[1],
-        columnHeight,
-        va("%i%%",
-           (unsigned int)((float)(netprofile->downstream.numFragmented + netprofile->upstream.numFragmented)
-                          / (float)(netprofile->upstream.totalPackets + netprofile->downstream.totalPackets)))
-    );
-    font->Print(
-        columns[2],
-        columnHeight,
-        va("%i%%",
-           (unsigned int)((float)(netprofile->downstream.numDropped + netprofile->upstream.numDropped)
-                          / (double)(netprofile->upstream.totalPackets + netprofile->downstream.totalPackets)))
-    );
-    font->Print(
-        columns[3],
-        columnHeight,
-        va("%i%%",
-           (unsigned int)((float)(netprofile->downstream.totalBytesConnectionLess
-                                  + netprofile->upstream.totalBytesConnectionLess)
-                          / (float)(netprofile->downstream.totalSize + netprofile->upstream.totalSize)))
-    );
-    font->Print(
-        columns[4], columnHeight, va("%i", netprofile->upstream.bytesPerSec + netprofile->downstream.bytesPerSec)
-    );
-}
-
-void View3D::DrawNetProfile(void)
-{
-    float fontHeight;
-    float yOffset;
-    int   i;
-
-    if (sv_netprofileoverlay->integer && sv_netprofile->integer && com_sv_running->integer) {
-        float           columnHeight;
-        float           valueHeight;
-        float           separatorHeight;
-        float           categoryHeight;
-        float           currentHeight;
-        netprofclient_t netproftotal;
-
-        setFont("verdana-14");
-        m_font->setColor(UWhite);
-
-        fontHeight = m_font->getHeight();
-        yOffset    = sv_netprofileoverlay->integer + 8;
-
-        if (svs.netprofile.rate) {
-            m_font->Print(8, yOffset, va("Server Net Profile          Max Rate: %i", svs.netprofile.rate), -1);
-        } else {
-            m_font->Print(8, yOffset, "Server Net Profile          Max Rate: none", -1);
-        }
-
-        columnHeight    = fontHeight + fontHeight + yOffset;
-        valueHeight     = columnHeight + fontHeight;
-        separatorHeight = fontHeight * 1.5 + columnHeight;
-        categoryHeight  = fontHeight * 0.5 + columnHeight;
-
-        m_font->Print(8, categoryHeight, "Data Source");
-        m_font->Print(8, separatorHeight, "---------------");
-        m_font->Print(104, columnHeight, "Packets per Sec");
-        m_font->Print(104, valueHeight, "In");
-        m_font->Print(144, valueHeight, "Out");
-        m_font->Print(184, valueHeight, "Total");
-        m_font->Print(104, separatorHeight, "---");
-        m_font->Print(144, separatorHeight, "-----");
-        m_font->Print(184, separatorHeight, "------");
-        m_font->Print(234, columnHeight, "% Fragmented");
-        m_font->Print(234, valueHeight, "In");
-        m_font->Print(264, valueHeight, "Out");
-        m_font->Print(294, valueHeight, "Total");
-        m_font->Print(234, separatorHeight, "---");
-        m_font->Print(264, separatorHeight, "-----");
-        m_font->Print(294, separatorHeight, "------");
-        m_font->Print(334, columnHeight, "% Dropped");
-        m_font->Print(334, valueHeight, "In");
-        m_font->Print(364, valueHeight, "Out");
-        m_font->Print(394, valueHeight, "Total");
-        m_font->Print(334, separatorHeight, "---");
-        m_font->Print(364, separatorHeight, "-----");
-        m_font->Print(394, separatorHeight, "------");
-        m_font->Print(434, columnHeight, "% OOB Data");
-        m_font->Print(434, valueHeight, "In");
-        m_font->Print(464, valueHeight, "Out");
-        m_font->Print(494, valueHeight, "Total");
-        m_font->Print(434, separatorHeight, "---");
-        m_font->Print(464, separatorHeight, "-----");
-        m_font->Print(494, separatorHeight, "------");
-        m_font->Print(534, columnHeight, "Data per Sec");
-        m_font->Print(534, valueHeight, "In");
-        m_font->Print(594, valueHeight, "Out");
-        m_font->Print(654, valueHeight, "Total");
-        m_font->Print(534, separatorHeight, "---");
-        m_font->Print(594, separatorHeight, "-----");
-        m_font->Print(654, separatorHeight, "------");
-        m_font->Print(714, categoryHeight, "Rate");
-        m_font->Print(714, separatorHeight, "------");
-
-        currentHeight = fontHeight * 2.5 + columnHeight;
-        SV_NET_CalcTotalNetProfile(&netproftotal, qfalse);
-        m_font->Print(8, columnHeight + fontHeight * 2.5, "Total");
-        DisplayServerNetProfileInfo(m_font, currentHeight, &netproftotal);
-
-        currentHeight += fontHeight * 1.5;
-        m_font->Print(8, currentHeight, "Clientless");
-        DisplayServerNetProfileInfo(m_font, currentHeight, &svs.netprofile);
-
-        currentHeight += fontHeight;
-
-        for (i = 0; i < svs.iNumClients; i++) {
-            client_t *client = &svs.clients[i];
-            if (client->state != CS_ACTIVE || !client->gentity) {
-                continue;
-            }
-
-            if (client->netchan.remoteAddress.type == NA_LOOPBACK) {
-                m_font->Print(8.0, currentHeight, va("#%i-Loopback", i), -1, 0);
-
-            } else {
-                m_font->Print(8.0, currentHeight, va("Client #%i", i), -1, 0);
-            }
-
-            DisplayServerNetProfileInfo(m_font, currentHeight, &client->netprofile);
-            currentHeight = currentHeight + fontHeight;
-        }
-    } else if (cl_netprofileoverlay->integer && cl_netprofile->integer && com_cl_running->integer) {
-        setFont("verdana-14");
-        m_font->setColor(UWhite);
-
-        fontHeight = m_font->getHeight();
-        yOffset    = cl_netprofileoverlay->integer + 16;
-
-        m_font->Print(16, yOffset, "Client Net Profile", -1);
-
-        NetProfileCalcStats(&cls.netprofile.downstream, 500);
-        NetProfileCalcStats(&cls.netprofile.upstream, 500);
-
-        DisplayClientNetProfile(m_font, 16, yOffset + fontHeight * 2, &cls.netprofile);
-    }
 }
 
 void View3D::Draw2D(void)
 {
-    // Added in MoH Arena: the modern UI draws its HUD layer here, above the fades;
-    // the original UI keeps the original order below
-    if (MoHArena_ModernUI()) {
-        if (!cls.no_menus) {
-            DrawFades();
-        }
-
-        DrawLetterbox();
-
-        /*
-         * Fixed in Omaha: modern HUD + scoreboard must paint above ps.blend fades.
-         * Previously CL_UIR_DrawHudLayer ran before DrawFades, so end-of-match
-         * scoreboard (and in-game HUD) sat under the intermission/damage fade.
-         */
-        if (clc.state != CA_DISCONNECTED) {
-            /*
-             * Added in Omaha: draw retail/PK3 zoom overlays under the modern HUD
-             * layer (same order as legacy CG_Draw2D).
-             */
-            if (cge && cge->CG_DrawZoomOverlay && !CL_UIR_UseLegacyHud()) {
-                cge->CG_DrawZoomOverlay();
-            }
-            CL_UIR_DrawHudLayer();
-        }
-
-        if ((cl_debuggraph->integer || cl_timegraph->integer) && !cls.no_menus) {
-            SCR_DrawDebugGraph();
-        } else if (!cls.no_menus) {
-            if (cge) {
-                UiPerfScope cg2dScope(UIPERF_CG2D);
-                cge->CG_Draw2D();
-            }
-
-            if (m_locationprint) {
-                LocationPrint();
-            } else {
-                CenterPrint();
-            }
-
-            if (!cls.no_menus) {
-                DrawSoundOverlay();
-                DrawNetProfile();
-                DrawSubtitleOverlay();
-            }
-        }
-
-        if ((fps->integer || CL_UIPerf_HudInteger()) && !cls.no_menus) {
-            if (fps->integer) {
-                DrawFPS();
-            }
-            if (CL_UIPerf_HudInteger()) {
-                DrawProf();
-            }
-        }
-        return;
-    }
-
     if (!cls.no_menus) {
         DrawFades();
     }
@@ -784,15 +153,19 @@ void View3D::Draw2D(void)
             cge->CG_Draw2D();
         }
 
-        if (m_locationprint) {
+        // Changed: no prints under the Reloaded weapon and Esc menus (no HUD there); they run down there
+        // as if drawn, so one that came under a menu isn't shown in full when it closes
+        if (UI_Menus_Covering()) {
+            m_printfadetime = Q_max(0.0f, m_printfadetime - cls.frametime);
+        } else if (m_locationprint) {
             LocationPrint();
         } else {
             CenterPrint();
         }
+        // Added: the Competitive HUD's round banner
+        UI_Extras_Draw2D();
 
         if (!cls.no_menus) {
-            DrawSoundOverlay();
-            DrawNetProfile();
             DrawSubtitleOverlay();
         }
     }
@@ -801,7 +174,6 @@ void View3D::Draw2D(void)
 
     if (fps->integer && !cls.no_menus) {
         DrawFPS();
-        DrawProf();
     }
 }
 
@@ -814,9 +186,6 @@ void View3D::CenterPrint(void)
     float       w, h;
 
     if (!m_printfadetime) {
-        if (CL_UIR_UseModernHudPack()) {
-            CL_UIVar_Set("ui_om_hud_centerprint", "");
-        }
         return;
     }
 
@@ -831,37 +200,9 @@ void View3D::CenterPrint(void)
 
     alpha = Q_clamp_float(alpha, 0, 1);
 
-    /* Added in Omaha: modern HUD pack paints centerprint with theme body font. */
-    if (CL_UIR_UseModernHudPack()) {
-        if (!m_print_mat && p && p[0] && alpha > 0.02f) {
-            CL_UIVar_Set("ui_om_hud_centerprint", p);
-        } else {
-            CL_UIVar_Set("ui_om_hud_centerprint", "");
-        }
-        return;
-    }
-
     if (!m_print_mat) {
-        UIRect2D frame;
-        m_font->setColor(UColor(0, 0, 0, alpha));
-
-        frame = getClientFrame();
-
-        m_font->PrintJustified(
-            UIRect2D(frame.pos.x + 1, frame.pos.y + 1, frame.size.width, frame.size.height),
-            m_iFontAlignmentHorizontal,
-            m_iFontAlignmentVertical,
-            p,
-            getVirtualScale()
-        );
-
-        m_font->setColor(UColor(1, 1, 1, alpha));
-
-        frame = getClientFrame();
-
-        m_font->PrintJustified(frame, m_iFontAlignmentHorizontal, m_iFontAlignmentVertical, p, getVirtualScale());
-
-        m_font->setColor(UBlack);
+        // Changed: the Competitive HUD's boxed print
+        UI_Extras_Print(p, alpha, -2, -2);
     } else if ((mat = m_print_mat->GetMaterial())) {
         vec4_t col {alpha, alpha, alpha, alpha};
 
@@ -884,20 +225,13 @@ void View3D::CenterPrint(void)
 
 void View3D::LocationPrint(void)
 {
-    fonthorzjustify_t horiz;
-    fontvertjustify_t vert;
-    int               x, y;
-    const char       *p;
-    float             alpha;
-    UIRect2D          frame;
+    const char *p;
+    float       alpha;
 
     if (!m_printfadetime) {
         m_locationprint = false;
         return;
     }
-
-    horiz = FONT_JUSTHORZ_LEFT;
-    vert  = FONT_JUSTVERT_TOP;
 
     p = Sys_LV_CL_ConvertString(m_printstring);
     if (m_printfadetime > 3250) {
@@ -910,46 +244,9 @@ void View3D::LocationPrint(void)
 
     alpha = Q_clamp_float(alpha, 0, 1);
 
-    x = m_x_coord / 640.f * m_screenframe.size.width;
-    y = (480 - m_font->getHeight(getHighResScale()) - m_y_coord) / 480.f * m_screenframe.size.height;
-
-    if (m_x_coord == -1) {
-        horiz = FONT_JUSTHORZ_CENTER;
-        x     = 0;
-    }
-    if (m_y_coord == -1) {
-        vert = FONT_JUSTVERT_CENTER;
-        y    = 0;
-    }
-
-    m_font->setColor(UColor(0, 0, 0, alpha));
-    frame = getClientFrame();
-
-    m_font->PrintJustified(
-        UIRect2D(frame.pos.x + x + 1, frame.pos.y + y + 1, frame.size.width, frame.size.height),
-        horiz,
-        vert,
-        p,
-        getVirtualScale()
-    );
-
-    m_font->setColor(UColor(1, 1, 1, alpha));
-    frame = getClientFrame();
-
-    m_font->PrintJustified(
-        UIRect2D(frame.pos.x + x, frame.pos.y + y, frame.size.width, frame.size.height),
-        horiz,
-        vert,
-        p,
-        getVirtualScale()
-    );
-
-    m_font->setColor(UBlack);
-    m_printfadetime -= cls.frametime;
-
-    if (m_printfadetime < 0) {
-        m_printfadetime = 0;
-    }
+    // Changed: the Competitive HUD's boxed print
+    UI_Extras_Print(p, alpha, m_x_coord, m_y_coord);
+    m_printfadetime = Q_max(0.0f, m_printfadetime - cls.frametime);
 }
 
 void View3D::DrawLetterbox(void)
@@ -980,9 +277,17 @@ void View3D::DrawLetterbox(void)
 
 void View3D::DrawFades(void)
 {
-    if (cl.snap.ps.blend[3] > 0) {
-        re.SetColor(cl.snap.ps.blend);
-        if (cl.snap.ps.stats[STAT_ADDFADE]) {
+    // Changed in Reloaded
+    //  a followed player watched through their eyes: their red flash too (cg_followeyes.c)
+    const playerState_t *ps = CL_FollowEyesPlayerState();
+
+    if (!ps) {
+        ps = &cl.snap.ps;
+    }
+
+    if (ps->blend[3] > 0) {
+        re.SetColor(ps->blend);
+        if (ps->stats[STAT_ADDFADE]) {
             re.AddBox(0.0, 0.0, m_screenframe.size.width, m_screenframe.size.height);
         } else {
             re.DrawBox(0.0, 0.0, m_screenframe.size.width, m_screenframe.size.height);
@@ -992,50 +297,13 @@ void View3D::DrawFades(void)
 
 void View3D::Draw(void)
 {
-    /* Added in Omaha: isolate world/cgame cost from URC widget timing (ui_profile). */
-    UID_ProfileBegin(UID_PROF_LEGACY_VIEW3D);
     if (clc.state != CA_DISCONNECTED) {
         SCR_DrawScreenField();
     }
 
     set2D();
 
-    re.SavePerformanceCounters();
-
-    // Changed in MoH Arena: only the modern UI can hide the 2D pass under its menu
-    if (MoHArena_ModernUI()) {
-        if (!CL_UIR_IsConnectedOverlayOpen()) {
-            Draw2D();
-        }
-    } else {
-        Draw2D();
-    }
-    UID_ProfileEnd(UID_PROF_LEGACY_VIEW3D);
-}
-
-/*
-====================
-View3D::Display
-Added in Omaha: Phase 1 gate — UIWidget::Display calls set2D before Draw, but View3D
-starts with a 3D pass that clobbers that state. Skip the pre-Draw Set2DWindow.
-====================
-*/
-void View3D::Display(const UIRect2D& drawframe, float parent_alpha)
-{
-	// Added in MoH Arena: the original UI draws this widget the original way
-	if (!MoHArena_ModernUI()) {
-		UIWidget::Display(drawframe, parent_alpha);
-		return;
-	}
-	if (!isEnabled()) {
-		lastShowTime = -1;
-		return;
-	}
-	if (!m_enabledCvar.length() && !IsVisible()) {
-		return;
-	}
-	m_local_alpha = m_alpha * parent_alpha;
-	Draw();
+    Draw2D();
 }
 
 float avWidth = 0.0;
@@ -1058,6 +326,24 @@ void View3D::InitSubtitle(void)
     }
 
     avWidth = totalWidth / 26.0;
+}
+
+// a subtitle's next piece to lay out: a word and the spaces or dashes after it (a character below a space alone), 0 at
+// the end; what UIFont's two-byte word count (gone) gave for the games' one-byte fonts
+static int UI_SubtitleWord(const char *text)
+{
+    const unsigned char *p = (const unsigned char *)text;
+    int                  len;
+
+    if (!p[0]) {
+        return 0;
+    }
+    if (p[0] < ' ') {
+        return 1;
+    }
+    for (len = 1; p[len] >= ' ' && !((p[len - 1] == ' ' || p[len - 1] == '-') && p[len] != ' ' && p[len] != '-'); len++) {
+    }
+    return len;
 }
 
 void View3D::DrawSubtitleOverlay(void)
@@ -1099,14 +385,6 @@ void View3D::DrawSubtitleOverlay(void)
         }
     }
 
-    /*
-     * Fixed in Omaha: modern UI (ui_legacy 0) skips the FAKK facfont subtitle
-     * overlay — same gate as centerprint (legacy HUD / ui_legacy 1 only).
-     */
-    if (!CL_UIR_UseLegacyHud()) {
-        return;
-    }
-
     minX = m_screenframe.size.height - m_font->getHeight(getHighResScale()) * 10;
     maxX = ((m_frame.pos.x + m_frame.size.width) - (m_frame.pos.x + m_frame.size.width) * 0.2f) / getHighResScale()[0];
     line = 0;
@@ -1133,7 +411,7 @@ void View3D::DrawSubtitleOverlay(void)
             buf[0] = 0;
 
             while (*c) {
-                blockcount = m_font->DBCSGetWordBlockCount(c, -1);
+                blockcount = UI_SubtitleWord(c);
                 if (!blockcount) {
                     break;
                 }
@@ -1224,18 +502,9 @@ void View3D::DrawSubtitleOverlay(void)
 void View3D::ClearCenterPrint(void)
 {
     m_printfadetime = 0.0;
-    if (CL_UIR_UseModernHudPack()) {
-        CL_UIVar_Set("ui_om_hud_centerprint", "");
-    }
 }
 
 qboolean View3D::LetterboxActive(void)
 {
     return m_letterbox_active;
 }
-
-CLASS_DECLARATION(UIWidget, ConsoleView, NULL) {
-    {NULL, NULL}
-};
-
-void ConsoleView::Draw(void) {}

@@ -1,6 +1,7 @@
 enable_testing()
 
 include(tests/lz77)
+include(tests/huffman)
 include(tests/serverlist_scheduler)
 include(tests/pm_cmdscale)
 # Added in MoH Arena: the modern UI tests, only built with the modern UI and when asked for.
@@ -9,3 +10,30 @@ if(MOHARENA_MODERN_UI AND MOHARENA_UI_TESTS)
 	include(tests/uir_design)
 	include(tests/uid_bench)
 endif()
+include(tests/crosshair)
+include(tests/scope)
+include(tests/remote_predict)
+include(tests/effects_logic)
+include(tests/mouseturn)
+include(tests/lean)
+include(tests/pm_flags)
+include(tests/spawn_pick)
+include(tests/farplane)
+include(tests/bullet_aa)
+include(tests/bounce_aa)
+include(tests/masks_aa)
+include(tests/crate)
+include(tests/ladder)
+include(tests/stufftext_filter)
+
+add_executable(test_snapshot_store ${SOURCE_DIR}/server/tests/test_snapshot_store.c)
+add_test(NAME test_snapshot_store COMMAND test_snapshot_store)
+
+add_executable(test_snapshot_send ${SOURCE_DIR}/server/tests/test_snapshot_send.c)
+add_test(NAME test_snapshot_send COMMAND test_snapshot_send)
+
+add_executable(test_send_queue ${SOURCE_DIR}/server/tests/test_send_queue.c)
+add_test(NAME test_send_queue COMMAND test_send_queue)
+
+add_executable(test_sector ${SOURCE_DIR}/server/tests/test_sector.c)
+add_test(NAME test_sector COMMAND test_sector)

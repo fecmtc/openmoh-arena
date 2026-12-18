@@ -24,10 +24,15 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "client.h"
 #include "cl_uivars.h"
 #include "../server/server.h"
+#include "cl_lagometer.h"
+#include "cl_effects.h"
+#include "cl_mouseturn.h"
 #include "cl_ui.h"
 #include "cl_moharena.h" // Added in MoH Arena
 #include "cl_moharena_uipolicy.h" // Added in MoH Arena
 #include "cl_uirender.h"
+#include "cl_uicomp.h"
+#include "cl_uimenus.h"
 #include "../corepp/tiki.h"
 #include "../qcommon/cm_terrain.h"
 #include "../qcommon/localization.h"
@@ -66,15 +71,10 @@ cvar_t	*cl_freezeDemo;
 cvar_t	*cl_csAppend;
 
 cvar_t	*cl_shownet;
-cvar_t	*cl_netprofile;
-cvar_t	*cl_netprofileoverlay;
 cvar_t	*cl_showSend;
 cvar_t	*cl_timedemo;
 cvar_t	*cl_timedemoLog;
 cvar_t	*cl_autoRecordDemo;
-cvar_t	*cl_aviFrameRate;
-cvar_t	*cl_aviMotionJpeg;
-cvar_t	*cl_forceavidemo;
 
 cvar_t	*cl_freelook;
 cvar_t	*cl_sensitivity;
@@ -110,12 +110,10 @@ cvar_t	*cl_motdString;
 cvar_t	*cl_allowDownload;
 cvar_t	*cg_gametype;
 cvar_t	*cl_conXOffset;
-cvar_t	*cl_inGameVideo;
 
 cvar_t	*cl_serverStatusResendTime;
 cvar_t	*cl_trn;
-cvar_t	*cl_langamerefreshstatus;
-cvar_t	*cl_radar_icon_size;
+cvar_t	*cl_radar_icon_size; // Added in MoH Arena: back for the stock HUD
 cvar_t	*cl_radar_speak_time;
 cvar_t	*cl_radar_blink_time;
 
@@ -127,7 +125,6 @@ cvar_t	*wombat;
 
 cvar_t	*cl_r_fullscreen;
 
-cvar_t	*cl_consoleKeys;
 cvar_t	*name;
 cvar_t	*cl_rate;
 
@@ -144,6 +141,18 @@ refexport_t	re;
 #ifdef USE_RENDERER_DLOPEN
 static void	*rendererLib = NULL;
 #endif
+static qboolean rendererRetained;
+
+static refStatus_t CL_RefStatus( void ) {
+#ifdef USE_RENDERER_DLOPEN
+	// Older renderers have only GetRefAPI.
+	GetRefStatus_t status = rendererLib ? (GetRefStatus_t)Sys_LoadFunction( rendererLib, "GetRefStatus" ) : NULL;
+
+	return status ? status() : REF_READY;
+#else
+	return GetRefStatus();
+#endif
+}
 
 qboolean camera_reset;
 qboolean camera_active;
@@ -162,7 +171,6 @@ typedef struct serverStatus_s
 } serverStatus_t;
 
 serverStatus_t cl_serverStatusList[MAX_SERVERSTATUSREQUESTS];
-int serverStatusCount;
 
 #if defined __USEA3D && defined __A3D_GEOM
 	void hA3Dg_ExportRenderGeom (refexport_t *incoming_re);
@@ -249,24 +257,6 @@ void CL_AddReliableCommand( const char *cmd, qboolean isDisconnectCmd ) {
 	clc.reliableSequence++;
 	index = clc.reliableSequence & ( MAX_RELIABLE_COMMANDS - 1 );
 	Q_strncpyz( clc.reliableCommands[ index ], cmd, sizeof( clc.reliableCommands[ index ] ) );
-}
-
-/*
-======================
-CL_ChangeReliableCommand
-======================
-*/
-void CL_ChangeReliableCommand( void ) {
-	size_t r, index, l;
-
-	r = clc.reliableSequence - (random() * 5);
-	index = clc.reliableSequence & ( MAX_RELIABLE_COMMANDS - 1 );
-	l = strlen(clc.reliableCommands[ index ]);
-	if ( l >= MAX_STRING_CHARS - 1 ) {
-		l = MAX_STRING_CHARS - 2;
-	}
-	clc.reliableCommands[ index ][ l ] = '\n';
-	clc.reliableCommands[ index ][ l+1 ] = '\0';
 }
 
 /*
@@ -693,6 +683,7 @@ void CL_PlayDemo_f( void ) {
 	Cvar_Set( "sv_killserver", "2" );
 
 	CL_Disconnect();
+	CL_FlushMemory();	// as CL_Connect
 
 	// open the demo file
 	arg = Cmd_Argv(1);
@@ -746,23 +737,10 @@ void CL_PlayDemo_f( void ) {
 
 
 /*
-====================
-CL_StartDemoLoop
-
-Closing the main menu will restart the demo loop
-====================
-*/
-void CL_StartDemoLoop( void ) {
-	// start the demo loop again
-	Cbuf_AddText ("d1\n");
-	Key_SetCatcher( 0 );
-}
-
-/*
 ==================
 CL_NextDemo
 
-Called when a demo or cinematic finishes
+Called when a demo finishes
 If the "nextdemo" cvar is set, that command will be issued
 ==================
 */
@@ -784,40 +762,6 @@ void CL_NextDemo( void ) {
 
 
 //======================================================================
-
-/*
-=====================
-CL_ShutdownAll
-=====================
-*/
-void CL_ShutdownAll(qboolean shutdownRef) {
-
-	// clear sounds
-#if defined(NO_MODERN_DMA) && NO_MODERN_DMA
-	S_DisableSounds();
-#endif
-	// shutdown CGame
-	CL_ShutdownCGame();
-	// shutdown UI
-	CL_ShutdownUI();
-
-	// su44: shutdown TIKI system, because it's dependent on renderer
-	TIKI_FreeAll();
-
-	// Added in MoH Arena
-	//  The module's textures go before the renderer's.
-	MoHArena_RenderShutdown();
-
-	// shutdown the renderer
-	if(shutdownRef)
-		CL_ShutdownRef();
-	else if(re.Shutdown)
-		re.Shutdown(qfalse);		// don't destroy window or context
-
-	cls.uiStarted = qfalse;
-	cls.cgameStarted = qfalse;
-	cls.rendererRegistered = qfalse;
-}
 
 /*
 =================
@@ -872,7 +816,7 @@ void CL_MapLoading( qboolean flush, const char *pszMapName ) {
 			clc.lastPacketSentTime = -9999;
 		}
 		else {
-			// clear nextmap so the cinematic shutdown doesn't execute it
+			// (a new game: the last one's nextmap cleared)
 			Cvar_Set("nextmap", "");
 			CL_Disconnect();
 			Q_strncpyz(clc.servername, "localhost", sizeof(clc.servername));
@@ -930,6 +874,9 @@ void CL_ClearState( void )
 
     // Added in OPM
     CL_CleanupUserInfo();
+
+	// Added: the lagometer starts again with the new state
+	CL_Lagometer_Reset();
 }
 
 /*
@@ -994,7 +941,6 @@ void CL_Disconnect() {
 		clc.demofile = 0;
 	}
 
-	SCR_StopCinematic ();
 	S_ClearSoundBuffer();
 
 	// send a disconnect message to the server
@@ -1027,12 +973,6 @@ void CL_Disconnect() {
 	// not connected to a pure server anymore
 	cl_connectedToPureServer = qfalse;
 
-	// Stop recording any video
-	if( CL_VideoRecording( ) ) {
-		// Finish rendering current frame
-		SCR_UpdateScreen( );
-		CL_CloseAVI( );
-	}
 	CL_UpdateGUID( NULL, 0 );
 }
 
@@ -1116,7 +1056,7 @@ void CL_RequestMotd( void ) {
 	Info_SetValueForKey( info, "renderer", cls.glconfig.renderer_string );
 	Info_SetValueForKey( info, "version", com_version->string );
 
-	CL_NET_OutOfBandPrint( cls.updateServer, "getmotd \"%s\"\n", info );
+	NET_OutOfBandPrint(NS_CLIENT, cls.updateServer, "getmotd \"%s\"\n", info );
 }
 
 /*
@@ -1201,7 +1141,7 @@ void CL_RequestAuthorization( void ) {
 
 	fs = Cvar_Get ("cl_anonymous", "0", CVAR_INIT|CVAR_SYSTEMINFO );
 
-	CL_NET_OutOfBandPrint(cls.authorizeServer, "getKeyAuthorize %i %s", fs->integer, nums );
+	NET_OutOfBandPrint(NS_CLIENT, cls.authorizeServer, "getKeyAuthorize %i %s", fs->integer, nums );
 #endif
 }
 
@@ -1357,11 +1297,10 @@ void CL_Connect( const char *server, netadrtype_t family ) {
 	SV_Frame( 0 );
 
 	CL_Disconnect();
+	// the game's shaders too: the next map would take those that have its own
+	// name and lightmap number, with this map's light
+	CL_FlushMemory();
 	UI_CloseConsole();
-
-	/* MrE: 2000-09-13: now called in CL_DownloadsComplete
-	CL_FlushMemory( );
-	*/
 
 	Q_strncpyz( clc.servername, server, sizeof( clc.servername ) );
 
@@ -1375,6 +1314,9 @@ void CL_Connect( const char *server, netadrtype_t family ) {
 		clc.serverAddress.port = BigShort( PORT_SERVER );
 	}
 	serverString = NET_AdrToStringwPort(clc.serverAddress);
+
+	// Added: the Reloaded connect screen told a connect begins
+	UI_Menus_Connect(server);
 
 	Com_Printf( "%s resolved to %s\n", clc.servername, serverString );
 
@@ -1548,10 +1490,6 @@ void CL_Rcon_f( void ) {
 	}
 
 	NET_SendPacket (NS_CLIENT, strlen(message) + 1, message, to);
-
-	if (cl_netprofile->integer) {
-		NetProfileAddPacket(&cls.netprofile.upstream, strlen(message) + 1, NETPROF_PACKET_MESSAGE);
-	}
 }
 
 /*
@@ -1575,15 +1513,6 @@ void CL_SendPureChecksums( void ) {
 		cMsg[i] += '\n';
 	}
 	CL_AddReliableCommand( cMsg, qfalse );
-}
-
-/*
-=================
-CL_ResetPureClientAtServer
-=================
-*/
-void CL_ResetPureClientAtServer( void ) {
-	CL_AddReliableCommand( va("vdr"), qfalse );
 }
 
 qboolean CL_Allowed_Vid_Restart() {
@@ -1611,6 +1540,12 @@ void CL_Vid_Restart_f( void ) {
 		return;
 	}
 
+	// Even a scripted wait can end before the next screen update.
+	// Give queued captures a complete frame with the old assets and
+	// dimensions. Shutdown will drain the submitted readbacks.
+	if ( CL_RefStatus() == REF_SCREENSHOT_QUEUED ) {
+		SCR_UpdateScreen();
+	}
 	Com_Printf("-------- CL_Vid_Restart_f --------\n");
 	cls.vid_restart = qtrue;
 
@@ -1672,12 +1607,8 @@ void CL_Vid_Restart_f( void ) {
 		CL_StartHunkUsers(qfalse);
 	}
 
-#if !defined(NO_MODERN_DMA) || !NO_MODERN_DMA
     s_bSoundPaused = true;
     S_LoadData(&save);
-#else
-    S_Init();
-#endif
 
 	SV_FinishSvsTimeFixups();
 
@@ -1689,7 +1620,7 @@ void CL_Vid_Restart_f( void ) {
 
     MUSIC_NewSoundtrack(current_soundtrack);
 
-	if (clc.state > CA_CONNECTED && clc.state != CA_CINEMATIC)
+	if (clc.state > CA_CONNECTED)
 	{
 		// send pure checksums
 		CL_SendPureChecksums();
@@ -1709,11 +1640,6 @@ handles will be invalid
 =================
 */
 void CL_Snd_Restart_f( void ) {
-#if defined(NO_MODERN_DMA) && NO_MODERN_DMA
-	S_Shutdown();
-	S_Init();
-    CL_Vid_Restart_f();
-#else
 	qboolean full;
 	soundsystemsavegame_t save;
     char tm_filename[MAX_RES_NAME];
@@ -1754,7 +1680,6 @@ void CL_Snd_Restart_f( void ) {
 	if (full) {
 		CL_Vid_Restart_f();
 	}
-#endif
 }
 
 
@@ -1877,6 +1802,10 @@ game directory.
 =================
 */
 void CL_BeginDownload( const char *localName, const char *remoteName ) {
+	// the names are the server's: only a pk3, and inside the home directory
+	if ( !COM_CompareExtension( localName, ".pk3" ) || FS_CheckDirTraversal( localName ) ) {
+		Com_Error( ERR_DROP, "CL_BeginDownload: Invalid download name %s", localName );
+	}
 
 	Com_DPrintf("***** CL_BeginDownload *****\n"
 				"Localname: %s\n"
@@ -2028,12 +1957,12 @@ void CL_CheckForResend( void ) {
 		if (!com_standalone->integer && clc.serverAddress.type == NA_IP && !Sys_IsLANAddress( clc.serverAddress ) )
 			CL_RequestAuthorization();
 #endif
-		CL_NET_OutOfBandPrint(clc.serverAddress, "getchallenge");
+		NET_OutOfBandPrint(NS_CLIENT, clc.serverAddress, "getchallenge");
 		break;
 	case CA_AUTHORIZING:
 		// resend the cd key authorization
 		gcd_compute_response(cl_cdkey, Cmd_Argv(1), cls.gcdResponse, CDResponseMethod_REAUTH);
-		CL_NET_OutOfBandPrint(clc.serverAddress, "authorizeThis %s", cls.gcdResponse);
+		NET_OutOfBandPrint(NS_CLIENT, clc.serverAddress, "authorizeThis %s", cls.gcdResponse);
 		break;
 	case CA_CHALLENGING:
 /*
@@ -2302,10 +2231,6 @@ void CL_ConnectionlessPacket( netadr_t from, msg_t *msg ) {
 	char	*s;
 	char	*c;
 	const char	*reason;
-	
-	if (cl_netprofile->integer) {
-		NetProfileAddPacket(&cls.netprofile.downstream, msg->cursize, NETPROF_PACKET_MESSAGE);
-	}
 
 	MSG_BeginReadingOOB( msg );
 	MSG_ReadLong( msg );	// skip the -1
@@ -2390,7 +2315,7 @@ void CL_ConnectionlessPacket( netadr_t from, msg_t *msg ) {
 
 	// echo request from server
 	if ( !Q_stricmp(c, "echo") ) {
-		CL_NET_OutOfBandPrint(from, "%s", Cmd_Argv(1) );
+		NET_OutOfBandPrint(NS_CLIENT, from, "%s", Cmd_Argv(1) );
 		return;
 	}
 
@@ -2398,7 +2323,7 @@ void CL_ConnectionlessPacket( netadr_t from, msg_t *msg ) {
 	if ( !Q_stricmp(c, "getKey") ) {
 		clc.state = CA_AUTHORIZING;
 		gcd_compute_response(cl_cdkey, Cmd_Argv(1), cls.gcdResponse, CDResponseMethod_NEWAUTH);
-		CL_NET_OutOfBandPrint(from, "authorizeThis %s", cls.gcdResponse);
+		NET_OutOfBandPrint(NS_CLIENT, from, "authorizeThis %s", cls.gcdResponse);
 		return;
 	}
 
@@ -2525,7 +2450,7 @@ void CL_CheckTimeout( void ) {
 	// check timeout
 	//
 	if ( ( !CL_CheckPaused() || !paused->integer )
-		&& clc.state >= CA_CONNECTED && clc.state != CA_CINEMATIC
+		&& clc.state >= CA_CONNECTED
 	    && cls.realtime - clc.lastPacketTime > cl_timeout->value*1000) {
 		if (++cl.timeoutcount > 5) {	// timeoutcount saves debugger
 			const char* info;
@@ -2633,62 +2558,11 @@ void CL_Frame ( int msec ) {
 		return;
 	}
 
-	if (CL_FinishedIntro()) {
-		if (clc.state == CA_DISCONNECTED) {
-			// Changed in MoH Arena: Omaha's menu start with the modern UI, the original one otherwise
-			if (MoHArena_ModernUI()) {
-				/* Changed in Omaha: SyncAutoMenus opens modern main before UI_MenuActive()
-				 * would be checked — sample intro music first, then sync/activate menu. */
-				// Changed in MoH Arena: also when the automatic sync opened the modern
-				//  main menu before this ran, as it does when the intro ends
-				const qboolean bringingUpMenu =
-					(!UI_MenuActive() || CL_UIR_ModernMainNeedsStart())
-					&& !com_sv_running->integer && !server_loading;
-
-				if (bringingUpMenu) {
-					S_StopAllSounds2(qtrue);
-					S_TriggeredMusic_PlayIntroMusic();
-					if (!CL_UIR_UseLegacyMain()) {
-						CL_UIVar_Set("ui_om_main_panel", "play");
-					}
-				}
-
-				CL_UIR_SyncEligibility();
-
-				if (bringingUpMenu) {
-					if (CL_UIR_UseLegacyMain()) {
-						UI_MenuEscape("main");
-					} else if (CL_UIR_IsEligibleForModernMain()) {
-						CL_UIR_ActivateModernMain();
-					}
-				}
-			} else if (!UI_MenuActive() && !com_sv_running->integer) {
-				// if disconnected, bring up the menu
-				S_StopAllSounds2(qtrue);
-				S_TriggeredMusic_PlayIntroMusic();
-				UI_MenuEscape("main");
-			}
-		} else if (clc.state == CA_CINEMATIC) {
-			// Changed in MoH Arena: only with the modern UI
-			if (MoHArena_ModernUI()) {
-				CL_UIR_DeactivateModernMain();
-			}
-			UI_ForceMenuOff(qtrue);
-		}
-	}
-
-	// if recording an avi, lock to a fixed fps
-	if ( CL_VideoRecording( ) && cl_aviFrameRate->integer && msec) {
-		// save the current screen
-		if ( clc.state == CA_ACTIVE || cl_forceavidemo->integer) {
-			CL_TakeVideoFrame( );
-
-			// fixed time for next frame'
-			msec = (int)ceil( (1000.0f / cl_aviFrameRate->value) * com_timescale->value );
-			if (msec == 0) {
-				msec = 1;
-			}
-		}
+	if (clc.state == CA_DISCONNECTED && !UI_MenuActive() && !com_sv_running->integer) {
+		// if disconnected, bring up the menu
+		S_StopAllSounds2(qtrue);
+		S_TriggeredMusic_PlayIntroMusic();
+		UI_MenuEscape("main");
 	}
 
 	if( cl_autoRecordDemo->integer ) {
@@ -2743,31 +2617,6 @@ void CL_Frame ( int msec ) {
 
 	cls.timeScaled = com_timescale->integer != 1;
 
-	//
-	// Added in 2.0: network profiling
-	//
-	if (cl_netprofile->integer) {
-		if (!cls.netprofile.initialized) {
-			memset(&cls.netprofile, 0, sizeof(cls.netprofile));
-			cls.netprofile.initialized = qtrue;
-		}
-
-		if (cls.netprofile.rate != cl_rate->integer) {
-            cls.netprofile.rate = cl_rate->integer;
-
-            if (cls.netprofile.rate < 1000) {
-				cls.netprofile.rate = 1000;
-            } else if (cls.netprofile.rate > 90000) {
-				cls.netprofile.rate = 90000;
-			}
-		}
-
-		cls.netprofile.downstream.updateTime = Com_Milliseconds();
-		cls.netprofile.upstream.updateTime = cls.netprofile.downstream.updateTime;
-	} else {
-		cls.netprofile.initialized = qfalse;
-	}
-
 	// see if we need to update any userinfo
 	CL_CheckUserinfo();
 
@@ -2783,6 +2632,12 @@ void CL_Frame ( int msec ) {
 
 	// decide on the serverTime to render
 	CL_SetCGameTime();
+
+	// Enhanced Rendering (r_temporal) on while an effect needs it (Omaha's)
+	CL_Effects_Sync(EFFECTS_SYNC_FRAME);
+
+	// the turn distance (m_turn) kept when the Field of View or the mouse's DPI changes
+	CL_MouseTurn_Sync();
 
 	// set the time if we loaded a save
 	if( SV_DoSaveGame() )
@@ -2811,9 +2666,6 @@ void CL_Frame ( int msec ) {
 	// update audio
 	S_Update();
 
-	// advance local effects for next frame
-	SCR_RunCinematic();
-
 #ifdef USE_DISCORD
 	CL_Discord_Frame();
 #endif
@@ -2840,17 +2692,7 @@ static Q_PRINTF_FUNC(2, 3) void QDECL CL_RefPrintf( int print_level, const char 
 	va_end(argptr);
 
 	if (print_level == PRINT_ALL) {
-		/*
-		 * Fixed in Omaha: R_SetupShaders prints during re.BeginRegistration; routing
-		 * that through the legacy console reloads fonts mid-call and can crash on
-		 * vid_restart. Scope is only the BeginRegistration call, not until EndRegistration.
-		 */
-		// Changed in MoH Arena: only with the modern UI
-		if (MoHArena_ModernUI() && CL_IsBeginRegistrationActive()) {
-			Sys_Print(msg);
-		} else {
-			Com_Printf("%s", msg);
-		}
+		Com_Printf("%s", msg);
 	}
 	else if (print_level == PRINT_WARNING || print_level == PRINT_DEVELOPER) {
 		Com_DPrintf("%s", msg);
@@ -2858,21 +2700,6 @@ static Q_PRINTF_FUNC(2, 3) void QDECL CL_RefPrintf( int print_level, const char 
 	else if (print_level == PRINT_DEVELOPER_2 && developer->integer) {
 		Com_DPrintf("%s", msg);
 	}
-}
-
-/*
-============
-CL_RefSetPerformanceCounters
-============
-*/
-void CL_RefSetPerformanceCounters( int total_tris, int total_verts, int total_texels, int world_tris, int world_verts, int character_lights )
-{
-	cls.total_tris = total_tris;
-	cls.total_verts = total_verts;
-	cls.total_texels = total_texels;
-	cls.world_tris = world_tris;
-	cls.world_verts = world_verts;
-	cls.character_lights = character_lights;
 }
 
 /*
@@ -2886,9 +2713,13 @@ void CL_ShutdownRef( void ) {
 
 	if ( re.Shutdown ) {
 		re.Shutdown( qtrue );
+		rendererRetained = CL_RefStatus() == REF_RETAINED ? qtrue : qfalse;
 	}
 
 	Com_Memset( &re, 0, sizeof( re ) );
+	if ( rendererRetained ) {
+		return;
+	}
 
 #ifdef USE_RENDERER_DLOPEN
 	if ( rendererLib ) {
@@ -2926,7 +2757,7 @@ void CL_StartHunkUsers( qboolean rendererOnly ) {
 	}
 
 	if( !cls.cgameStarted ) {
-		if( clc.state >= CA_LOADING && clc.state != CA_CINEMATIC ) {
+		if( clc.state >= CA_LOADING ) {
 			CL_InitCGame();
 		}
 	}
@@ -3103,14 +2934,6 @@ char** CL_RefFS_ListFiles(const char* name, const char* extension, int* numfiles
 
 /*
 ============
-CL_RefCIN_UploadCinematic
-============
-*/
-void CL_RefCIN_UploadCinematic(int handle) {
-}
-
-/*
-============
 CL_RefTIKI_GetNumChannels
 ============
 */
@@ -3172,6 +2995,12 @@ qboolean CL_IsRendererLoaded(void) {
 	return re.Shutdown != NULL;
 }
 
+// Added: the renderer's video frames go nowhere (no demo video export: OpenMoHAA's AVI writer was a stub)
+static void CL_NoVideoFrame( const byte *buffer, int size ) {
+	(void)buffer;
+	(void)size;
+}
+
 /*
 ============
 CL_InitRef
@@ -3185,7 +3014,16 @@ void CL_InitRef( void ) {
 	char			dllName[MAX_OSPATH];
 #endif
 
+	if ( rendererRetained ) {
+		// No renderer to unwind again. A different library would still
+		// share this process and the previous device's callbacks.
+		Sys_Error( "Renderer shutdown incomplete. Restart the game." );
+	}
 	Com_Printf( "----- Initializing Renderer ----\n" );
+
+	// the renderer reads r_temporal once, as it starts: turn it on first if
+	// an effect needs it (Omaha's cl_effects)
+	CL_Effects_Sync(EFFECTS_SYNC_START);
 
 #define RENDERER_ARCH_DLL_EXT DLL_SUFFIX DLL_EXT
 
@@ -3278,7 +3116,6 @@ void CL_InitRef( void ) {
 	ri.CM_TerrainSquareType = CM_TerrainSquareType;
 	ri.CG_ProcessInitCommands = CL_CG_ProcessInitCommands;
 	ri.CG_EndTiki = CL_CG_EndTiki;
-	ri.SetPerformanceCounters = CL_RefSetPerformanceCounters;
 
     ri.DebugLines = &DebugLines;
     ri.numDebugLines = &numDebugLines;
@@ -3300,10 +3137,7 @@ void CL_InitRef( void ) {
     ri.Cvar_SetDescription = Cvar_SetDescription;
     ri.Cvar_VariableIntegerValue = Cvar_VariableIntegerValue;
 
-    ri.CIN_UploadCinematic = CL_RefCIN_UploadCinematic;
-    ri.CIN_PlayCinematic = CIN_PlayCinematic;
-    ri.CIN_RunCinematic = CIN_RunCinematic;
-    ri.CL_WriteAVIVideoFrame = CL_WriteAVIVideoFrame;
+    ri.CL_WriteAVIVideoFrame = CL_NoVideoFrame; // Changed: no demo video export
 
     ri.IN_Init = IN_Init;
     ri.IN_Shutdown = IN_Shutdown;
@@ -3351,6 +3185,7 @@ void CL_InitRef( void ) {
 	}
 
 	re = *ret;
+	CL_Effects_RendererStarted();
 
 	// unpause so the cgame definately gets a snapshot and renders a frame
 	Cvar_Set( "cl_paused", "0" );
@@ -3372,14 +3207,6 @@ qboolean CL_SetVidMode( int mode ) {
 
 	UI_ResolutionChange();
 	return ret;
-}
-
-void CL_SetFullscreen( qboolean fullscreen ) {
-	re.SetFullscreen( fullscreen );
-
-	if( cge ) {
-		cge->CG_GetRendererConfig();
-	}
 }
 
 void CL_VidMode_f( void ) {
@@ -3429,74 +3256,6 @@ void CL_TikiInfoCommand_f( void ) {
 
 //===========================================================================================
 
-
-/*
-===============
-CL_Video_f
-
-video
-video [filename]
-===============
-*/
-void CL_Video_f( void )
-{
-  char  filename[ MAX_OSPATH ];
-  int   i, last;
-
-  if( !clc.demoplaying )
-  {
-    Com_Printf( "The video command can only be used when playing back demos\n" );
-    return;
-  }
-
-  if( Cmd_Argc( ) == 2 )
-  {
-    // explicit filename
-    Com_sprintf( filename, MAX_OSPATH, "videos/%s.avi", Cmd_Argv( 1 ) );
-  }
-  else
-  {
-    // scan for a free filename
-    for( i = 0; i <= 9999; i++ )
-    {
-      int a, b, c, d;
-
-      last = i;
-
-      a = last / 1000;
-      last -= a * 1000;
-      b = last / 100;
-      last -= b * 100;
-      c = last / 10;
-      last -= c * 10;
-      d = last;
-
-      Com_sprintf( filename, MAX_OSPATH, "videos/video%d%d%d%d.avi",
-          a, b, c, d );
-
-      if( !FS_FileExists_HomeData( filename ) )
-        break; // file doesn't exist
-    }
-
-    if( i > 9999 )
-    {
-      Com_Printf( S_COLOR_RED "ERROR: no free file names to create video\n" );
-      return;
-    }
-  }
-
-  CL_OpenAVIForWriting( filename );
-}
-
-/*
-===============
-CL_StopVideo_f
-===============
-*/
-void CL_StopVideo_f( void )
-{
-  CL_CloseAVI( );
-}
 
 /*
 ===============
@@ -3557,6 +3316,9 @@ void CL_Init( void ) {
 
 	start = Sys_Milliseconds();
 
+	// Added: the files compiled in, before the renderer lists its shader scripts
+	UI_CompHud_Files();
+
 	CL_ClearState ();
 	S_StopAllSounds2( qtrue );
 
@@ -3587,8 +3349,6 @@ void CL_Init( void ) {
 	cl_master = Cvar_Get ("cl_master", MASTER_SERVER_NAME, CVAR_ARCHIVE);
 	cl_timeNudge = Cvar_Get ("cl_timeNudge", "0", CVAR_TEMP );
 	cl_shownet = Cvar_Get ("cl_shownet", "0", CVAR_TEMP );
-	cl_netprofile = Cvar_Get("cl_netprofile", "0", CVAR_TEMP);
-	cl_netprofileoverlay = Cvar_Get("cl_netprofileoverlay", "0", CVAR_TEMP);
 	cl_showSend = Cvar_Get ("cl_showSend", "0", CVAR_TEMP );
 	cl_showTimeDelta = Cvar_Get ("cl_showTimeDelta", "0", CVAR_TEMP );
 	cl_freezeDemo = Cvar_Get ("cl_freezeDemo", "0", CVAR_TEMP );
@@ -3600,9 +3360,6 @@ void CL_Init( void ) {
 	cl_timedemo = Cvar_Get ("timedemo", "0", 0);
 	cl_timedemoLog = Cvar_Get ("cl_timedemoLog", "", CVAR_ARCHIVE);
 	cl_autoRecordDemo = Cvar_Get ("cl_autoRecordDemo", "0", CVAR_ARCHIVE);
-	cl_aviFrameRate = Cvar_Get ("cl_aviFrameRate", "25", CVAR_ARCHIVE);
-	cl_aviMotionJpeg = Cvar_Get ("cl_aviMotionJpeg", "1", CVAR_ARCHIVE);
-	cl_forceavidemo = Cvar_Get ("cl_forceavidemo", "0", 0);
 
 	rconAddress = Cvar_Get ("rconAddress", "", 0);
 
@@ -3631,15 +3388,9 @@ void CL_Init( void ) {
 	cl_allowDownload = Cvar_Get ("cl_allowDownload", "0", CVAR_ARCHIVE);
 
 	cl_altbindings = Cvar_Get( "cl_altbindings", "0", CVAR_ARCHIVE );
-	cl_ctrlbindings = Cvar_Get( "cl_altbindings", "0", CVAR_ARCHIVE );
+	cl_ctrlbindings = Cvar_Get( "cl_ctrlbindings", "0", CVAR_ARCHIVE );
 
 	cl_conXOffset = Cvar_Get ("cl_conXOffset", "0", 0);
-#ifdef MACOS_X
-        // In game video is REALLY slow in Mac OS X right now due to driver slowness
-	cl_inGameVideo = Cvar_Get ("r_inGameVideo", "0", CVAR_ARCHIVE);
-#else
-	cl_inGameVideo = Cvar_Get ("r_inGameVideo", "1", CVAR_ARCHIVE);
-#endif
 
 	cl_serverStatusResendTime = Cvar_Get ("cl_serverStatusResendTime", "750", 0);
 
@@ -3647,6 +3398,7 @@ void CL_Init( void ) {
 
 	m_pitch = Cvar_Get ("m_pitch", "0.022", CVAR_ARCHIVE);
 	m_yaw = Cvar_Get ("m_yaw", "0.022", CVAR_ARCHIVE);
+	CL_MouseTurn_Init();
 	m_forward = Cvar_Get ("m_forward", "0.25", CVAR_ARCHIVE);
 	m_side = Cvar_Get ("m_side", "0.25", CVAR_ARCHIVE);
 	// no m_filter: upstream's averaged each frame's mouse movement with the
@@ -3672,7 +3424,7 @@ void CL_Init( void ) {
 
 	cl_motdString = Cvar_Get( "cl_motdString", "", CVAR_ROM );
 
-	cl_langamerefreshstatus = Cvar_Get( "cl_langamerefreshstatus", "Ready", 0 );
+	// Added in MoH Arena: back for the stock HUD (ui_legacy 1)
 	cl_radar_icon_size = Cvar_Get("cl_radar_icon_size", "10", CVAR_ARCHIVE);
 	cl_radar_speak_time = Cvar_Get("cl_radar_speak_time", "3", CVAR_ARCHIVE);
 	cl_radar_blink_time = Cvar_Get("cl_radar_blink_time", "0.333", CVAR_ARCHIVE);
@@ -3695,9 +3447,6 @@ void CL_Init( void ) {
 		Cvar_Set( "m_invert_pitch", "1" );
 	}
 
-	// ~ and `, as keys and characters
-	cl_consoleKeys = Cvar_Get( "cl_consoleKeys", "~ ` 0x7e 0x60", CVAR_ARCHIVE );
-
 	// userinfo
 	name = Cvar_Get ("name", va("UnnamedSoldier#%d", rand() % 100000), CVAR_USERINFO | CVAR_ARCHIVE);
 	cl_rate = Cvar_Get ("rate", "25000", CVAR_USERINFO | CVAR_ARCHIVE );
@@ -3717,7 +3466,6 @@ void CL_Init( void ) {
 	Cmd_AddCommand ("disconnect", CL_Disconnect_f);
 	Cmd_AddCommand ("record", CL_Record_f);
 	Cmd_AddCommand ("demo", CL_PlayDemo_f);
-	Cmd_AddCommand ("cinematic", CL_PlayCinematic_f);
 	Cmd_AddCommand ("stoprecord", CL_StopRecord_f);
 	Cmd_AddCommand ("connect", CL_Connect_f);
 	Cmd_AddCommand ("menuconnect", CL_MenuConnect_f);
@@ -3733,15 +3481,12 @@ void CL_Init( void ) {
 	Cmd_AddCommand ("tiki", CL_TikiInfoCommand_f );
 	Cmd_AddCommand ("vidmode", CL_VidMode_f );
 	Cmd_AddCommand ("saveshot", CL_SaveShot_f );
-	Cmd_AddCommand ("dialog", CL_Dialog_f );
 	Cmd_AddCommand ("aliasdump", Alias_Dump );
 	Cmd_AddCommand ("fastconnect", CL_FastConnect_f );
 	Cmd_AddCommand ("serverstatus", CL_ServerStatus_f );
 	Cmd_AddCommand ("showip", CL_ShowIP_f );
 	Cmd_AddCommand ("fs_openedList", CL_OpenedPK3List_f );
 	Cmd_AddCommand ("fs_referencedList", CL_ReferencedPK3List_f );
-	Cmd_AddCommand ("video", CL_Video_f );
-	Cmd_AddCommand ("stopvideo", CL_StopVideo_f );
 	CL_InitConsoleCommands();
 	CL_InitRef();
 	CL_StartHunkUsers(qfalse);
@@ -3752,11 +3497,7 @@ void CL_Init( void ) {
 
 	Cvar_Set( "cl_running", "1" );
 
-#if defined(NO_MODERN_DMA) && NO_MODERN_DMA
-	S_Init2();
-#else
 	S_Init(qtrue);
-#endif
 
 	CL_GenerateQKey();
 	Cvar_Get( "cl_guid", "", CVAR_USERINFO | CVAR_ROM );
@@ -3779,6 +3520,10 @@ void CL_Init( void ) {
 		//  Apply config tweaks after loading the original config
 		CL_ApplyOriginalConfigTweaks();
 	}
+
+	// Added in Reloaded
+	//  our own actions' keys, given once (Options' Controls)
+	RL_DefaultBinds();
 
 	Com_Printf( "----- Client Initialization Complete ----- %i ms\n", start - end );
 }
@@ -3813,11 +3558,7 @@ void CL_Shutdown(const char* finalmsg, qboolean disconnect, qboolean quit) {
 	if(disconnect)
 		CL_Disconnect();
 
-#if defined(NO_MODERN_DMA) && NO_MODERN_DMA
-	S_Shutdown();
-#else
 	S_Shutdown(qtrue);
-#endif
 	CL_ShutdownRef();
 
 	CL_ShutdownUI();
@@ -3830,7 +3571,6 @@ void CL_Shutdown(const char* finalmsg, qboolean disconnect, qboolean quit) {
 	Cmd_RemoveCommand ("disconnect");
 	Cmd_RemoveCommand ("record");
 	Cmd_RemoveCommand ("demo");
-	Cmd_RemoveCommand ("cinematic");
 	Cmd_RemoveCommand ("stoprecord");
 	Cmd_RemoveCommand ("connect");
 	Cmd_RemoveCommand ("localservers");
@@ -3842,8 +3582,6 @@ void CL_Shutdown(const char* finalmsg, qboolean disconnect, qboolean quit) {
 	Cmd_RemoveCommand ("serverstatus");
 	Cmd_RemoveCommand ("showip");
 	Cmd_RemoveCommand ("model");
-	Cmd_RemoveCommand ("video");
-	Cmd_RemoveCommand ("stopvideo");
 
 	CL_ShutdownInput();
 
@@ -4087,69 +3825,6 @@ serverStatus_t *CL_GetServerStatus( netadr_t from ) {
 
 /*
 ===================
-CL_ServerStatus
-===================
-*/
-int CL_ServerStatus( const char *serverAddress, char *serverStatusString, int maxLen ) {
-	int i;
-	netadr_t	to;
-	serverStatus_t *serverStatus;
-
-	// if no server address then reset all server status requests
-	if ( !serverAddress ) {
-		for (i = 0; i < MAX_SERVERSTATUSREQUESTS; i++) {
-			cl_serverStatusList[i].address.port = 0;
-			cl_serverStatusList[i].retrieved = qtrue;
-		}
-		return qfalse;
-	}
-	// get the address
-	if ( !NET_StringToAdr( serverAddress, &to, NA_UNSPEC) ) {
-		return qfalse;
-	}
-	serverStatus = CL_GetServerStatus( to );
-	// if no server status string then reset the server status request for this address
-	if ( !serverStatusString ) {
-		serverStatus->retrieved = qtrue;
-		return qfalse;
-	}
-
-	// if this server status request has the same address
-	if ( NET_CompareAdr( to, serverStatus->address) ) {
-		// if we received a response for this server status request
-		if (!serverStatus->pending) {
-			Q_strncpyz(serverStatusString, serverStatus->string, maxLen);
-			serverStatus->retrieved = qtrue;
-			serverStatus->startTime = 0;
-			return qtrue;
-		}
-		// resend the request regularly
-		else if ( serverStatus->startTime < Com_Milliseconds() - cl_serverStatusResendTime->integer ) {
-			serverStatus->print = qfalse;
-			serverStatus->pending = qtrue;
-			serverStatus->retrieved = qfalse;
-			serverStatus->time = 0;
-			serverStatus->startTime = Com_Milliseconds();
-			CL_NET_OutOfBandPrint(to, "getstatus" );
-			return qfalse;
-		}
-	}
-	// if retrieved
-	else if ( serverStatus->retrieved ) {
-		serverStatus->address = to;
-		serverStatus->print = qfalse;
-		serverStatus->pending = qtrue;
-		serverStatus->retrieved = qfalse;
-		serverStatus->startTime = Com_Milliseconds();
-		serverStatus->time = 0;
-		CL_NET_OutOfBandPrint(to, "getstatus" );
-		return qfalse;
-	}
-	return qfalse;
-}
-
-/*
-===================
 CL_ServerStatusResponse
 ===================
 */
@@ -4250,7 +3925,6 @@ void CL_LocalServers_f( void ) {
 	netadr_t	to;
 
 	Com_Printf( "Scanning for servers on the local network...\n");
-	Cvar_Set( "cl_langamerefreshstatus", "Scanning for servers on the local network...\n" );
 
 	// reset the list, waiting for response
 	cls.numlocalservers = 0;
@@ -4280,17 +3954,9 @@ void CL_LocalServers_f( void ) {
 			to.type = NA_BROADCAST;
 			NET_SendPacket( NS_CLIENT, strlen( message ), message, to );
 
-			if (cl_netprofile->integer) {
-				NetProfileAddPacket(&cls.netprofile.upstream, strlen( message ), NETPROF_PACKET_MESSAGE);
-			}
-			
 			// Added in OPM (from ioquake3)
 			to.type = NA_MULTICAST6;
 			NET_SendPacket( NS_CLIENT, strlen( message ), message, to );
-
-			if (cl_netprofile->integer) {
-				NetProfileAddPacket(&cls.netprofile.upstream, strlen(message), NETPROF_PACKET_MESSAGE);
-			}
 		}
 	}
 }
@@ -4394,121 +4060,9 @@ void CL_GlobalServers_f( void ) {
 		Q_strcat(command, sizeof(command), Cmd_Argv(i));
 	}
 
-	CL_NET_OutOfBandPrint( to, "%s", command );
+	NET_OutOfBandPrint(NS_CLIENT, to, "%s", command );
 }
 
-
-/*
-==================
-CL_GetPing
-==================
-*/
-void CL_GetPing( int n, char *buf, int buflen, int *pingtime )
-{
-	const char	*str;
-	int		time;
-	int		maxPing;
-
-	if (n < 0 || n >= MAX_PINGREQUESTS || !cl_pinglist[n].adr.port)
-	{
-		// empty or invalid slot
-		buf[0]    = '\0';
-		*pingtime = 0;
-		return;
-	}
-
-	str = NET_AdrToStringwPort( cl_pinglist[n].adr );
-	Q_strncpyz( buf, str, buflen );
-
-	time = cl_pinglist[n].time;
-	if (!time)
-	{
-		// check for timeout
-		time = Sys_Milliseconds() - cl_pinglist[n].start;
-		maxPing = Cvar_VariableIntegerValue( "cl_maxPing" );
-		if( maxPing < 100 ) {
-			maxPing = 100;
-		}
-		if (time < maxPing)
-		{
-			// not timed out yet
-			time = 0;
-		}
-	}
-
-	CL_SetServerInfoByAddress(cl_pinglist[n].adr, cl_pinglist[n].info, cl_pinglist[n].time);
-
-	*pingtime = time;
-}
-
-/*
-==================
-CL_UpdateServerInfo
-==================
-*/
-void CL_UpdateServerInfo( int n )
-{
-	if (!cl_pinglist[n].adr.port)
-	{
-		return;
-	}
-
-	CL_SetServerInfoByAddress(cl_pinglist[n].adr, cl_pinglist[n].info, cl_pinglist[n].time );
-}
-
-/*
-==================
-CL_GetPingInfo
-==================
-*/
-void CL_GetPingInfo( int n, char *buf, int buflen )
-{
-	if (n < 0 || n >= MAX_PINGREQUESTS || !cl_pinglist[n].adr.port)
-	{
-		// empty or invalid slot
-		if (buflen)
-			buf[0] = '\0';
-		return;
-	}
-
-	Q_strncpyz( buf, cl_pinglist[n].info, buflen );
-}
-
-/*
-==================
-CL_ClearPing
-==================
-*/
-void CL_ClearPing( int n )
-{
-	if (n < 0 || n >= MAX_PINGREQUESTS)
-		return;
-
-	cl_pinglist[n].adr.port = 0;
-}
-
-/*
-==================
-CL_GetPingQueueCount
-==================
-*/
-int CL_GetPingQueueCount( void )
-{
-	int		i;
-	int		count;
-	ping_t*	pingptr;
-
-	count   = 0;
-	pingptr = cl_pinglist;
-
-	for (i=0; i<MAX_PINGREQUESTS; i++, pingptr++ ) {
-		if (pingptr->adr.port) {
-			count++;
-		}
-	}
-
-	return (count);
-}
 
 /*
 ==================
@@ -4614,7 +4168,7 @@ void CL_Ping_f( void ) {
 
 	CL_SetServerInfoByAddress(pingptr->adr, NULL, 0);
 		
-	CL_NET_OutOfBandPrint( to, "\x02getinfo xxx" );
+	NET_OutOfBandPrint(NS_CLIENT, to, "\x02getinfo xxx" );
 }
 
 /*
@@ -4623,83 +4177,19 @@ CL_SaveShot_f
 ==================
 */
 void CL_SaveShot_f( void ) {
-	int i;
 	char expanded[ 1024 ];
 
 	if( !cls.rendererRegistered ) {
 		return;
 	}
 
-	memcpy( expanded, "screenshot", 11 );
-
-	for( i = 1; i < Cmd_Argc(); i++ )
-	{
-		strcat( expanded, " " );
-		strcat( expanded, Cmd_Argv( i ) );
-	}
-
-	strcat( expanded, "\n" );
+	Com_sprintf( expanded, sizeof( expanded ), "screenshot %s\n", Cmd_Args() );
 
 	// hide menus
 	cls.no_menus = qtrue;
 	UpdateStereoSide( STEREO_CENTER );
 	Cbuf_ExecuteText( EXEC_NOW, expanded );
 	cls.no_menus = qfalse;
-}
-
-/*
-==================
-CL_Dialog_f
-==================
-*/
-void CL_Dialog_f( void ) {
-	char		title[ 64 ];
-	char		cvar[ 64 ];
-	char		command[ 64 ];
-	char		cancelCommand[ 64 ];
-	char		shader[ 64 ];
-	char		okshader[ 64 ];
-	char		cancelshader[ 64 ];
-	int			width, height;
-
-	if( Cmd_Argc() <= 3 ) {
-		Com_Printf( "usage: dialog title cvar_name command [width] [height]\n" );
-		return;
-	}
-
-	Q_strncpyz( title, Cmd_Argv( 1 ), sizeof( title ) );
-	Q_strncpyz( cvar, Cmd_Argv( 2 ), sizeof( cvar ) );
-	Q_strncpyz( command, Cmd_Argv( 3 ), sizeof( command ) );
-	Q_strncpyz( cancelCommand, Cmd_Argv( 4 ), sizeof( cancelCommand ) );
-
-	if( Cmd_Argc() > 5 ) {
-		width = atoi( Cmd_Argv( 5 ) );
-	} else {
-		width = 300;
-	}
-	if( Cmd_Argc() > 6 ) {
-		height = atoi( Cmd_Argv( 6 ) );
-	} else {
-		height = 200;
-	}
-
-	if( Cmd_Argc() > 7 ) {
-		Q_strncpyz( shader, Cmd_Argv( 7 ), sizeof( shader ) );
-	} else {
-		shader[ 0 ] = 0;
-	}
-	if( Cmd_Argc() > 8 ) {
-		Q_strncpyz( okshader, Cmd_Argv( 8 ), sizeof(okshader) );
-	} else {
-		okshader[ 0 ] = 0;
-	}
-	if( Cmd_Argc() > 9 ) {
-		Q_strncpyz( cancelshader, Cmd_Argv( 9 ), sizeof(cancelshader) );
-	} else {
-		cancelshader[ 0 ] = 0;
-	}
-
-	UI_CreateDialog( title, cvar, command, cancelCommand, width, height, shader, okshader, cancelshader );
 }
 
 /*
@@ -4717,110 +4207,6 @@ void CL_ServerRestarted( void ) {
 	UI_ClearState();
 
 	VectorClear( cl.viewangles );
-}
-
-/*
-==================
-CL_UpdateVisiblePings_f
-==================
-*/
-qboolean CL_UpdateVisiblePings_f(int source) {
-	int			slots, i;
-	char		buff[MAX_STRING_CHARS];
-	int			pingTime;
-	int			max;
-	qboolean status = qfalse;
-
-	if (source < 0 || source > AS_FAVORITES) {
-		return qfalse;
-	}
-
-	cls.pingUpdateSource = source;
-
-	slots = CL_GetPingQueueCount();
-	if (slots < MAX_PINGREQUESTS) {
-		serverInfo_t *server = NULL;
-
-		switch (source) {
-			case AS_LOCAL :
-				server = &cls.localServers[0];
-				max = cls.numlocalservers;
-			break;
-			case AS_GLOBAL :
-				server = &cls.globalServers[0];
-				max = cls.numglobalservers;
-			break;
-			case AS_FAVORITES :
-				server = &cls.favoriteServers[0];
-				max = cls.numfavoriteservers;
-			break;
-			default:
-				return qfalse;
-		}
-		for (i = 0; i < max; i++) {
-			if (server[i].visible) {
-				if (server[i].ping == -1) {
-					int j;
-
-					if (slots >= MAX_PINGREQUESTS) {
-						break;
-					}
-					for (j = 0; j < MAX_PINGREQUESTS; j++) {
-						if (!cl_pinglist[j].adr.port) {
-							continue;
-						}
-						if (NET_CompareAdr( cl_pinglist[j].adr, server[i].adr)) {
-							// already on the list
-							break;
-						}
-					}
-					if (j >= MAX_PINGREQUESTS) {
-						status = qtrue;
-						for (j = 0; j < MAX_PINGREQUESTS; j++) {
-							if (!cl_pinglist[j].adr.port) {
-								break;
-							}
-						}
-						memcpy(&cl_pinglist[j].adr, &server[i].adr, sizeof(netadr_t));
-						cl_pinglist[j].start = Sys_Milliseconds();
-						cl_pinglist[j].time = 0;
-						CL_NET_OutOfBandPrint( cl_pinglist[j].adr, "getinfo xxx" );
-						slots++;
-					}
-				}
-				// if the server has a ping higher than cl_maxPing or
-				// the ping packet got lost
-				else if (server[i].ping == 0) {
-					// if we are updating global servers
-					if (source == AS_GLOBAL) {
-						//
-						if ( cls.numGlobalServerAddresses > 0 ) {
-							// overwrite this server with one from the additional global servers
-							cls.numGlobalServerAddresses--;
-							CL_InitServerInfo(&server[i], &cls.globalServerAddresses[cls.numGlobalServerAddresses]);
-							// NOTE: the server[i].visible flag stays untouched
-						}
-					}
-				}
-			}
-		}
-	} 
-
-	if (slots) {
-		status = qtrue;
-	}
-	for (i = 0; i < MAX_PINGREQUESTS; i++) {
-		if (!cl_pinglist[i].adr.port) {
-			continue;
-		}
-		CL_GetPing( i, buff, MAX_STRING_CHARS, &pingTime );
-		if (pingTime != 0) {
-			CL_ClearPing(i);
-			status = qtrue;
-		}
-	}
-
-	return status;
 }
 
 /*
@@ -4872,7 +4258,7 @@ void CL_ServerStatus_f(void) {
 			return;
 	}
 
-	CL_NET_OutOfBandPrint( *toptr, "getstatus" );
+	NET_OutOfBandPrint(NS_CLIENT, *toptr, "getstatus" );
 
 	serverStatus = CL_GetServerStatus( *toptr );
 	serverStatus->address = *toptr;
@@ -4952,16 +4338,6 @@ qboolean CL_CDKeyValidate( const char *key, const char *checksum ) {
 	}
 
 	return qfalse;
-}
-
-void TIKI_CG_Command_ProcessFile(char* filename, qboolean quiet, dtiki_t* curTiki)
-{
-	if (cge) {
-		cge->CG_Command_ProcessFile(filename, quiet, curTiki);
-		return;
-	}
-
-	Com_Printf("NO CGE \n");
 }
 
 void CL_ApplyOriginalConfigTweaks()

@@ -35,7 +35,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // writes the frames recorded since the last `vkframelog` to
 // <fs_homepath>/main/<file> (default vkframes.txt) and prints a summary;
 // `vkframelog clear` drops them. With r_vkFrameLog 0 nothing is wrapped and
-// the backend only tests vk_frameLog once per frame.
+// only the GPU and submit callbacks test vk_frameLog. With SMP, the
+// backend fields are sampled in command order, independently of the
+// main thread times below. They are not subdivisions of the exports.
 //
 // A frame goes from one BeginFrame to the next. Its time splits into the
 // exports (begin, scene: RenderScene, the front end; 2d: the 2D exports, in
@@ -59,7 +61,7 @@ qboolean	vk_frameLog;
 
 // one frame; times in microseconds
 typedef struct {
-	uint32_t	serial;			// vk.frameSerial of the frame (low bits)
+	uint64_t	serial;			// vk.frameSerial of the completed swap
 	uint32_t	start;			// BeginFrame, since the log started
 	uint32_t	interval;		// to the next BeginFrame
 	uint32_t	presentAt;		// vkQueuePresentKHR, since the log started; 0: no present
@@ -89,7 +91,6 @@ typedef struct {
 static struct {
 	refexport_t		real;
 	refexport_t		exports;
-	cvar_t			*cvar;
 
 	vkFrameRecord_t	*records;
 	int				size;
@@ -100,11 +101,16 @@ static struct {
 	uint64_t		base;			// VK_Microseconds when the log started
 	qboolean		inFrame;		// cur holds a frame begun
 	int				depth;			// wrapped exports being run (see FL_TIME)
-	vkFrameRecord_t	cur;
+	vkFrameRecord_t	*cur;			// main thread, one extra ring slot for the open interval
+	qboolean		marked;			// logged begin queued for this swap
 	uint64_t		curStart;		// VK_Microseconds of cur's BeginFrame
 	uint64_t		lastEndReturn;
 	uint64_t		exportsAtEnd;	// cur's time in the exports at EndFrame's return
-	vkStats_t		stats;			// vk.stats at the last EndFrame
+
+	// Back-end owner only. With SMP the main thread can already be in
+	// the next frame, writing its own fields of a different record.
+	uint64_t		backend;		// last begin seen in command order, one based
+	vkStats_t		stats;			// snapshot at that begin
 	uint64_t		lastPresent;	// vk.lastPresentUs at the last EndFrame
 	qboolean		haveGpuBase;
 	uint64_t		gpuBase;		// first timestamp, in ticks
@@ -122,6 +128,25 @@ static uint64_t FL_Exports( const vkFrameRecord_t *r ) {
 	return (uint64_t)r->begin + r->scene + r->twoD + r->end + r->load;
 }
 
+static vkFrameRecord_t *FL_Record( uint64_t i ) {
+	return &fl.records[i % ( (uint64_t)fl.size + 1 )];
+}
+
+// GPU queries and joined submit jobs refer to completed swaps by serial.
+// Search in back-end order, never the front end's live cursor or count.
+static vkFrameRecord_t *FL_FindRecord( uint64_t serial ) {
+	uint64_t i;
+
+	for ( i = fl.backend; i > 0 && i + 8 > fl.backend; i-- ) {
+		vkFrameRecord_t *r = FL_Record( i - 1 );
+
+		if ( r->serial == serial ) {
+			return r;
+		}
+	}
+	return NULL;
+}
+
 /*
 ===============
 VK_FrameLogGpu
@@ -131,7 +156,7 @@ ticks of the main command buffer's start and end and of the frame's end
 ===============
 */
 void VK_FrameLogGpu( uint64_t serial, uint64_t mainStart, uint64_t mainEnd, uint64_t frameEnd, uint64_t mask, double usPerTick ) {
-	uint64_t i;
+	vkFrameRecord_t *r;
 
 	if ( !fl.records ) {
 		return;
@@ -140,39 +165,15 @@ void VK_FrameLogGpu( uint64_t serial, uint64_t mainStart, uint64_t mainEnd, uint
 		fl.gpuBase = mainStart;
 		fl.haveGpuBase = qtrue;
 	}
-	// the frame is one of the last few stored
-	for ( i = fl.count; i > 0 && i + 4 > fl.count; i-- ) {
-		vkFrameRecord_t *r = &fl.records[( i - 1 ) % fl.size];
-
-		if ( r->serial == (uint32_t)serial ) {
-			r->gpuMain = FL_Clamp( ( ( mainEnd - mainStart ) & mask ) * usPerTick );
-			r->gpuStart = FL_Clamp( ( ( mainStart - fl.gpuBase ) & mask ) * usPerTick );
-			r->gpuEnd = FL_Clamp( ( ( frameEnd - fl.gpuBase ) & mask ) * usPerTick );
-			if ( !r->gpuEnd ) {
-				r->gpuEnd = 1;
-			}
-			return;
+	r = FL_FindRecord( serial );
+	if ( r ) {
+		r->gpuMain = FL_Clamp( ( ( mainEnd - mainStart ) & mask ) * usPerTick );
+		r->gpuStart = FL_Clamp( ( ( mainStart - fl.gpuBase ) & mask ) * usPerTick );
+		r->gpuEnd = FL_Clamp( ( ( frameEnd - fl.gpuBase ) & mask ) * usPerTick );
+		if ( !r->gpuEnd ) {
+			r->gpuEnd = 1;
 		}
 	}
-}
-
-// the record of a frame among the last few: the frame being recorded (its
-// serial is set when its EndFrame returns; with FIFO the submit thread's
-// frame is joined inside it) or one stored
-static vkFrameRecord_t *FL_FindRecord( uint64_t serial ) {
-	uint64_t i;
-
-	if ( fl.inFrame && ( fl.cur.serial == (uint32_t)serial || ( !fl.cur.serial && serial == vk.frameSerial ) ) ) {
-		return &fl.cur;
-	}
-	for ( i = fl.count; i > 0 && i + 8 > fl.count; i-- ) {
-		vkFrameRecord_t *r = &fl.records[( i - 1 ) % fl.size];
-
-		if ( r->serial == (uint32_t)serial ) {
-			return r;
-		}
-	}
-	return NULL;
 }
 
 /*
@@ -187,7 +188,16 @@ its calls
 void VK_FrameLogThread( uint64_t serial, uint64_t presentAt, uint64_t startUs, uint64_t submitUs, uint64_t acquireUs, uint64_t presentUs ) {
 	vkFrameRecord_t *r;
 
-	if ( !fl.records || !( r = FL_FindRecord( serial ) ) ) {
+	if ( !fl.records || !fl.backend ) {
+		return;
+	}
+	r = FL_FindRecord( serial );
+	// FIFO can join this swap inside vk_end_frame, before its serial
+	// has been recorded. A previous swap always takes precedence.
+	if ( !r && serial == vk.frameSerial && !FL_Record( fl.backend - 1 )->serial ) {
+		r = FL_Record( fl.backend - 1 );
+	}
+	if ( !r ) {
 		return;
 	}
 	if ( presentAt > fl.base ) {
@@ -207,37 +217,68 @@ WRAPPED EXPORTS
 ====================================================================
 */
 
+// Only the wrapped SMP exports emit these markers. The normal queue
+// handoff publishes the cleared record. Even a split list keeps the same
+// start snapshot through the swap. Do not read the main thread's two
+// input-wait counters while it can be updating them (vk_input_wait).
+typedef struct {
+	int commandId;
+	uint64_t index;
+} flBeginCommand_t;
+
+const void *RB_FrameLogBegin( const void *data ) {
+	const flBeginCommand_t *cmd = data;
+
+	fl.backend = cmd->index + 1;
+	Com_Memcpy( &fl.stats, &vk.stats, offsetof( vkStats_t, inputWaits ) );
+	Com_Memcpy( &fl.stats.pipelineUs, &vk.stats.pipelineUs, sizeof( vkStats_t ) - offsetof( vkStats_t, pipelineUs ) );
+	fl.lastPresent = vk.lastPresentUs;
+	return cmd + 1;
+}
+
 static void FL_BeginFrame( stereoFrame_t stereoFrame ) {
 	uint64_t t0 = VK_Microseconds();
 
 	// the frame that ends here; registration between frames (map loads)
 	// isn't engine time
 	if ( fl.inFrame ) {
-		uint64_t between = t0 - fl.lastEndReturn, exports = FL_Exports( &fl.cur ) - fl.exportsAtEnd;
+		uint64_t between = t0 - fl.lastEndReturn, exports = FL_Exports( fl.cur ) - fl.exportsAtEnd;
 
-		fl.cur.interval = FL_Clamp( t0 - fl.curStart );
-		fl.cur.engine = FL_Clamp( between > exports ? between - exports : 0 );
+		fl.cur->interval = FL_Clamp( t0 - fl.curStart );
+		fl.cur->engine = FL_Clamp( between > exports ? between - exports : 0 );
 		if ( fl.count >= fl.first && fl.count - fl.first >= (uint64_t)fl.size ) {
 			fl.lost++;
 		}
-		fl.records[fl.count % fl.size] = fl.cur;
 		fl.count++;
 	}
 
-	Com_Memset( &fl.cur, 0, sizeof( fl.cur ) );
+	fl.cur = FL_Record( fl.count );
+	Com_Memset( fl.cur, 0, sizeof( *fl.cur ) );
 	fl.curStart = t0;
-	fl.cur.start = FL_Clamp( t0 - fl.base );
+	fl.cur->start = FL_Clamp( t0 - fl.base );
 	fl.inFrame = qtrue;
 	// what the backend did between frames (a map load: its pipelines,
 	// textures and uploads) is no frame's, like the registration time
-	fl.stats = vk.stats;
+	fl.marked = qfalse;
+	if ( glConfig.smpActive ) {
+		flBeginCommand_t *cmd = tr.registered ? R_GetCommandBuffer( sizeof( *cmd ) ) : NULL;
+
+		if ( cmd ) {
+			cmd->commandId = RC_FRAMELOG_BEGIN;
+			cmd->index = fl.count;
+			fl.marked = qtrue;
+		}
+	} else {
+		fl.backend = fl.count + 1;
+		fl.stats = vk.stats;
+	}
 
 	// not nested in anything; an error that jumped out of an export left
 	// depth behind
 	fl.depth = 1;
 	fl.real.BeginFrame( stereoFrame );
 	fl.depth = 0;
-	fl.cur.begin += FL_Clamp( VK_Microseconds() - t0 );
+	fl.cur->begin += FL_Clamp( VK_Microseconds() - t0 );
 }
 
 // times call into cur.field unless it runs inside another wrapped export:
@@ -249,7 +290,7 @@ static void FL_BeginFrame( stereoFrame_t stereoFrame ) {
 	} else { \
 		uint64_t t0 = VK_Microseconds(); \
 		call; \
-		fl.cur.field += FL_Clamp( VK_Microseconds() - t0 ); \
+		fl.cur->field += FL_Clamp( VK_Microseconds() - t0 ); \
 	} \
 	fl.depth--; \
 }
@@ -260,21 +301,32 @@ static void FL_RenderScene( const refdef_t *fd ) {
 }
 
 static void FL_EndFrame( int *frontEndMsec, int *backEndMsec ) {
-	const vkStats_t *s = &vk.stats, *p = &fl.stats;
 	uint64_t t0 = VK_Microseconds(), t1;
-	vkFrameRecord_t *r = &fl.cur;
+	vkFrameRecord_t *r = fl.cur;
 
 	fl.depth++;
-	fl.real.EndFrame( frontEndMsec, backEndMsec );
+	if ( fl.marked ) {
+		R_EndFrameLogged( frontEndMsec, backEndMsec );
+	} else {
+		fl.real.EndFrame( frontEndMsec, backEndMsec );
+	}
 	fl.depth--;
 	t1 = VK_Microseconds();
 	r->end += FL_Clamp( t1 - t0 );
 	fl.lastEndReturn = t1;
 	fl.exportsAtEnd = FL_Exports( r );
 
-	// what the backend did since the last EndFrame (the serial of the frame
-	// is set as it ends, before the submit thread's times can come)
-	r->serial = (uint32_t)vk.frameSerial;
+	if ( !glConfig.smpActive && fl.inFrame ) {
+		RB_FrameLogEnd();
+	}
+}
+
+// After RB_SwapBuffers on the render thread, or the synchronous EndFrame.
+void RB_FrameLogEnd( void ) {
+	const vkStats_t *s = &vk.stats, *p = &fl.stats;
+	vkFrameRecord_t *r = FL_Record( fl.backend - 1 );
+
+	r->serial = vk.frameSerial;
 	if ( vk.lastPresentUs != fl.lastPresent && vk.lastPresentUs > fl.base ) {
 		r->presentAt = FL_Clamp( vk.lastPresentUs - fl.base );
 	}
@@ -303,7 +355,6 @@ static void FL_EndFrame( int *frontEndMsec, int *backEndMsec ) {
 	r->depthTargets = FL_Clamp16( s->depthTargets - p->depthTargets );
 	r->swapchains = FL_Clamp16( s->swapchains - p->swapchains );
 	r->threadWait = FL_Clamp( s->threadWaitUs - p->threadWaitUs );
-	fl.stats = vk.stats;
 }
 
 // the 2D exports: time added to cur.twoD
@@ -350,6 +401,24 @@ static void FL_DrawString( fontheader_t *font, const char *text, float x, float 
 static void FL_DrawStretchRaw( int x, int y, int w, int h, int cols, int rows, int components, const byte *data ) {
 	FL_2D( fl.real.DrawStretchRaw( x, y, w, h, cols, rows, components, data ) )
 }
+static int FL_Begin2DList( int handle ) {
+	FL_TIME_RETURN( int, twoD, fl.real.Begin2DList( handle ) )
+}
+static void FL_End2DList( void ) {
+	FL_2D( fl.real.End2DList() )
+}
+static void FL_Draw2DList( int handle ) {
+	FL_2D( fl.real.Draw2DList( handle ) )
+}
+static void FL_Free2DList( int handle ) {
+	FL_2D( fl.real.Free2DList( handle ) )
+}
+static void FL_DrawPolygon2D( const float (*points)[4], int count, qhandle_t shader ) {
+	FL_2D( fl.real.DrawPolygon2D( points, count, shader ) )
+}
+static void FL_Radar2DHeight( qhandle_t shader, float z ) {
+	FL_2D( fl.real.Radar2DHeight( shader, z ) )
+}
 
 // the registration exports: time added to cur.load
 #define FL_LOAD( type, call ) FL_TIME_RETURN( type, load, call )
@@ -386,6 +455,18 @@ static void FL_RegisterFont( const char *fontName, int pointSize, fontInfo_t *fo
 }
 static fontheader_t *FL_LoadFont( const char *name ) {
 	FL_LOAD( fontheader_t *, fl.real.LoadFont( name ) )
+}
+static qhandle_t FL_RegisterImage2D( const char *name, byte *rgba, int width, int height ) {
+	FL_LOAD( qhandle_t, fl.real.RegisterImage2D( name, rgba, width, height ) )
+}
+static qhandle_t FL_RegisterTexture2D( const char *name, byte *rgba, int width, int height ) {
+	FL_LOAD( qhandle_t, fl.real.RegisterTexture2D( name, rgba, width, height ) )
+}
+static qhandle_t FL_RegisterMask2D( const char *name, const byte *alpha, int width, int height ) {
+	FL_LOAD( qhandle_t, fl.real.RegisterMask2D( name, alpha, width, height ) )
+}
+static qhandle_t FL_RegisterRadar2D( const char *name, const radar2D_t *radar, float z ) {
+	FL_LOAD( qhandle_t, fl.real.RegisterRadar2D( name, radar, z ) )
 }
 
 /*
@@ -501,10 +582,6 @@ static void FL_Events( const vkFrameRecord_t *r, char *out, int outSize ) {
 	}
 }
 
-static const vkFrameRecord_t *FL_Record( uint64_t i ) {
-	return &fl.records[i % fl.size];
-}
-
 static void FL_Dump( const char *name ) {
 	uint64_t first = fl.first;
 	int n, np, i, k;
@@ -608,8 +685,8 @@ static void FL_Dump( const char *name ) {
 		" skin_uploads skin_bytes thread_wait thread_start thread_submit thread_acquire thread_present\n" );
 	FL_Printf( w, "# (frame: index in this log; start, present_at, gpu_start and gpu_end: since the log started, 0 and gpu_end 0: none;"
 		" engine: EndFrame's return to the next BeginFrame; cgame: the rest of the interval outside the exports;"
-		" thread_wait: the main thread waiting for the submit thread; thread_*: the submit thread's times for the frame,"
-		" from the hand-off to its start and in its calls; submit, acquire, acquire_ahead, present: the main thread's)\n" );
+		" thread_wait: backend waiting for the submit thread; thread_*: the submit thread's times for the frame,"
+		" from the hand-off to its start and in its calls; submit, acquire, acquire_ahead, present: backend excluding submit thread)\n" );
 	for ( i = 0; i < n; i++ ) {
 		const vkFrameRecord_t *r = FL_Record( first + i );
 
@@ -642,6 +719,12 @@ static void FL_Command_f( void ) {
 	const char *arg = ri.Cmd_Argc() > 1 ? ri.Cmd_Argv( 1 ) : "vkframes.txt";
 
 	if ( Q_stricmp( arg, "clear" ) ) {
+		// Only an explicit dump reads both sides of the ring. As in
+		// vkinfo, join outstanding draws and submit callbacks first.
+		if ( glConfig.smpActive ) {
+			R_FrontEndSync();
+			VK_DrainSubmitThread();
+		}
 		FL_Dump( arg );
 	}
 	fl.first = fl.count + 1;
@@ -669,24 +752,24 @@ wrapped ones when r_vkFrameLog is set
 */
 refexport_t *VK_FrameLogExports( refexport_t *real ) {
 	refexport_t *e = &fl.exports;
+	cvar_t *frameLog = ri.Cvar_Get( "r_vkFrameLog", "0", CVAR_LATCH );
 
-	fl.cvar = ri.Cvar_Get( "r_vkFrameLog", "0", CVAR_LATCH );
-	ri.Cvar_SetDescription( fl.cvar, "frames kept by the frame log (1: 131072, 0: off), see vkframelog" );
-	if ( !fl.cvar->integer ) {
+	ri.Cvar_SetDescription( frameLog, "frames kept by the frame log (1: 131072, 0: off), see vkframelog" );
+	if ( !frameLog->integer ) {
 		return real;
 	}
 
 	free( fl.records );
 	Com_Memset( &fl, 0, sizeof( fl ) );
-	fl.cvar = ri.Cvar_Get( "r_vkFrameLog", "0", CVAR_LATCH );
-	fl.size = fl.cvar->integer == 1 ? VK_FRAMELOG_DEFAULT : Q_max( fl.cvar->integer, VK_FRAMELOG_MIN );
-	fl.records = malloc( sizeof( fl.records[0] ) * fl.size );
+	fl.size = frameLog->integer == 1 ? VK_FRAMELOG_DEFAULT : Q_max( frameLog->integer, VK_FRAMELOG_MIN );
+	fl.records = malloc( sizeof( fl.records[0] ) * ( (size_t)fl.size + 1 ) );
 	if ( !fl.records ) {
 		ri.Printf( PRINT_ALL, S_COLOR_YELLOW "WARNING: r_vkFrameLog: out of memory\n" );
 		return real;
 	}
+	fl.cur = fl.records;
+	Com_Memset( fl.cur, 0, sizeof( *fl.cur ) );
 	fl.base = VK_Microseconds();
-	fl.stats = vk.stats;
 	fl.lastPresent = vk.lastPresentUs;
 	fl.lastEndReturn = fl.base;
 	vk_frameLog = qtrue;
@@ -711,6 +794,11 @@ refexport_t *VK_FrameLogExports( refexport_t *real ) {
 	e->DrawLineLoop = FL_DrawLineLoop;
 	e->DrawString = FL_DrawString;
 	e->DrawStretchRaw = FL_DrawStretchRaw;
+	e->Begin2DList = FL_Begin2DList;
+	e->End2DList = FL_End2DList;
+	e->Draw2DList = FL_Draw2DList;
+	e->Free2DList = FL_Free2DList;
+	e->DrawPolygon2D = FL_DrawPolygon2D;
 	e->BeginRegistration = FL_BeginRegistration;
 	e->LoadWorld = FL_LoadWorld;
 	e->EndRegistration = FL_EndRegistration;
@@ -722,6 +810,11 @@ refexport_t *VK_FrameLogExports( refexport_t *real ) {
 	e->RefreshShaderNoMip = FL_RefreshShaderNoMip;
 	e->RegisterFont = FL_RegisterFont;
 	e->LoadFont = FL_LoadFont;
+	e->RegisterImage2D = FL_RegisterImage2D;
+	e->RegisterTexture2D = FL_RegisterTexture2D;
+	e->RegisterMask2D = FL_RegisterMask2D;
+	e->RegisterRadar2D = FL_RegisterRadar2D;
+	e->Radar2DHeight = FL_Radar2DHeight;
 
 	ri.Cmd_AddCommand( "vkframelog", FL_Command_f );
 	ri.Printf( PRINT_ALL, "r_vkFrameLog: recording the last %d frames, see vkframelog\n", fl.size );

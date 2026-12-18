@@ -139,8 +139,8 @@ void CG_ParseServerinfo(void)
     cgs.timelimit  = atoi(Info_ValueForKey(info, "timelimit"));
     cgs.maxclients = atoi(Info_ValueForKey(info, "sv_maxclients"));
 
-    // Added in MoH Arena: the server's first-person spectator switch
-    CG_SpectateFP_ParseServerinfo(info);
+    // Added in MoH Arena: the server's first-person spectator switch (cg_followeyes.c)
+    CG_FollowEyes_ParseServerinfo(info);
 
     version = Info_ValueForKey(info, "version");
     if (strstr(version, "Spearhead")) {
@@ -166,6 +166,14 @@ void CG_ParseServerinfo(void)
     cgi.Cvar_Set("cg_obj_axistext5", Info_ValueForKey(info, "g_obj_axistext5"));
     cgi.Cvar_Set("cg_scoreboardpic", Info_ValueForKey(info, "g_scoreboardpic"));
     cgi.Cvar_Set("cg_scoreboardpicover", Info_ValueForKey(info, "g_scoreboardpicover"));
+    // Added in Reloaded: a server's sv_anyskin 1 lets force models draw a skin
+    // the server doesn't have; a change checks the picks again
+    if (cgs.anySkin != (atoi(Info_ValueForKey(info, "sv_anyskin")) != 0)) {
+        cgs.anySkin                    = !cgs.anySkin;
+        dm_playermodel->modified       = qtrue;
+        dm_playergermanmodel->modified = qtrue;
+    }
+
     mapChecksumStr = Info_ValueForKey(info, "sv_mapChecksum");
     if (mapChecksumStr && mapChecksumStr[0]) {
         cgs.mapChecksum    = atoi(mapChecksumStr);
@@ -198,7 +206,8 @@ void CG_ParseServerinfo(void)
         Com_sprintf(cgs.mapname, sizeof(cgs.mapname), "maps/%s_sml.bsp", map);
     }
 
-    // hide/show huds
+    // Added back in MoH Arena (upstream removed it in 824f9fa7): the stock HUD's time limit, frag limit and score
+    // (ui_legacy 1; the client does nothing with them otherwise)
     if (cgs.gametype) {
         cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_timelimit\n");
         if (cgs.fraglimit) {

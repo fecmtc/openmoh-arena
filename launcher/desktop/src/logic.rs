@@ -1,9 +1,10 @@
 //! The launcher's logic, without UI: the game's config file, the settings the launcher edits, the game's command
-//! line, the crosshair's geometry and the launcher's own settings. launcher/macos's LauncherCore is the same logic
-//! in Swift; `cargo test` checks this one.
+//! line, and the launcher's own settings. launcher/macos's LauncherCore is the same logic in Swift; `cargo test`
+//! checks this one.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub const GAME_COUNT: usize = 3;
@@ -203,7 +204,8 @@ impl CvarEdits {
 
 /// One value on the game's command line. The game joins its arguments into one line, quoting the ones with a space,
 /// and splits that line into commands at each `+` and `;` outside quotes: a value is cleaned of quotes and control
-/// characters, and quoted when it has none of its own (no space) but could be split or cut (`+`, `;`, `//`).
+/// characters, and quoted when it has none of its own (no space) but could be split or cut (`+`, `;`, `//`) or read
+/// as an option (a leading `-`: the game stops reading its arguments at `--uri`).
 pub fn engine_arg(value: &str) -> String {
     let v: String = value
         .chars()
@@ -217,7 +219,8 @@ pub fn engine_arg(value: &str) -> String {
     if v.contains(' ') {
         return v; // the game puts it in quotes itself
     }
-    if v.is_empty() || v.contains('+') || v.contains(';') || v.contains("//") || v.contains("/*") {
+    if v.is_empty() || v.starts_with('-') || v.contains('+') || v.contains(';') || v.contains("//") || v.contains("/*")
+    {
         return format!("\"{v}\"");
     }
     v
@@ -269,7 +272,8 @@ pub fn build_args(launch: &Launch) -> Vec<String> {
 pub fn same_address(a: &str, b: &str) -> bool {
     fn key(s: &str) -> String {
         let k = s.trim().to_lowercase();
-        if k.contains(':') {
+        // a port is a `:` after an IPv6 address's brackets, or any `:` without them
+        if k.rsplit_once(']').map_or(k.as_str(), |(_, after)| after).contains(':') {
             k
         } else {
             k + ":12203" // the game's default port
@@ -278,45 +282,89 @@ pub fn same_address(a: &str, b: &str) -> bool {
     key(a) == key(b)
 }
 
-/// "FFFFFF", "#ffffff" -> 0xFFFFFF; None if it isn't 6 hex digits (the game then draws white)
-pub fn parse_color(text: &str) -> Option<u32> {
-    let hex = text.trim();
-    let hex = hex.strip_prefix('#').unwrap_or(hex);
-    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+/// A join link, `mohreloaded:[//]<server>[/<game>[/<password>]][/]`, Allied Assault's when it names no game: what a
+/// player's click hands the launcher
+#[derive(Debug, PartialEq)]
+pub struct Link {
+    pub server: String,
+    pub game: usize,
+    pub password: String, // empty: the link has none
+}
+
+/// A link's parts, or none for a link that isn't exactly right: anyone can post one, so nothing is repaired or cut.
+/// join.mohreloaded.com's parseLink has the same rules, and tells the player what is wrong.
+pub fn parse_link(text: &str) -> Option<Link> {
+    const SCHEME: &str = "mohreloaded:";
+    let (scheme, rest) = text.split_at_checked(SCHEME.len())?;
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    if !scheme.eq_ignore_ascii_case(SCHEME) || rest.contains(['?', '#']) {
         return None;
     }
-    u32::from_str_radix(hex, 16).ok()
-}
-
-pub fn color_hex(rgb: u32) -> String {
-    format!("{:06X}", rgb & 0xFF_FFFF)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CrossArm {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-/// The crosshair as cg_drawtools.cpp lays it out, in HUD pixels: the four arms around a center square of the
-/// thickness, whose top left corner is (0, 0), and the width (and height) the arms span
-pub fn crosshair_boxes(length: f64, gap: f64, thickness: f64) -> ([CrossArm; 4], i32) {
-    fn pixels(value: f64, maximum: f64) -> i32 {
-        let v = if value.is_nan() || value < 1.0 { 1.0 } else { value.min(maximum) };
-        (v + 0.5) as i32
+    let mut parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() > 1 && parts.last() == Some(&"") {
+        parts.pop();
     }
-    let l = pixels(length, 128.0);
-    let t = pixels(thickness, 16.0);
-    let s = (pixels(gap, 64.0) - t / 2).max(1);
-    let arms = [
-        CrossArm { x: -s - l, y: 0, w: l, h: t },
-        CrossArm { x: t + s, y: 0, w: l, h: t },
-        CrossArm { x: 0, y: -s - l, w: t, h: l },
-        CrossArm { x: 0, y: t + s, w: t, h: l },
-    ];
-    (arms, 2 * (s + l) + t)
+    let (server, game, password) = match parts[..] {
+        [server] => (server, "aa", String::new()),
+        [server, game] => (server, game, String::new()),
+        [server, game, password] => (server, game, link_password(password)?),
+        _ => return None,
+    };
+    let game = ["aa", "sh", "bt"].iter().position(|code| code.eq_ignore_ascii_case(game))?;
+    link_server(server).then(|| Link { server: server.to_string(), game, password })
+}
+
+/// A host name or an IP address, IPv6 in brackets, with a port of 1 to 65535 or none
+fn link_server(server: &str) -> bool {
+    if server.len() > 255 || !server.bytes().all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c)) {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = server.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else { return false };
+        if !host.bytes().all(|c| c.is_ascii_hexdigit() || c == b':' || c == b'.') {
+            return false;
+        }
+        match after.strip_prefix(':') {
+            Some(port) => (host, Some(port)),
+            None if after.is_empty() => (host, None),
+            None => return false,
+        }
+    } else if server.contains(['[', ']']) {
+        return false;
+    } else {
+        server.split_once(':').map_or((server, None), |(host, port)| (host, Some(port)))
+    };
+    // (the characters allowed leave a port no sign)
+    !host.is_empty() && port.is_none_or(|port| port.len() <= 5 && port.parse::<u16>().is_ok_and(|n| n != 0))
+}
+
+/// A link's password, its `%` codes decoded once (`+` stays `+`): 1 to 64 bytes of text without what the game would
+/// split a value at or drop from it
+fn link_password(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let hex = |k: usize| b.get(k).and_then(|&c| (c as char).to_digit(16));
+    let mut bytes = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            bytes.push((hex(i + 1)? * 16 + hex(i + 2)?) as u8);
+            i += 3;
+        } else {
+            bytes.push(b[i]);
+            i += 1;
+        }
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let refused = |c: char| matches!(c, '\\' | ';' | '"') || c.is_ascii_control();
+    ((1..=64).contains(&text.len()) && !text.contains(refused)).then_some(text)
+}
+
+/// The link the launcher was started with: the one argument after the first `--uri`. Every other argument is ignored:
+/// a caller that decodes a link's `%22` splits it into several, and none of them may be read as an option.
+pub fn link_argument(args: impl IntoIterator<Item = OsString>) -> Option<OsString> {
+    let mut args = args.into_iter();
+    args.find(|arg| arg == "--uri")?;
+    args.next()
 }
 
 /// The game's window modes on the Vulkan port, as r_fullscreen and r_noborder pick them
@@ -540,27 +588,51 @@ impl Settings {
         }
     }
 
-    /// Keeps the server in the game's list (added at the end), with the passwords used
-    pub fn remember_server(&mut self, game: usize, address: &str, password: &str, rcon: &str) {
-        let servers = &mut self.slots[game].servers;
-        if let Some(s) = servers.iter_mut().find(|s| same_address(&s.address, address)) {
+    /// Bookmarks the server in the game's list (added at the end), with the passwords used: a server already there
+    /// (or a built-in one) has its passwords kept; a new one only while the list has room (LIST_ROWS), else false
+    pub fn remember_server(&mut self, game: usize, address: &str, password: &str, rcon: &str) -> bool {
+        if let Some(s) = self.slots[game].servers.iter_mut().find(|s| same_address(&s.address, address)) {
             s.address = address.to_string();
             s.password = password.to_string();
             s.rcon = rcon.to_string();
-        } else {
-            servers.push(Server {
-                label: address.to_string(),
-                address: address.to_string(),
-                password: password.to_string(),
-                rcon: rcon.to_string(),
-            });
+            return true;
         }
+        if !self.can_bookmark(game, address) {
+            return false;
+        }
+        self.slots[game].servers.push(Server {
+            label: address.to_string(),
+            address: address.to_string(),
+            password: password.to_string(),
+            rcon: rcon.to_string(),
+        });
+        true
     }
+
+    /// The rows the game's servers take in the list: its built-in ones and the others saved
+    pub fn rows(&self, game: usize) -> usize {
+        BUILTIN_SERVERS.iter().filter(|b| b.0 == game).count()
+            + self.slots[game].servers.iter().filter(|s| !is_builtin(game, &s.address)).count()
+    }
+
+    /// Bookmark can keep the server: it's in the list (its passwords then), built in, or the list has room
+    pub fn can_bookmark(&self, game: usize, address: &str) -> bool {
+        self.slots[game].servers.iter().any(|s| same_address(&s.address, address))
+            || is_builtin(game, address)
+            || self.rows(game) < LIST_ROWS
+    }
+}
+
+/// The rows the server list has, the built-in servers' among them: no more are kept, so it never scrolls
+pub const LIST_ROWS: usize = 4;
+
+fn is_builtin(game: usize, address: &str) -> bool {
+    BUILTIN_SERVERS.iter().any(|b| b.0 == game && same_address(b.2, address))
 }
 
 /// The servers the launcher comes with, first in their game's list (game, name, address): they can't be renamed or
 /// removed
-pub const BUILTIN_SERVERS: [(usize, &str, &str); 1] = [(0, "Forte FFA", "151.80.234.90:12203")];
+pub const BUILTIN_SERVERS: [(usize, &str, &str); 1] = [(0, "MoH Reloaded FFA", "151.80.234.90:12203")];
 
 /// A server as the list shows it
 #[derive(Clone, Debug, PartialEq)]
@@ -572,8 +644,9 @@ pub struct Listed {
     pub builtin: bool,
 }
 
-/// The game's list: its built-in servers, then the ones the player joined (a built-in one's entry, which keeps the
-/// passwords used, isn't listed twice)
+/// The game's list: its built-in servers, then the ones the player bookmarked (a built-in one's entry, which keeps
+/// the passwords used, isn't listed twice); the first LIST_ROWS (a list saved with more before they were capped shows
+/// its first ones, and removing one brings the next into view)
 pub fn listed_servers(settings: &Settings, game: usize) -> Vec<Listed> {
     let saved = &settings.slots[game].servers;
     let mut list = Vec::new();
@@ -584,10 +657,11 @@ pub fn listed_servers(settings: &Settings, game: usize) -> Vec<Listed> {
         list.push(Listed { server, saved: k, builtin: true });
     }
     for (k, s) in saved.iter().enumerate() {
-        if !BUILTIN_SERVERS.iter().any(|b| b.0 == game && same_address(b.2, &s.address)) {
+        if !is_builtin(game, &s.address) {
             list.push(Listed { server: s.clone(), saved: Some(k), builtin: false });
         }
     }
+    list.truncate(LIST_ROWS);
     list
 }
 
@@ -686,6 +760,9 @@ mod tests {
         assert_eq!(engine_arg(""), "\"\"");
         assert_eq!(engine_arg("tab\there"), "tab here");
         assert_eq!(engine_arg("\u{00FC}n\u{00EF}"), "\u{00FC}n\u{00EF}");
+        assert_eq!(engine_arg("--uri"), "\"--uri\"");
+        assert_eq!(engine_arg("-1"), "\"-1\"");
+        assert_eq!(engine_arg("a-b"), "a-b");
 
         let launch = Launch {
             homepath: String::new(),
@@ -713,18 +790,8 @@ mod tests {
     fn misc() {
         assert!(same_address("Host.Example", "host.example:12203"));
         assert!(!same_address("host:12204", "host"));
-        assert_eq!(parse_color("#00ff7F"), Some(0x00FF7F));
-        assert_eq!(parse_color("12345"), None);
-        assert_eq!(parse_color("GGGGGG"), None);
-        assert_eq!(color_hex(0x0A0B0C), "0A0B0C");
-
-        let (arms, extent) = crosshair_boxes(4.0, 3.0, 1.0);
-        assert_eq!(arms[0], CrossArm { x: -7, y: 0, w: 4, h: 1 });
-        assert_eq!((arms[1].x, arms[3].y, arms[2].y, extent), (4, 4, -7, 15));
-        let (arms, extent) = crosshair_boxes(5.0, 3.0, 2.0);
-        assert_eq!((arms[1].x, arms[0].x, extent), (4, -7, 16));
-        let (arms, _) = crosshair_boxes(0.0, 1000.0, 99.0);
-        assert_eq!((arms[1].w, arms[0].h, arms[1].x), (1, 16, 16 + 56));
+        assert!(same_address("[2001:db8::1]", "[2001:DB8::1]:12203"));
+        assert!(!same_address("[2001:db8::1]", "[2001:db8::1]:12204"));
 
         assert_eq!(mode_from_cvars("1", "1"), MODE_FULLSCREEN);
         assert_eq!(mode_from_cvars("0", "1"), MODE_BORDERLESS);
@@ -801,6 +868,78 @@ mod tests {
         assert_eq!(aspect_ratio(1000, 1000), "1:1");
     }
 
+    /// join.mohreloaded.com's and the macOS launcher's parsers pass the same rows
+    #[test]
+    fn parses_links() {
+        let long = |n: usize| format!("mohreloaded://host/aa/{}", "a".repeat(n));
+        let valid = [
+            ("mohreloaded://ffa.mohreloaded.com", 0, "ffa.mohreloaded.com", ""),
+            ("mohreloaded://ffa.mohreloaded.com/", 0, "ffa.mohreloaded.com", ""),
+            ("mohreloaded:ffa.mohreloaded.com", 0, "ffa.mohreloaded.com", ""),
+            ("mohreloaded://ffa.mohreloaded.com/aa", 0, "ffa.mohreloaded.com", ""),
+            ("mohreloaded://ffa.mohreloaded.com/aa/", 0, "ffa.mohreloaded.com", ""),
+            ("MOHRELOADED://151.80.234.90:12203/SH", 1, "151.80.234.90:12203", ""),
+            ("mohreloaded://151.80.234.90:12204/sh/k3Xp9q", 1, "151.80.234.90:12204", "k3Xp9q"),
+            ("mohreloaded://151.80.234.90:12204/sh/k3Xp9q/", 1, "151.80.234.90:12204", "k3Xp9q"),
+            ("mohreloaded://host/bt/p%40ss%2Fw0rd", 2, "host", "p@ss/w0rd"),
+            ("mohreloaded://host/aa/a+b%20c", 0, "host", "a+b c"),
+            ("mohreloaded://host/sh/%3Fa%23b", 1, "host", "?a#b"),
+            ("mohreloaded://host/aa/%C3%BC", 0, "host", "\u{00FC}"),
+            ("mohreloaded://host/aa/--uri", 0, "host", "--uri"),
+            (&long(64), 0, "host", &"a".repeat(64)),
+            ("mohreloaded://[2001:db8::1]:12203/aa", 0, "[2001:db8::1]:12203", ""),
+            ("mohreloaded://[2001:db8::1]/aa", 0, "[2001:db8::1]", ""),
+        ];
+        for (link, game, server, password) in valid {
+            let want = Link { server: server.into(), game, password: password.into() };
+            assert_eq!(parse_link(link), Some(want), "{link}");
+        }
+        let invalid = [
+            "mohreloaded://",
+            "mohreloaded://host//",
+            "mohreloaded://host//pw",
+            "mohreloaded://host/xx",
+            "mohreloaded://host/sh//",
+            "mohreloaded://host/sh/pw/extra",
+            "mohreloaded:///aa",
+            "mohreloaded://:12203/aa",
+            "mohreloaded://ho st/aa",
+            "mohreloaded://host;quit/aa",
+            "mohreloaded://host%3Bquit/aa",
+            "mohreloaded://2001:db8::1/aa",
+            "mohreloaded://[2001:db8::1/aa",
+            "mohreloaded://host:99999/aa",
+            "mohreloaded://host:0/aa",
+            "mohreloaded://host:/aa",
+            "mohreloaded://host:12203:1/aa",
+            "mohreloaded://host/sh/pw?utm_source=discord",
+            "mohreloaded://host/sh/pw#x",
+            "mohreloaded://host/aa/pw%3Bquit",
+            "mohreloaded://host/aa/x%22%20+exec%20y",
+            "mohreloaded://host/aa/pw%5C",
+            "mohreloaded://host/aa/pw%0A",
+            "mohreloaded://host/aa/pw%zz",
+            "mohreloaded://host/aa/pw%2",
+            "mohreloaded://host/aa/%FF",
+            &long(65),
+            &format!("mohreloaded://{}/aa", "a".repeat(256)),
+            "http://host/aa",
+            "mohrel://host/aa",
+            "mohreloadedx://host/aa",
+            "",
+        ];
+        for link in invalid {
+            assert_eq!(parse_link(link), None, "{link}");
+        }
+
+        let link = |args: &[&str]| link_argument(args.iter().map(OsString::from));
+        let found = Some(OsString::from("mohreloaded://h/aa"));
+        assert_eq!(link(&["mohlauncher", "--uri", "mohreloaded://h/aa", "--evil"]), found);
+        assert_eq!(link(&["mohlauncher", "--evil", "--uri", "mohreloaded://h/aa"]), found);
+        assert_eq!(link(&["mohlauncher", "--uri"]), None);
+        assert_eq!(link(&["mohlauncher"]), None);
+    }
+
     #[test]
     fn finds_configs() {
         let root = std::env::temp_dir().join(format!("mohl-core-test-{}", std::process::id()));
@@ -856,7 +995,7 @@ mod tests {
         let list = listed_servers(&s, 0);
         assert_eq!(list.len(), 2);
         assert!(list[0].builtin && list[0].saved.is_none());
-        assert_eq!((list[0].server.label.as_str(), list[0].server.address.as_str()), ("Forte FFA", "151.80.234.90:12203"));
+        assert_eq!((list[0].server.label.as_str(), list[0].server.address.as_str()), ("MoH Reloaded FFA", "151.80.234.90:12203"));
         assert_eq!((list[1].server.address.as_str(), list[1].saved), ("a:1", Some(0)));
         // joined with a password: listed once, with it
         s.remember_server(0, "151.80.234.90:12203", "pw", "");
@@ -865,6 +1004,34 @@ mod tests {
         assert_eq!((list[0].saved, list[0].server.password.as_str()), (Some(1), "pw"));
         // the other games don't have it
         assert!(listed_servers(&s, 1).is_empty());
+
+        // four rows at most, MoH Reloaded FFA's among them: a new server isn't kept when they're full, one already there
+        // and the built-in one still keep their passwords
+        assert!(s.remember_server(0, "host", "pw", ""));
+        assert_eq!(s.rows(0), 3);
+        assert!(s.remember_server(0, "third:12203", "", ""));
+        assert_eq!(s.rows(0), LIST_ROWS);
+        assert!(!s.can_bookmark(0, "fourth"));
+        assert!(!s.remember_server(0, "fourth", "", ""));
+        assert_eq!(s.slots[0].servers.len(), 4); // a:1, the built-in one's passwords, host, third
+        assert!(s.can_bookmark(0, "host"));
+        assert!(s.remember_server(0, "host", "pw3", ""));
+        assert!(s.remember_server(0, "151.80.234.90", "y", ""));
+        let passwords: Vec<String> = listed_servers(&s, 0).into_iter().map(|l| l.server.password).collect();
+        assert_eq!(passwords, ["y", "", "pw3", ""]);
+        // Spearhead has no built-in server: four of the player's
+        for k in 1..=5 {
+            assert_eq!(s.remember_server(1, &format!("sh{k}"), "", ""), k <= 4);
+        }
+        assert_eq!(listed_servers(&s, 1).len(), 4);
+        // a list saved with more shows its first four; removing one brings the next into view
+        s.slots[2].servers =
+            (1..=6).map(|k| Server { label: format!("bt{k}"), address: format!("bt{k}"), ..Default::default() }).collect();
+        let labels = |s: &Settings| -> Vec<String> { listed_servers(s, 2).into_iter().map(|l| l.server.label).collect() };
+        assert_eq!(labels(&s), ["bt1", "bt2", "bt3", "bt4"]);
+        assert!(!s.can_bookmark(2, "bt7"));
+        s.slots[2].servers.remove(0);
+        assert_eq!(labels(&s), ["bt2", "bt3", "bt4", "bt5"]);
     }
 
     #[test]

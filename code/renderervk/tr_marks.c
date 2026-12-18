@@ -183,6 +183,16 @@ void R_BoxSurfaces_r(mnode_t *node, vec3_t mins, vec3_t maxs, surfaceType_t **li
 		}
 		mark++;
 	}
+
+	// and the terrain patches, as stock (MOHAA.exe 1.11 0x4c07c0)
+	for (c = 0; c < node->numTerraPatches && *listlength < listsize; c++) {
+		cTerraPatchUnpacked_t *patch = tr.world->visTerraPatches[node->firstTerraPatch + c];
+
+		if (!(patch->shader->surfaceFlags & (SURF_NOIMPACT | SURF_NOMARKS)) && patch->viewCount != tr.viewCount) {
+			patch->viewCount = tr.viewCount;
+			list[(*listlength)++] = &patch->drawinfo.surfaceType;
+		}
+	}
 }
 
 /*
@@ -285,7 +295,7 @@ void R_AddMarkFragmentsToTerrain(
 		iFirstFragment = *returnedFragments;
 
 		for (j = 0; j < 8; j++) {
-			if (DotProduct(v[i], normals[i]) - dists[i] > 0.f) {
+			if (DotProduct(v[j], normals[i]) - dists[i] > 0.f) {
 				break;
 			}
 		}
@@ -298,7 +308,6 @@ void R_AddMarkFragmentsToTerrain(
 		}
 	}
 
-	pubHeight = pTerPatch->heightmap;
 	iFirstFragment = *returnedFragments;
 
 	for (i = 0; i < 8; i++) {
@@ -307,6 +316,9 @@ void R_AddMarkFragmentsToTerrain(
 			if (!iType) {
 				continue;
 			}
+
+			// the square's corner heights: the heightmap is by rows of y (cm_terrain.c)
+			pubHeight = pTerPatch->heightmap + j * 9 + i;
 
 			v[0][0] = (i << 6) + pTerPatch->x0;
 			v[0][1] = (j << 6) + pTerPatch->y0;
@@ -622,7 +634,7 @@ int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projectio
     frontpush = radius;
     if (radius >= 32.f) frontpush = 32.f;
     backpush = radius;
-	if (radius >= 20.f) backpush = radius;
+	if (radius >= 20.f) backpush = 20.f;
 
 	if (numPoints > MAX_VERTS_ON_POLY) numPoints = MAX_VERTS_ON_POLY;
 	// create the bounding planes for the to be projected polygon

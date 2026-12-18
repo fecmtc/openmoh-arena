@@ -101,6 +101,7 @@ static struct {
 	SDL_Condition	*wake;			// the thread waits for a job or quit
 	SDL_Condition	*done;			// the main thread waits for a job to be done
 	qboolean		quit;
+	VkResult		failure;		// first failed job: do not submit dependent work
 	qboolean		stopping;		// vk_shutdown: errors of the last jobs are not raised again
 
 	vkSubmitJob_t	jobs[VK_MAX_FRAMES];	// by frame slot
@@ -145,7 +146,9 @@ static VkResult VK_ThreadSubmit( vkSubmitJob_t *job, uint32_t count, const VkSub
 	result = qvkQueueSubmit( vk.queue, count, submits, fence );
 	SDL_UnlockMutex( vk_submit.queueLock );
 	job->submitUs += VK_Microseconds() - start;
-	job->submits++;
+	if ( result == VK_SUCCESS ) {
+		job->submits++;
+	}
 	return result;
 }
 
@@ -254,7 +257,7 @@ static VkResult VK_ThreadPresent( vkSubmitJob_t *job, uint32_t imageIndex ) {
 	if ( vk.presentFences ) {
 		result = VK_TryPreparePresentFence();
 		if ( vk.numRetiredSwapchains ) {
-			VK_DestroyRetiredSwapchains( qfalse );
+			VK_DestroyRetiredSwapchains();
 		}
 	}
 	// vsync: until it is shown, before the next image is acquired and the
@@ -284,7 +287,6 @@ static VkResult VK_ThreadCopyAndPresent( vkSubmitJob_t *job, vkFrame_t *frame ) 
 	VkPipelineStageFlags waitStage = VK_PresentCopyStage();
 	VkSubmitInfo submits[2];
 	vkAoSubmitChain_t aoChain;
-	VkSemaphore acquired;
 	uint32_t imageIndex;
 	int semaphore;
 	qboolean ahead;
@@ -312,14 +314,17 @@ static VkResult VK_ThreadCopyAndPresent( vkSubmitJob_t *job, vkFrame_t *frame ) 
 		}
 	}
 
+	// The job owns the acquire until its wait reaches the queue, including
+	// if recording the copy fails before the submit.
+	job->image = (int)imageIndex;
+	job->acquired = vk.acquireSemaphores[semaphore];
 	result = VK_RecordPresentCopy( frame, frame->presentCmd, vk.swapchainImages[imageIndex] );
 	if ( result != VK_SUCCESS ) {
 		return result;
 	}
-	acquired = vk.acquireSemaphores[semaphore];
 	submits[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submits[1].waitSemaphoreCount = 1;
-	submits[1].pWaitSemaphores = &acquired;
+	submits[1].pWaitSemaphores = &job->acquired;
 	submits[1].pWaitDstStageMask = &waitStage;
 	submits[1].commandBufferCount = 1;
 	submits[1].pCommandBuffers = &frame->presentCmd;
@@ -417,9 +422,15 @@ static int SDLCALL VK_SubmitThreadMain( void *data ) {
 		slot = vk_submit.order[vk_submit.taken % VK_MAX_FRAMES];
 		SDL_UnlockMutex( vk_submit.lock );
 
-		VK_RunSubmitJob( &vk_submit.jobs[slot], slot );
+		if ( vk_submit.failure == VK_SUCCESS ) {
+			VK_RunSubmitJob( &vk_submit.jobs[slot], slot );
+		} else {
+			vk_submit.jobs[slot].startUs = vk_submit.jobs[slot].handoffUs;
+			vk_submit.jobs[slot].result = vk_submit.failure;
+		}
 
 		SDL_LockMutex( vk_submit.lock );
+		vk_submit.failure = vk_submit.jobs[slot].result;
 		vk_submit.taken++;
 		vk_submit.finished[slot] = qtrue;
 		// every waiter: with r_smp the render thread and the main thread can
@@ -462,13 +473,15 @@ static void VK_PrintThreadMessages( void ) {
 	char *text;
 	int i, length, lost;
 
-	if ( !vk_submit.messagesLength && !vk_submit.messagesLost ) {
+	if ( !vk.debugMessenger ) {
 		return;
 	}
 	SDL_LockMutex( vk_submit.messageLock );
 	length = vk_submit.messagesLength;
 	lost = vk_submit.messagesLost;
-	text = length ? ri.Malloc( length ) : NULL;
+	// VK_Alloc, not ri.Malloc: r_smp calls this on the render thread, and
+	// the engine's allocator is the main thread's
+	text = length ? VK_Alloc( length ) : NULL;
 	if ( text ) {
 		Com_Memcpy( text, vk_submit.messages, length );
 	}
@@ -483,7 +496,7 @@ static void VK_PrintThreadMessages( void ) {
 		ri.Printf( PRINT_ALL, S_COLOR_YELLOW "Vulkan validation: %d more messages on the submit thread\n", lost );
 	}
 	if ( text ) {
-		ri.Free( text );
+		VK_Free( text );
 	}
 }
 
@@ -521,9 +534,35 @@ static void VK_TakeSubmitJob( int slot ) {
 		VK_FrameLogThread( job->serial, job->presentAt, job->startUs - job->handoffUs, job->submitUs, job->acquireUs, job->presentUs );
 	}
 
+	// A rejected job consumed neither its acquire nor its promise to
+	// signal the compute queue. Return both for teardown. A later present
+	// failure, in contrast, leaves a successful submit in flight.
+	if ( job->result < 0 && !job->submits && !job->presentOnly ) {
+		if ( job->aoSignalValue > vkt.aoGfxSignalPending ) {
+			vkt.aoGfxSignalPending = job->aoSignalValue;
+		}
+		if ( job->image >= 0 ) {
+			// A flush can have consumed the semaphore already. The job
+			// still owned the image, and never got as far as presenting it.
+			vk.heldImage = qtrue;
+			vk.heldIndex = job->image;
+			vk.acquireWaitPending = job->acquired != VK_NULL_HANDLE;
+			if ( job->acquired ) {
+				for ( int i = 0; i < VK_ACQUIRE_SEMAPHORES; i++ ) {
+					if ( job->acquired == vk.acquireSemaphores[i] ) {
+						vk.heldSemaphore = i;
+						break;
+					}
+				}
+			}
+		}
+	}
 	VK_PrintThreadMessages();
 	if ( !vk_submit.stopping ) {
 		VK_Check( job->result, "the submit thread" );
+	} else if ( job->result == VK_ERROR_DEVICE_LOST || !vk_failed() ) {
+		// Do not discard loss while joining the final jobs at shutdown.
+		vk.failure = job->result;
 	}
 }
 
@@ -590,6 +629,22 @@ void VK_DrainSubmitThread( void ) {
 	}
 }
 
+// Called before waking the render thread. It owns pending[] and cannot
+// reuse this slot until the next handoff. A whole-frame job may still be
+// inside (or about to enter) vkQueueSubmit with this fence. In that case
+// skip the optional early wait. Normal slot reuse still joins and waits.
+qboolean VK_InputFenceReady( int slot ) {
+	qboolean ready;
+
+	if ( !vk_submit.pending[slot] || vk_submit.jobs[slot].presentOnly ) {
+		return qtrue;
+	}
+	SDL_LockMutex( vk_submit.lock );
+	ready = vk_submit.finished[slot] && vk_submit.jobs[slot].result == VK_SUCCESS;
+	SDL_UnlockMutex( vk_submit.lock );
+	return ready;
+}
+
 /*
 ===============
 VK_TakeSubmitThreadImage
@@ -606,7 +661,10 @@ qboolean VK_TakeSubmitThreadImage( uint32_t *index, int *semaphore ) {
 		return qfalse;
 	}
 	SDL_LockMutex( vk_submit.lock );
-	ahead = vk_submit.ahead;
+	// An older queued offscreen frame has first claim. Taking its image
+	// here would force a second acquire for that frame and advance the
+	// semaphore ring before the corresponding frame slot has retired.
+	ahead = vk_submit.ahead && vk_submit.taken == vk_submit.queued && vk_submit.failure == VK_SUCCESS;
 	if ( ahead ) {
 		*index = vk_submit.aheadIndex;
 		*semaphore = vk_submit.aheadSemaphore;
@@ -633,6 +691,7 @@ void VK_ReclaimSubmitThreadImage( void ) {
 		VK_Check( VK_ERROR_UNKNOWN, "two images held" );
 	}
 	vk.heldImage = qtrue;
+	vk.acquireWaitPending = qtrue;
 	vk.heldIndex = vk_submit.aheadIndex;
 	vk.heldSemaphore = vk_submit.aheadSemaphore;
 	vk_submit.ahead = qfalse;

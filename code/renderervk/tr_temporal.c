@@ -87,6 +87,9 @@ static struct {
 	unsigned			frameSerial;
 	qboolean			history;
 	float				prevProjection[16], prevView[16], cameraDelta[16];
+	// the projection of the depth hack's draws (the first-person weapon's
+	// own, or the view's), this frame's and the last one's
+	float				vmProjection[16], prevVmProjection[16];
 
 	// per entity of the scene: its last frame and this frame's slot (or NULL)
 	rbTemporalEntity_t	*prev[MAX_REFENTITIES];
@@ -203,15 +206,22 @@ static void R_TemporalPrimary( unsigned serial ) {
 	vec3_t delta;
 	float cut, dt;
 	int i, prevTable;
+	qboolean timeCut;
 
 	cut = r_temporalCutDist->value;
+	// Omaha's (d243cc60): time going back (Omaha's demo seeking in place) is
+	// a cut too, wherever the camera ends up; a guard here, where the
+	// scene's time never goes back within a map
+	timeCut = rbt.cameraSerial && backEnd.refdef.time < rbt.time;
 
 	// the camera
 	VectorSubtract( backEnd.viewParms.ori.origin, rbt.origin, delta );
 	rbt.history = rbt.cameraSerial && rbt.cameraSerial == serial - 1 && VectorLength( delta ) <= cut
-		&& fabs( backEnd.refdef.fov_x - rbt.fovX ) < 0.01f && fabs( backEnd.refdef.fov_y - rbt.fovY ) < 0.01f;
+		&& fabs( backEnd.refdef.fov_x - rbt.fovX ) < 0.01f && fabs( backEnd.refdef.fov_y - rbt.fovY ) < 0.01f
+		&& !timeCut;
 	if ( rbt.history ) {
 		Com_Memcpy( rbt.prevProjection, rbt.projection, sizeof( rbt.prevProjection ) );
+		Com_Memcpy( rbt.prevVmProjection, rbt.vmProjection, sizeof( rbt.prevVmProjection ) );
 		Com_Memcpy( rbt.prevView, rbt.view, sizeof( rbt.prevView ) );
 		R_TemporalInvertRigid( view, invView );
 		R_TemporalMultiply( rbt.prevView, invView, rbt.cameraDelta );
@@ -233,6 +243,8 @@ static void R_TemporalPrimary( unsigned serial ) {
 	rbt.floatTime = backEnd.refdef.floatTime;
 	Com_Memcpy( rbt.view, view, sizeof( rbt.view ) );
 	Com_Memcpy( rbt.projection, backEnd.viewParms.projectionMatrix, sizeof( rbt.projection ) );
+	Com_Memcpy( rbt.vmProjection, backEnd.viewParms.vmProjection ? backEnd.viewParms.vmProjectionMatrix
+		: backEnd.viewParms.projectionMatrix, sizeof( rbt.vmProjection ) );
 	VectorCopy( backEnd.viewParms.ori.origin, rbt.origin );
 	rbt.fovX = backEnd.refdef.fov_x;
 	rbt.fovY = backEnd.refdef.fov_y;
@@ -244,7 +256,7 @@ static void R_TemporalPrimary( unsigned serial ) {
 	rbt.current ^= 1;
 	rbt.tableSerial[rbt.current] = serial;
 	table = rbt.tables[rbt.current];
-	last = rbt.tableSerial[prevTable] == serial - 1 ? rbt.tables[prevTable] : NULL;
+	last = rbt.tableSerial[prevTable] == serial - 1 && !timeCut ? rbt.tables[prevTable] : NULL;
 
 	for ( i = 0; i < backEnd.refdef.num_entities && i < MAX_REFENTITIES; i++ ) {
 		const refEntity_t *e = &backEnd.refdef.entities[i].e;
@@ -426,6 +438,19 @@ void RB_TemporalBeginView( void ) {
 	}
 	backEnd.temporalScene = vk_begin_scene( &view );
 	backEnd.temporalPrimary = backEnd.temporalScene && primary;
+}
+
+/*
+===============
+RB_TemporalPrevVmProjection
+
+The last frame's projection of the depth hack's draws (the first-person
+weapon's own, RB_DepthHackProjection) for the primary view's motion
+vectors; NULL: the view's
+===============
+*/
+const float *RB_TemporalPrevVmProjection( void ) {
+	return backEnd.temporalPrimary && rbt.history ? rbt.prevVmProjection : NULL;
 }
 
 /*

@@ -67,76 +67,6 @@ ScriptDelegate Player::scriptDelegate_damage("player_damaged", "The player got h
 ScriptDelegate Player::scriptDelegate_kill("player_killed", "The player got killed");
 ScriptDelegate Player::scriptDelegate_textMessage("player_textMessage", "The player just sent a text message");
 
-//
-// mohaas 2.0 and above
-//
-const char *pInstantMsgEng[6][9] = {
-    {"Good job team!",
-     "Alright!", "We've done it!",
-     "Wooohoo!", "Objective achieved.",
-     "We've completed an objective.", "We've lost an objective!",
-     "The enemy has overrun our objective!", NULL},
-    {"Squad, move in!",
-     "Squad, fall back!", "Squad, attack right flank!",
-     "Squad, attack left flank!", "Squad, hold this position!",
-     "Squad, covering fire!", "Squad, regroup!",
-     "Squad, split up!", NULL},
-    {"Cover me!",
-     "I'll cover you!", "Follow me!",
-     "You take point.", "Taking Fire!  Need some help!",
-     "Get ready to move in on my signal.", "Attack!",
-     "Open fire!", NULL},
-    {"Yes sir!",
-     "No sir!", "Enemy Spotted.",
-     "Sniper!", "Grenade! Take Cover!",
-     "Area Clear.", "Thanks.",
-     "I owe you one.", NULL},
-    {"Who wants more?!",
-     "Never send boys to do a man's job.", "This is too easy!",
-     "You mess with the best, you die like the rest.", "Watch that friendly fire!",
-     "Hey!  I'm on your team!", "Come on out you cowards!",
-     "Where are you hiding?", NULL},
-    // Added in 2.30
-    {"Guard our jail!",
-     "Capture the enemy jail!", "I'm defending our jail!",
-     "I'm attacking the enemy jail!", "Rescue the Prisoners!",
-     "The enemy is attacking our jail!"}
-};
-
-//
-// for mohaa version 1.11 and below
-//
-const char *pInstantMsgEng_ver6[5][9] = {
-    {"Squad, move in!",
-     "Squad, fall back!", "Squad, attack right flank!",
-     "Squad, attack left flank!", "Squad, hold this position!",
-     "Squad, covering fire!", "Squad, regroup!",
-     "", ""},
-    {
-     "Cover me!", "I'll cover you!",
-     "Follow me!", "You take point.",
-     "You take the lead.", "Taking Fire!  Need some help!",
-     "Charge!", "Attack!",
-     "Open fire!", },
-    {
-     "Yes sir!", "No sir!",
-     "Enemy Spotted.", "Sniper!",
-     "Grenade! Take Cover!", "Area Clear.",
-     "Great Shot!", "Thanks.",
-     "I owe you one.", },
-    {
-     "Is that all you've got?", "I think they are all out of real men!",
-     "Go on and run, you yellow-bellies!", "They're a bunch of cowards!",
-     "Come back when you've had some target practice!", "Come prepared next time!",
-     "Try again!", "I've seen French school girls shoot better!",
-     "That made a mess.", },
-    {"He's going to get us killed!",
-     "A lot of good men are going to die because of his poor leadership", "Good riddance!",
-     "That guy is going to get us all killed!", "Hey buddy, get down!",
-     "Stay out of my foxhole, pal!", "Find your own hiding place!",
-     "Get out of my way!", ""}
-};
-
 Event EV_Player_DumpState
 (
     "state",
@@ -828,6 +758,17 @@ Event EV_Player_Spectator
     NULL,
     NULL,
     "Become a spectator",
+    EV_NORMAL
+);
+Event EV_Player_SpectateMode
+(
+    "spectatemode",
+    EV_CONSOLE,
+    "I",
+    "firstperson",
+    "Added in Reloaded. Sets how a followed player is viewed while spectating:\n"
+    "1 = through their eyes (first person), 0 = from behind (third person).\n"
+    "Without an argument, toggles between the two.",
     EV_NORMAL
 );
 Event EV_Player_JoinArena
@@ -1959,6 +1900,7 @@ CLASS_DECLARATION(Sentient, Player, "player") {
     {&EV_Player_SetStateFile,             &Player::SetStateFile                 },
     {&EV_Player_ShowEnt,                  &Player::ShowEntity                   },
     {&EV_Player_Spectator,                &Player::Spectator                    },
+    {&EV_Player_SpectateMode,             &Player::SpectateMode                 },
     {&EV_Player_StopLocalSound,           &Player::StopLocalSound               },
     {&EV_Player_Userinfo,                 &Player::Userinfo                     },
 #ifdef OPM_FEATURES
@@ -2024,6 +1966,10 @@ Player::Player()
     m_bAllowFighting           = false;
     m_bReady                   = false;
     m_iPlayerSpectating        = 0;
+    m_iSpectateFollowMode      = -1;
+    m_fSpectateBobPhase        = 0;
+    m_fSpectateBobAmp          = 0;
+    m_iSpectateBobClient       = -1;
     dm_team                    = TEAM_NONE;
     m_fTeamSelectTime          = -30;
     votecount                  = 0;
@@ -2463,6 +2409,30 @@ void Player::InitHealth(void)
     CancelEventsOfType(EV_Player_Dead);
 }
 
+// Custom player models that failed to load on the current map. A skin the
+// server does not have was tried, and logged as a bad model name, at every
+// respawn before InitModel fell back to the team's default model.
+static Container<str> missingPlayerModels;
+static str            missingPlayerModelsMap;
+
+static void SetCustomPlayerModel(Player *player, const str& path)
+{
+    if (missingPlayerModelsMap != level.mapname) {
+        missingPlayerModels.ClearObjectList();
+        missingPlayerModelsMap = level.mapname;
+    }
+
+    if (missingPlayerModels.ObjectInList(path)) {
+        // leave the model cleared so InitModel uses the default
+        return;
+    }
+
+    player->setModel(path);
+    if (!player->edict->tiki) {
+        missingPlayerModels.AddObject(path);
+    }
+}
+
 void Player::InitModel(void)
 {
     static const char *defaultAxisModel   = "models/player/german_wehrmacht_soldier.tik";
@@ -2494,7 +2464,7 @@ void Player::InitModel(void)
                    && Q_stricmpn(client->pers.dm_playergermanmodel, "sc", 2)) {
             setModel(defaultAxisModel);
         } else {
-            setModel("models/player/" + str(client->pers.dm_playergermanmodel) + ".tik");
+            SetCustomPlayerModel(this, "models/player/" + str(client->pers.dm_playergermanmodel) + ".tik");
         }
     } else {
         size_t len = strlen(client->pers.dm_playermodel);
@@ -2507,7 +2477,7 @@ void Player::InitModel(void)
                    && Q_stricmpn(client->pers.dm_playermodel, "allied", 6)) {
             setModel(defaultAlliedModel);
         } else {
-            setModel("models/player/" + str(client->pers.dm_playermodel) + ".tik");
+            SetCustomPlayerModel(this, "models/player/" + str(client->pers.dm_playermodel) + ".tik");
         }
     }
 
@@ -2593,6 +2563,7 @@ void Player::InitPhysics(void)
     setContents(CONTENTS_BODY);
     mass = 500;
     memset(&last_ucmd, 0, sizeof(last_ucmd));
+    m_bJumpPressed = false;
 
     client->ps.groundTrace.fraction = 1.0f;
 
@@ -2787,6 +2758,11 @@ void Player::Obituary(Entity *attacker, Entity *inflictor, int meansofdeath, int
     s2            = "x";
     bDispLocation = qfalse;
 
+    // AA 1.11's texts and formats where Spearhead's differ (Linux
+    // fgamededmohaa.so Player::Obituary 0x285fa0, jump tables 0x38aa5c,
+    // 0x38aacc and 0x38ab08)
+    const bool bStockAA = g_protocol < protocol_e::PROTOCOL_MOHTA_MIN;
+
     if (attacker == this) {
         //
         // Player killed themselves
@@ -2799,7 +2775,7 @@ void Player::Obituary(Entity *attacker, Entity *inflictor, int meansofdeath, int
             s1 = "was burned to a crisp";
             break;
         case MOD_SLIME:
-            s1 = "was melted to nothing";
+            s1 = bStockAA ? "was burned to a crisp" : "was melted to nothing";
             break;
         case MOD_FALLING:
             s1 = "cratered";
@@ -2818,7 +2794,8 @@ void Player::Obituary(Entity *attacker, Entity *inflictor, int meansofdeath, int
             s1 = "rocketed himself";
             break;
         case MOD_BULLET:
-            if (iLocation > -1) {
+            // AA shows the location when there is one, as for MOD_FAST_BULLET
+            if (bStockAA ? (iLocation == HITLOC_GENERAL || iLocation == HITLOC_MISS) : iLocation > -1) {
                 s1 = "shot himself";
             } else {
                 s1            = "shot himself in the";
@@ -2841,7 +2818,14 @@ void Player::Obituary(Entity *attacker, Entity *inflictor, int meansofdeath, int
             break;
         }
 
-        if (bDispLocation && g_obituarylocation->integer) {
+        if (bDispLocation && g_obituarylocation->integer && bStockAA) {
+            // AA prints s1, a space and the location, localized whole (0x286c0e)
+            str szConv1 = s1 + " " + G_LocationNumToDispString(iLocation);
+
+            G_PrintfClient(edict, "%s\n", szConv1.c_str());
+
+            G_PrintDeathMessage(szConv1.c_str(), s2.c_str(), "x", client->pers.netname, this, "s");
+        } else if (bDispLocation && g_obituarylocation->integer) {
             str szConv2 = s2 + " in the " + G_LocationNumToDispString(iLocation);
 
             G_PrintfClient(edict, "%s\n", szConv2.c_str());
@@ -2876,7 +2860,7 @@ void Player::Obituary(Entity *attacker, Entity *inflictor, int meansofdeath, int
             s1 = "was burned up by";
             break;
         case MOD_SLIME:
-            s1 = "was melted by";
+            s1 = bStockAA ? "was burned up by" : "was melted by";
             break;
         case MOD_FALLING:
             s1 = "was pushed over the edge by";
@@ -2919,7 +2903,7 @@ void Player::Obituary(Entity *attacker, Entity *inflictor, int meansofdeath, int
                     }
                 } else if (pAttackerWeap->GetWeaponClass() & WEAPON_CLASS_SMG) {
                     s1 = "was perforated by";
-                    s2 = "'s' SMG";
+                    s2 = "'s SMG";
                 } else if (pAttackerWeap->GetWeaponClass() & WEAPON_CLASS_MG) {
                     s1 = "was machine-gunned by";
                 }
@@ -3002,7 +2986,7 @@ void Player::Obituary(Entity *attacker, Entity *inflictor, int meansofdeath, int
             s1 = "was burned to a crisp";
             break;
         case MOD_SLIME:
-            s1 = "was melted to nothing";
+            s1 = bStockAA ? "was burned to a crisp" : "was melted to nothing";
             break;
         case MOD_FALLING:
             s1 = "cratered";
@@ -3011,7 +2995,7 @@ void Player::Obituary(Entity *attacker, Entity *inflictor, int meansofdeath, int
             s1 = "blew up";
             break;
         case MOD_GRENADE:
-            s1 = "caught some shrapnel";
+            s1 = bStockAA ? "blew up" : "caught some shrapnel";
             break;
         case MOD_ROCKET:
             s1 = "caught a rocket";
@@ -3033,7 +3017,12 @@ void Player::Obituary(Entity *attacker, Entity *inflictor, int meansofdeath, int
             break;
         }
 
-        if (bDispLocation && g_obituarylocation->integer) {
+        if (bDispLocation && g_obituarylocation->integer && bStockAA) {
+            // AA prints s1, a space and the location, localized whole (0x2868d8)
+            str szConv1 = s1 + " " + G_LocationNumToDispString(iLocation);
+
+            G_PrintDeathMessage(szConv1.c_str(), s2.c_str(), "x", client->pers.netname, this, "w");
+        } else if (bDispLocation && g_obituarylocation->integer) {
             str szConv2 = s2 + " in the " + G_LocationNumToDispString(iLocation);
 
             G_PrintDeathMessage(s1.c_str(), szConv2.c_str(), "x", client->pers.netname, this, "w");
@@ -3077,7 +3066,12 @@ void Player::Dead(Event *ev)
 
     if (g_gametype->integer != GT_SINGLE_PLAYER) {
         if (dmManager.AllowRespawn()) {
-            respawn_time = level.time + 1.0f;
+            //
+            // Changed in OPM (SD-103)
+            //  Stock waits another second here. The death animation
+            //  that has just ended is the wait.
+            //
+            respawn_time = level.time;
         } else {
             respawn_time = level.time + 2.0f;
         }
@@ -3546,9 +3540,7 @@ void Player::DoUse(Event *ev)
 void Player::TouchStuff(pmove_t *pm)
 {
     gentity_t *other;
-    Event     *event;
     int        i;
-    int        j;
 
     //
     // clear out any conditionals that are controlled by touching
@@ -3563,16 +3555,9 @@ void Player::TouchStuff(pmove_t *pm)
     for (i = 0; i < pm->numtouch; i++) {
         other = &g_entities[pm->touchents[i]];
 
-        for (j = 0; j < i; j++) {
-            gentity_t *ge = &g_entities[j];
-
-            if (ge == other) {
-                break;
-            }
-        }
-
-        if (j != i) {
-            // duplicated
+        // Stock skips an entity whose number is below its touch index (the
+        // old loop compared against g_entities[j], not touchents[j]).
+        if (pm->touchents[i] < i) {
             continue;
         }
 
@@ -3581,13 +3566,13 @@ void Player::TouchStuff(pmove_t *pm)
             continue;
         }
 
-        event = new Event(EV_Touch);
-        event->AddEntity(this);
-        other->entity->ProcessEvent(event);
+        Event evOther(EV_Touch);
+        evOther.AddEntity(this);
+        other->entity->ProcessEvent(evOther);
 
-        event = new Event(EV_Touch);
-        event->AddEntity(other->entity);
-        ProcessEvent(event);
+        Event evSelf(EV_Touch);
+        evSelf.AddEntity(other->entity);
+        ProcessEvent(evSelf);
     }
 }
 
@@ -3637,13 +3622,22 @@ void Player::GetMoveInfo(pmove_t *pm)
         //
         // Fixed in OPM
         //  Disable predictions when the groundentity is moving up/down, looks like shaky otherwise
-        if (groundentity->entity && groundentity->entity != this && groundentity->entity->velocity[2] != 0) {
+        // AA 1.11 keeps predicting on a lift (Linux fgamededmohaa.so
+        // GetMoveInfo 0x287040, no such flag), so AA clients predict as on
+        // a stock server
+        if (g_protocol >= protocol_e::PROTOCOL_MOHTA_MIN && groundentity->entity && groundentity->entity != this
+            && groundentity->entity->velocity[2] != 0) {
             pm->ps->pm_flags |= PMF_NO_PREDICTION;
         }
-    } else if (m_pGlueMaster) {
-        // Added in OPM
-        //  Use the glue master for the ground entity to make the viewmodel will stay still
-        pm->ps->groundEntityNum = m_pGlueMaster->entnum;
+    } else {
+        // stock 1.11 drops the push in the air too (0x28716c-0x2871b1)
+        m_vPushVelocity = vec_zero;
+
+        if (m_pGlueMaster) {
+            // Added in OPM
+            //  Use the glue master for the ground entity to make the viewmodel will stay still
+            pm->ps->groundEntityNum = m_pGlueMaster->entnum;
+        }
     }
 
     velocity = Vector(pm->ps->velocity[0], pm->ps->velocity[1], pm->ps->velocity[2]);
@@ -3889,21 +3883,8 @@ static Vector vec_up = Vector(0, 0, 1);
 
 void Player::CheckMoveFlags(void)
 {
-    trace_t trace;
-    Vector  start;
-    Vector  end;
-    float   oldsp;
-    Vector  olddir(oldvelocity.x, oldvelocity.y, 0);
-
-    //
-    // Check if moving forward will cause the player to fall
-    //
-    start = origin + yaw_forward * 52.0f;
-    end   = start;
-    end.z -= STEPSIZE * 2;
-
-    trace   = G_Trace(start, mins, maxs, end, this, MASK_PLAYERSOLID, true, "CheckMoveFlags");
-    canfall = (trace.fraction >= 1.0f);
+    float  oldsp;
+    Vector olddir(oldvelocity.x, oldvelocity.y, 0);
 
     if (!groundentity && !(client->ps.walking)) {
         falling      = true;
@@ -4069,7 +4050,7 @@ void Player::ClientMove(usercmd_t *ucmd)
 
     if (movetype == MOVETYPE_NOCLIP) {
         if (!(last_ucmd.buttons & BUTTON_RUN)) {
-            client->ps.speed = sv_runspeed->value * sv_walkspeedmult->value;
+            client->ps.speed = GetWalkSpeed();
         } else {
             client->ps.speed = sv_runspeed->value;
         }
@@ -4078,10 +4059,13 @@ void Player::ClientMove(usercmd_t *ucmd)
     } else {
         Weapon *pWeap;
 
-        if (last_ucmd.buttons & BUTTON_RUN) {
+        if ((last_ucmd.buttons & BUTTON_RUN)
+            // AA 1.11 also runs in the prone posture (0x28887f), which no
+            // stock state file sets
+            || (g_protocol < PROTOCOL_MOHTA_MIN && (m_iMovePosFlags & MPF_POSITION_PRONE))) {
             client->ps.speed = GetRunSpeed();
         } else {
-            client->ps.speed = sv_runspeed->value * sv_walkspeedmult->value;
+            client->ps.speed = GetWalkSpeed();
         }
 
         if (m_iMovePosFlags & MPF_POSITION_CROUCHING) {
@@ -4122,7 +4106,10 @@ void Player::ClientMove(usercmd_t *ucmd)
         Pmove(&pm);
         GetMoveInfo(&pm);
 
-        if (!g_playerStacking->integer // Changed in OPM: determine if standing on another player's head is allowed
+        // AA 1.11 goes straight from GetMoveInfo to ProcessPmoveEvents
+        // (Linux fgamededmohaa.so 0x2884a9-0x2884b8)
+        if (g_protocol >= protocol_e::PROTOCOL_MOHTA_MIN
+            && !g_playerStacking->integer // Changed in OPM: determine if standing on another player's head is allowed
             && g_gametype->integer != GT_SINGLE_PLAYER && groundentity && groundentity->entity
             && groundentity->entity->IsSubclassOfSentient()) {
             //
@@ -4352,8 +4339,11 @@ void Player::ClientInactivityTimer(void)
         return;
     }
 
+    // Fixed in Reloaded
+    //  Only a player in play is moved: not a spectator still on a team
+    //  (dead until the next round or respawn wave, or joined too late)
     if (g_inactivespectate->integer && client->lastActiveTime < level.inttime - g_inactivespectate->integer * 1000
-        && !m_bSpectator) {
+        && !IsSpectator()) {
         PostEvent(EV_Player_Spectator, 0);
         return;
     }
@@ -4388,7 +4378,10 @@ void Player::ClientInactivityTimer(void)
         }
     }
 
-    if (g_inactivespectate->integer && dm_team != TEAM_SPECTATOR) {
+    // Fixed in Reloaded
+    //  Warn the players the check above moves: a spectator following a teammate
+    //  is still on that team, so dm_team alone took them for a player in play
+    if (g_inactivespectate->integer && !IsSpectator()) {
         static struct {
             int iLevel;
             int iTime;
@@ -4495,6 +4488,15 @@ void Player::ClientThink(void)
         Spectator();
     }
 
+    // Several commands can arrive before Think evaluates the jump condition.
+    // Keep a new press through neutral commands, but let crouch cancel it.
+    if (g_gametype->integer != GT_SINGLE_PLAYER && !IsSpectator()) {
+        if (current_ucmd->upmove < 0) {
+            m_bJumpPressed = false;
+        } else if (current_ucmd->upmove > 0 && last_ucmd.upmove <= 0) {
+            m_bJumpPressed = true;
+        }
+    }
     last_ucmd = *current_ucmd;
 
     new_buttons = current_ucmd->buttons & ~buttons;
@@ -5014,6 +5016,7 @@ void Player::Think(void)
 #endif
 
     server_new_buttons = 0;
+    m_bJumpPressed     = false;
 
     edict->r.svFlags &= ~(SVF_SINGLECLIENT | SVF_NOTSINGLECLIENT);
 }
@@ -5466,13 +5469,16 @@ void Player::EvaluateState(State *forceTorso, State *forceLegs)
                     StopPartAnimating(torso);
                     animdone_Torso = true;
                 } else if (torsoAnim != "") {
-                    if (torsoAnim == partAnim[torso]) {
-                        // Fixed in OPM
-                        //  Stop the part if it's the same animation
-                        //  so the new animation can play and make some action
-                        //  like activate the new weapon.
-                        StopPartAnimating(torso);
-                    }
+                    //
+                    // Changed in OPM
+                    //  No stop when the state asks for the animation already
+                    //  playing, which made it start again. Stock checks only
+                    //  for "none" and "" before SetPartAnim (Linux 0x276c7e),
+                    //  and SetPartAnim keeps a playing animation: a hit during
+                    //  the pain animation doesn't restart it, and switching to
+                    //  a weapon of the same class during a raise lets that
+                    //  raise finish, then raises the new one (SD-096).
+                    //
                     SetPartAnim(torsoAnim.c_str(), torso);
                 }
             } else {
@@ -5480,11 +5486,8 @@ void Player::EvaluateState(State *forceTorso, State *forceLegs)
                     StopPartAnimating(torso);
                     animdone_Torso = true;
                 } else if (torsoAnim != "") {
-                    if (torsoAnim == partAnim[torso]) {
-                        // Fixed in OPM
-                        //  See above
-                        StopPartAnimating(torso);
-                    }
+                    // Changed in OPM
+                    //  See above (SD-096)
                     SetPartAnim(torsoAnim.c_str(), torso);
                 }
 
@@ -5590,7 +5593,11 @@ void Player::EvaluateState(State *forceTorso, State *forceLegs)
                 } else if (legsAnim != "") {
                     float oldTime;
 
-                    if (g_playeranim_legs_continous->integer && currentState_Legs == laststate_Legs) {
+                    // AA 1.11 restarts the legs at 0 (EvaluateState 0x276570 calls
+                    // only SetPartAnim, which ends in SetTime(slot, 0) at 0x294b4b),
+                    // so this is kept for Spearhead and Breakthrough only
+                    if (g_protocol >= protocol_e::PROTOCOL_MOHTA_MIN && g_playeranim_legs_continous->integer
+                        && currentState_Legs == laststate_Legs) {
                         //
                         // Added in OPM
                         //  This allows different animations in the same state
@@ -6252,22 +6259,21 @@ void Player::CalcBlend(void)
     client->ps.stats[STAT_ADDFADE] = 0;
     blend[0] = blend[1] = blend[2] = blend[3] = 0;
 
-    // add for contents
-    vieworg = m_vViewPos;
-
-    contents = gi.pointcontents(vieworg, 0);
-
-    if (contents & CONTENTS_SOLID) {
-        // Outside of world
-        //AddBlend( 0.8, 0.5, 0.0, 0.2 );
-    } else if (contents & CONTENTS_LAVA) {
-        AddBlend(level.lava_color[0], level.lava_color[1], level.lava_color[2], level.lava_alpha);
-    } else if (contents & CONTENTS_WATER) {
-        AddBlend(level.water_color[0], level.water_color[1], level.water_color[2], level.water_alpha);
-    }
-
-    // add for damage
+    // Water/lava only feed ps.blend inside the damage_alpha branch today —
+    // skip pointcontents when that blend will not be written.
     if (damage_alpha > 0) {
+        vieworg  = m_vViewPos;
+        contents = gi.pointcontents(vieworg, 0);
+
+        if (contents & CONTENTS_SOLID) {
+            // Outside of world
+            //AddBlend( 0.8, 0.5, 0.0, 0.2 );
+        } else if (contents & CONTENTS_LAVA) {
+            AddBlend(level.lava_color[0], level.lava_color[1], level.lava_color[2], level.lava_alpha);
+        } else if (contents & CONTENTS_WATER) {
+            AddBlend(level.water_color[0], level.water_color[1], level.water_color[2], level.water_alpha);
+        }
+
         AddBlend(damage_blend[0], damage_blend[1], damage_blend[2], damage_alpha);
 
         // drop the damage value
@@ -7135,7 +7141,7 @@ void Player::PlayerAngles(void)
         angles[1]                      = portableTurret->GetStartYaw();
     }
 
-    PmoveAdjustAngleSettings(v_angle, angles, &client->ps, &edict->s);
+    PmoveAdjustAngleSettings(v_angle, angles, &client->ps, &edict->s, g_protocol);
 
     SetViewAngles(v_angle);
     setAngles(angles);
@@ -7180,16 +7186,22 @@ void Player::FinishMove(void)
 
 void Player::CopyStats(Player *player)
 {
-    gentity_t *ent;
-    int        i;
-
     origin = player->origin;
+    // Changed in Reloaded
+    //  The delta angles are kept relative to our own input instead of being copied,
+    //  so leaving first-person spectate keeps looking where the followed player was looking
     SetViewAngles(player->GetViewAngles());
 
     client->ps.bobCycle = player->client->ps.bobCycle;
 
     client->ps.pm_flags |=
         player->client->ps.pm_flags & (PMF_DUCKED | PMF_VIEW_DUCK_RUN | PMF_VIEW_JUMP_START | PMF_VIEW_PRONE);
+
+    // Added in Reloaded
+    //  See exactly what the followed player sees when they are on a turret,
+    //  in a vehicle or in a scripted camera
+    client->ps.pm_flags &= ~(PMF_CAMERA_VIEW | PMF_TURRET);
+    client->ps.pm_flags |= player->client->ps.pm_flags & (PMF_CAMERA_VIEW | PMF_TURRET);
 
     memcpy(&client->ps.stats, &player->client->ps.stats, sizeof(client->ps.stats));
     memcpy(&client->ps.activeItems, &player->client->ps.activeItems, sizeof(client->ps.activeItems));
@@ -7199,6 +7211,9 @@ void Player::CopyStats(Player *player)
 
     VectorCopy(player->client->ps.origin, client->ps.origin);
     VectorCopy(player->client->ps.velocity, client->ps.velocity);
+    // Added in Reloaded
+    //  The server culls snapshot entities from the eye position
+    VectorCopy(player->client->ps.vEyePos, client->ps.vEyePos);
 
     client->ps.iViewModelAnim        = player->client->ps.iViewModelAnim;
     client->ps.iViewModelAnimChanged = player->client->ps.iViewModelAnimChanged;
@@ -7206,20 +7221,18 @@ void Player::CopyStats(Player *player)
     client->ps.gravity = player->client->ps.gravity;
     client->ps.speed   = player->client->ps.speed;
 
-    // copy angles
-    memcpy(&client->ps.delta_angles, &player->client->ps.delta_angles, sizeof(client->ps.delta_angles));
-
     memcpy(&client->ps.blend, &player->client->ps.blend, sizeof(client->ps.blend));
     memcpy(&client->ps.damage_angles, &player->client->ps.damage_angles, sizeof(client->ps.damage_angles));
-    memcpy(&client->ps.viewangles, &player->client->ps.viewangles, sizeof(client->ps.delta_angles));
+    VectorCopy(player->client->ps.viewangles, client->ps.viewangles);
 
-    // copy camera stuff
-    //memcpy( &client->ps.camera_origin, &player->client->ps.camera_origin, sizeof( client->ps.camera_origin ) );
-    //memcpy( &client->ps.camera_angles, &player->client->ps.camera_angles, sizeof( client->ps.camera_angles ) );
-    //memcpy( &client->ps.camera_offset, &player->client->ps.camera_offset, sizeof( client->ps.camera_offset ) );
-    //memcpy( &client->ps.camera_posofs, &player->client->ps.camera_posofs, sizeof( client->ps.camera_posofs ) );
-    //client->ps.camera_time = player->client->ps.camera_time;
-    //client->ps.camera_flags = player->client->ps.camera_flags;
+    // Added in Reloaded
+    //  copy camera stuff
+    VectorCopy(player->client->ps.camera_origin, client->ps.camera_origin);
+    VectorCopy(player->client->ps.camera_angles, client->ps.camera_angles);
+    VectorCopy(player->client->ps.camera_offset, client->ps.camera_offset);
+    VectorCopy(player->client->ps.camera_posofs, client->ps.camera_posofs);
+    client->ps.camera_time  = player->client->ps.camera_time;
+    client->ps.camera_flags = player->client->ps.camera_flags;
 
     client->ps.fLeanAngle = player->client->ps.fLeanAngle;
     client->ps.fov        = player->client->ps.fov;
@@ -7230,48 +7243,124 @@ void Player::CopyStats(Player *player)
     client->ps.groundEntityNum = player->client->ps.groundEntityNum;
     memcpy(&client->ps.groundTrace, &player->client->ps.groundTrace, sizeof(trace_t));
 
-    edict->s.eFlags &= ~EF_UNARMED;
-    edict->r.svFlags &= ~SVF_NOCLIENT;
-    edict->s.renderfx &= ~RF_DONTDRAW;
+    // Changed in Reloaded
+    //  Only prediction is turned off. The cgame also takes the frozen and no-move flags
+    //  as standing still, with no view bob or weapon sway, so they come from the followed player
+    client->ps.pm_flags &= ~(PMF_FROZEN | PMF_NO_MOVE);
+    client->ps.pm_flags |= player->client->ps.pm_flags & (PMF_FROZEN | PMF_NO_MOVE);
+    client->ps.pm_flags |= PMF_NO_PREDICTION;
 
-    player->edict->r.svFlags |= SVF_NOTSINGLECLIENT;
-    player->edict->r.singleClient = client->ps.clientNum;
+    // Added in Reloaded
+    //  On a ladder, the ladder's move type, as in their own snapshot: the cgame's ladder view goes by it
+    //  (the eye's pivot and the arms on the rungs: CG_OffsetFirstPersonView, PmoveAdjustAngleSettings_Client).
+    //  Only that one: this spectator's own moves set theirs back first thing (ClientMove)
+    client->ps.pm_type = player->client->ps.pm_type == PM_CLIMBWALL ? PM_CLIMBWALL : GetMovePlayerMoveType();
 
-    edict->r.svFlags |= SVF_SINGLECLIENT;
-    edict->r.singleClient = client->ps.clientNum;
+    // Added in Reloaded
+    //  Show who is being watched, through the HUD's player info (name and health)
+    client->ps.stats[STAT_INFOCLIENT] = player->edict - g_entities;
+    if (player->max_health > 0) {
+        float percent = player->health / player->max_health * 100.0f;
 
-    client->ps.pm_flags |= PMF_FROZEN | PMF_NO_MOVE | PMF_NO_PREDICTION;
-
-    memcpy(&edict->s.frameInfo, &player->edict->s.frameInfo, sizeof(edict->s.frameInfo));
-
-    DetachAllChildren(NULL);
-
-    for (i = 0; i < MAX_MODEL_CHILDREN; i++) {
-        Entity *dest;
-
-        if (player->children[i] == ENTITYNUM_NONE) {
-            continue;
+        if (percent > 0.0f && percent < 1.0f) {
+            percent = 1.0f;
         }
 
-        ent = g_entities + player->children[i];
-
-        if (!ent->inuse || !ent->entity) {
-            continue;
-        }
-
-        dest = new Entity;
-
-        CloneEntity(dest, ent->entity);
-
-        dest->edict->s.modelindex   = ent->entity->edict->s.modelindex;
-        dest->edict->tiki           = ent->entity->edict->tiki;
-        dest->edict->s.actionWeight = ent->entity->edict->s.actionWeight;
-        memcpy(&dest->edict->s.frameInfo, &ent->entity->edict->s.frameInfo, sizeof(dest->edict->s.frameInfo));
-        dest->CancelPendingEvents();
-        dest->attach(entnum, ent->entity->edict->s.tag_num);
-
-        dest->PostEvent(EV_DetachAllChildren, level.frametime);
+        client->ps.stats[STAT_INFOCLIENT_HEALTH] = percent;
+    } else {
+        client->ps.stats[STAT_INFOCLIENT_HEALTH] = 0;
     }
+
+    // Changed in Reloaded
+    //  The followed player's own entity and weapons used to be mirrored on this player
+    //  (cloning every attached weapon each frame, and hiding their body from a single spectator).
+    //  Instead, the server presents this client's snapshots as the followed player's:
+    //  their entity becomes the first-person model, with their real weapons attached,
+    //  for any number of spectators. See SVF_VIEWCLIENT.
+    edict->r.svFlags |= SVF_VIEWCLIENT;
+    edict->r.viewClient = player->edict - g_entities;
+
+    // Added in Reloaded
+    AddStockClientViewBob(player);
+}
+
+/*
+====================
+AddStockClientViewBob
+
+Added in Reloaded
+The original cgame only bobs the view of a player it predicts the movement of:
+it learns they are walking from its own prediction, which is off when spectating.
+Our cgame works it out from the ground entity, so it bobs on its own. For original
+clients, the bob of CG_OffsetFirstPersonView is worked out here from the followed
+player's movement and added to the view origin sent to this client.
+====================
+*/
+void Player::AddStockClientViewBob(Player *player)
+{
+    const playerState_t *ps = &player->client->ps;
+    int                  iClient = player->edict - g_entities;
+    vec3_t               vVelocity;
+    vec3_t               vAngles;
+    vec3_t               vLeft;
+    float                fVel;
+    float                fPhase;
+
+    if (!g_spectatefollow_stockbob->integer || *Info_ValueForKey(client->pers.userinfo, "shortversion")) {
+        // our clients send their version, and bob on their own
+        m_iSpectateBobClient = -1;
+        return;
+    }
+
+    if (iClient != m_iSpectateBobClient) {
+        m_iSpectateBobClient = iClient;
+        m_fSpectateBobPhase  = 0;
+        m_fSpectateBobAmp    = 0;
+    }
+
+    if (ps->walking && (ps->pm_flags & (PMF_FROZEN | PMF_NO_MOVE))) {
+        VectorClear(vVelocity);
+    } else {
+        VectorCopy(ps->velocity, vVelocity);
+    }
+
+    if (ps->walking) {
+        fVel   = VectorLength(vVelocity);
+        fPhase = fVel * 0.0015 + 0.9;
+        m_fSpectateBobPhase = fmod(m_fSpectateBobPhase + level.frametime * 2 * M_PI * fPhase, 2 * M_PI);
+
+        if (m_fSpectateBobAmp) {
+            m_fSpectateBobAmp = fVel;
+        } else {
+            m_fSpectateBobAmp = fVel * 0.5;
+        }
+
+        if (ps->fLeanAngle) {
+            m_fSpectateBobAmp *= 0.75;
+        }
+
+        m_fSpectateBobAmp *= (1.0 - fabs(AngleNormalize180(ps->viewangles[0])) * (1.0 / 90.0) * 0.5) * 0.5;
+    } else if (m_fSpectateBobAmp > 0) {
+        m_fSpectateBobAmp -= level.frametime * m_fSpectateBobAmp * 2;
+        if (m_fSpectateBobAmp < 0.1) {
+            m_fSpectateBobAmp = 0;
+        }
+    }
+
+    if (m_fSpectateBobAmp <= 0) {
+        return;
+    }
+
+    VectorSet(vAngles, ps->viewangles[0], ps->viewangles[1], 0);
+    AngleVectorsLeft(vAngles, NULL, vLeft, NULL);
+
+    // side to side
+    fPhase = Q_clamp_float(sin(m_fSpectateBobPhase) * m_fSpectateBobAmp * 0.03, -16, 16);
+    VectorMA(client->ps.origin, fPhase, vLeft, client->ps.origin);
+
+    // up and down
+    fPhase = Q_clamp_float((fabs(sin(m_fSpectateBobPhase - 0.94)) - 0.5) * m_fSpectateBobAmp * 0.06, -16, 16);
+    client->ps.origin[2] += fPhase;
 }
 
 void Player::UpdateStats(void)
@@ -7285,17 +7374,14 @@ void Player::UpdateStats(void)
     // Health
     //
 
-    if (g_spectatefollow_firstperson->integer && IsSpectator() && m_iPlayerSpectating != 0) {
-        //
-        // Added in OPM
-        //  First-person spectate
-        //
-        gentity_t *ent = g_entities + (m_iPlayerSpectating - 1);
-
-        if (ent->inuse && ent->entity && ent->entity->deadflag <= DEAD_DYING) {
-            CopyStats((Player *)ent->entity);
-            return;
-        }
+    //
+    // Added in OPM
+    //  First-person spectate
+    //
+    Player *pFirstPersonTarget = GetFirstPersonSpectateTarget();
+    if (pFirstPersonTarget) {
+        CopyStats(pFirstPersonTarget);
+        return;
     }
 
     if (g_gametype->integer == GT_SINGLE_PLAYER) {
@@ -7320,23 +7406,7 @@ void Player::UpdateStats(void)
         }
 
         if (g_gametype->integer < GT_TEAM) {
-            gentity_t *ent;
-            int        i;
-            int        bestKills = -9999;
-
-            // Get the best player
-            for (i = 0, ent = g_entities; i < game.maxclients; i++, ent++) {
-                if (!ent->inuse || !ent->client || !ent->entity) {
-                    continue;
-                }
-
-                Player *p = (Player *)ent->entity;
-                if (p->GetNumKills() > bestKills) {
-                    bestKills = p->GetNumKills();
-                }
-            }
-
-            client->ps.stats[STAT_HIGHEST_SCORE] = bestKills;
+            client->ps.stats[STAT_HIGHEST_SCORE] = level.highestScore;
         } else {
             if (dmManager.GetTeamAxis()->m_teamwins > dmManager.GetTeamAllies()->m_teamwins) {
                 client->ps.stats[STAT_HIGHEST_SCORE] = dmManager.GetTeamAxis()->m_teamwins;
@@ -7382,7 +7452,11 @@ void Player::UpdateStats(void)
 
                 Vector vEnd = m_vViewPos + vForward * 2048.0f;
 
-                trace = G_Trace(m_vViewPos, vec_zero, vec_zero, vEnd, this, MASK_BEAM, qfalse, "infoclientcheck");
+                // stock 1.11 traces with MASK_PLAYERSOLID (0x42012b01, Linux
+                // fgamededmohaa.so 0x28febd), so bounding-box props block it
+                trace = G_Trace(
+                    m_vViewPos, vec_zero, vec_zero, vEnd, this, MASK_PLAYERSOLID, qfalse, "infoclientcheck"
+                );
 
                 if (trace.ent && trace.ent->entity->IsSubclassOfPlayer() && !(trace.ent->r.svFlags & SVF_NOCLIENT)) {
                     Player *p = static_cast<Player *>(trace.ent->entity);
@@ -7775,20 +7849,6 @@ void Player::UpdateReverb(void)
 void Player::UpdateMisc(void)
 {
     //
-    // clear out the level exit flag
-    //
-    client->ps.pm_flags &= ~PMF_LEVELEXIT;
-
-    //
-    // see if our camera is the level exit camera
-    //
-    if (camera && camera->IsLevelExit()) {
-        client->ps.pm_flags |= PMF_LEVELEXIT;
-    } else if (level.near_exit) {
-        client->ps.pm_flags |= PMF_LEVELEXIT;
-    }
-
-    //
     // do anything special for respawns
     //
     if (client->ps.pm_flags & PMF_RESPAWNED) {
@@ -7811,20 +7871,18 @@ and right after spawning
 */
 void Player::EndFrame(void)
 {
+    // Added in Reloaded
+    //  Set again by CopyStats() if this player is spectating someone in first person
+    edict->r.svFlags &= ~SVF_VIEWCLIENT;
+
     FinishMove();
     UpdateStats();
     UpdateMusic();
     UpdateReverb();
     UpdateMisc();
 
-    if (!g_spectatefollow_firstperson->integer || !IsSpectator() || !m_iPlayerSpectating) {
+    if (!(edict->r.svFlags & SVF_VIEWCLIENT)) {
         SetupView();
-    } else {
-        gentity_t *ent = g_entities + m_iPlayerSpectating - 1;
-
-        if (!ent->inuse || !ent->entity || ent->entity->deadflag >= DEAD_DEAD) {
-            SetupView();
-        }
     }
 }
 
@@ -7915,9 +7973,9 @@ void Player::addOrigin(Vector org)
 {
     setLocalOrigin(localorigin + org);
 
-    animspeed         = org.x * (1.f / level.frametime);
-    airspeed          = org.y * (1.f / level.frametime);
-    m_vPushVelocity.x = org.z * (1.f / level.frametime);
+    // the whole push, as stock 1.11 (Linux fgamededmohaa.so 0x2904d5-0x290515);
+    // the decompile had it in animspeed, airspeed and m_vPushVelocity.x
+    m_vPushVelocity = org * (1.f / level.frametime);
 }
 
 void Player::Jump(Event *ev)
@@ -7929,9 +7987,10 @@ void Player::Jump(Event *ev)
         return;
     }
 
-    if (g_gametype->integer != GT_SINGLE_PLAYER) {
+    if (g_protocol >= protocol_e::PROTOCOL_MOHTA_MIN && g_gametype->integer != GT_SINGLE_PLAYER) {
         // Added in 2.0
         //  Don't jump when on top of another sentient
+        //  (AA 1.11 has no such check: Linux fgamededmohaa.so 0x278480)
         if (groundentity && groundentity->entity && groundentity->entity->IsSubclassOfSentient()) {
             return;
         }
@@ -7940,11 +7999,17 @@ void Player::Jump(Event *ev)
     maxheight = ev->GetFloat(1);
 
     if (maxheight > 16) {
+        if (sv_gravity->integer <= 0) {
+            // as stock 1.11 (0x278544)
+            return;
+        }
+
         // v^2 = 2ad
         velocity[2] += sqrt(2 * sv_gravity->integer * maxheight);
 
         if (client->ps.groundEntityNum != ENTITYNUM_NONE) {
-            velocity += m_vPushVelocity;
+            // AA 1.11 carries 0.9 of the push (0.9f at 0x3061b8, 0x27857e)
+            velocity += m_vPushVelocity * (g_protocol < protocol_e::PROTOCOL_MOHTA_MIN ? 0.9f : 1.0f);
         }
 
         // make sure the player leaves the ground
@@ -8769,12 +8834,18 @@ void Player::InitDeathmatch(void)
         }
     }
 
-    edict->s.eFlags &= ~(TEAM_ALLIES | TEAM_AXIS);
+    //
+    // Fixed in OPM
+    //  This used the team numbers (3 and 4) as flags, putting bits 0-2 in
+    //  eFlags, 2 being EF_TELEPORT_BIT. Stock sets the team flags here
+    //  (Linux 0x2915f3, 0x292903, 0x292913; SD-090).
+    //
+    edict->s.eFlags &= ~EF_ANY_TEAM;
 
     if (GetTeam() == TEAM_ALLIES) {
-        edict->s.eFlags |= TEAM_ALLIES;
+        edict->s.eFlags |= EF_ALLIES;
     } else if (GetTeam() == TEAM_AXIS) {
-        edict->s.eFlags |= TEAM_AXIS;
+        edict->s.eFlags |= EF_AXIS;
     }
 
     G_SetClientConfigString(edict);
@@ -9472,37 +9543,122 @@ void Player::GetSpectateFollowOrientation(Player *pPlayer, Vector& vPos, Vector&
     Vector  start;
     trace_t trace;
 
-    if (!g_spectatefollow_firstperson->integer) {
-        // spectating a player
-        vAng = pPlayer->GetVAngles();
+    // Changed in Reloaded
+    //  This is only the third-person view now,
+    //  first-person spectate doesn't go through the camera (see CopyStats)
 
-        AngleVectors(vAng, forward, right, up);
+    // spectating a player
+    vAng = pPlayer->GetVAngles();
 
-        vCamOfs = pPlayer->origin;
-        vCamOfs[2] += pPlayer->viewheight;
+    AngleVectors(vAng, forward, right, up);
 
-        vCamOfs += forward * g_spectatefollow_forward->value;
-        vCamOfs += right * g_spectatefollow_right->value;
-        vCamOfs += up * g_spectatefollow_up->value;
+    vCamOfs = pPlayer->origin;
+    vCamOfs[2] += pPlayer->viewheight;
 
-        if (pPlayer->client->ps.fLeanAngle != 0.0f) {
-            vCamOfs += pPlayer->client->ps.fLeanAngle * 0.65f * right;
-        }
+    vCamOfs += forward * g_spectatefollow_forward->value;
+    vCamOfs += right * g_spectatefollow_right->value;
+    vCamOfs += up * g_spectatefollow_up->value;
 
-        start = pPlayer->origin;
-        start[2] += pPlayer->maxs[2] - 2.0;
+    if (pPlayer->client->ps.fLeanAngle != 0.0f) {
+        vCamOfs += pPlayer->client->ps.fLeanAngle * 0.65f * right;
+    }
 
-        Vector vMins = Vector(-2, -2, 2);
-        Vector vMaxs = Vector(2, 2, 2);
+    start = pPlayer->origin;
+    start[2] += pPlayer->maxs[2] - 2.0;
 
-        trace =
-            G_Trace(start, vMins, vMaxs, vCamOfs, pPlayer, MASK_SHOT, false, "Player::GetSpectateFollowOrientation");
+    Vector vMins = Vector(-2, -2, 2);
+    Vector vMaxs = Vector(2, 2, 2);
 
-        vAng[0] += g_spectatefollow_pitch->value * trace.fraction;
-        vPos = trace.endpos;
+    trace = G_Trace(start, vMins, vMaxs, vCamOfs, pPlayer, MASK_SHOT, false, "Player::GetSpectateFollowOrientation");
+
+    vAng[0] += g_spectatefollow_pitch->value * trace.fraction;
+    vPos = trace.endpos;
+}
+
+/*
+====================
+IsSpectateFollowFirstPerson
+
+Added in Reloaded
+Whether followed players are viewed through their eyes
+====================
+*/
+bool Player::IsSpectateFollowFirstPerson() const
+{
+    if (m_iSpectateFollowMode >= 0) {
+        return m_iSpectateFollowMode != 0;
+    }
+
+    return g_spectatefollow_firstperson->integer != 0;
+}
+
+/*
+====================
+GetFirstPersonSpectateTarget
+
+Added in Reloaded
+Returns the player seen through their eyes, or NULL
+====================
+*/
+Player *Player::GetFirstPersonSpectateTarget()
+{
+    gentity_t *ent;
+    Player    *pPlayer;
+
+    if (g_gametype->integer == GT_SINGLE_PLAYER || !IsSpectator() || !m_iPlayerSpectating) {
+        return NULL;
+    }
+
+    if (!IsSpectateFollowFirstPerson()) {
+        return NULL;
+    }
+
+    if (level.intermissiontime || camera) {
+        // let the intermission or scripted camera take over
+        return NULL;
+    }
+
+    ent = g_entities + (m_iPlayerSpectating - 1);
+    if (!ent->inuse || !ent->client || !ent->entity || ent->entity == this) {
+        return NULL;
+    }
+
+    if (!ent->entity->IsSubclassOfPlayer() || ent->entity->deadflag >= DEAD_DEAD) {
+        return NULL;
+    }
+
+    pPlayer = static_cast<Player *>(ent->entity);
+    if (pPlayer->IsSpectator()) {
+        return NULL;
+    }
+
+    return pPlayer;
+}
+
+/*
+====================
+SpectateMode
+
+Added in Reloaded
+"spectatemode [0|1]": third or first person view of the followed player
+====================
+*/
+void Player::SpectateMode(Event *ev)
+{
+    if (g_gametype->integer == GT_SINGLE_PLAYER) {
+        return;
+    }
+
+    if (ev->NumArgs() > 0) {
+        m_iSpectateFollowMode = ev->GetInteger(1) ? 1 : 0;
     } else {
-        vAng = pPlayer->angles;
-        vPos = pPlayer->origin;
+        m_iSpectateFollowMode = IsSpectateFollowFirstPerson() ? 0 : 1;
+    }
+
+    if (m_iSpectateFollowMode) {
+        gi.SendServerCommand(edict - g_entities, "print \"Spectate mode: first person\n\"");
+    } else {
+        gi.SendServerCommand(edict - g_entities, "print \"Spectate mode: third person\n\"");
     }
 }
 
@@ -9817,6 +9973,21 @@ void Player::Disconnect(void)
     //     }
 }
 
+/*
+====================
+IsVoteTextSafe
+
+Added: a vote's command runs in the server's command buffer when the vote
+passes, so the text a player gives must not end it and start another, as a
+';', a line break or a block comment would (the buffer starts a new command
+right after a block comment's end).
+====================
+*/
+static bool IsVoteTextSafe(const char *text)
+{
+    return !strpbrk(text, ";\n\r") && !strstr(text, "/*");
+}
+
 void Player::CallVote(Event *ev)
 {
     str arg1;
@@ -9832,7 +10003,7 @@ void Player::CallVote(Event *ev)
         return;
     }
 
-    if (level.m_voteTime != 0.0f) {
+    if (level.m_voteTime != 0.0f || level.m_nextVoteTime) {
         HUDPrint(va("%s\n", gi.LV_ConvertString("A vote is already in progress.")));
         return;
     }
@@ -9885,7 +10056,7 @@ void Player::CallVote(Event *ev)
     }
 
     if (!atoi(arg1.c_str())) {
-        if (strchr(arg1.c_str(), ';') || strchr(arg2.c_str(), ';')) {
+        if (!IsVoteTextSafe(arg1.c_str()) || !IsVoteTextSafe(arg2.c_str())) {
             HUDPrint(va("%s\n", gi.LV_ConvertString("Invalid vote string.")));
             return;
         }
@@ -9932,15 +10103,6 @@ void Player::CallVote(Event *ev)
                 HUDPrint(va("%s %s\n", arg2.c_str(), gi.LV_ConvertString("is not a valid player name to kick.")));
                 return;
             }
-        } else if (!Q_stricmp(arg1.c_str(), "map") && *sv_nextmap->string) {
-            level.m_voteString = va("%s %s; set next map \"%s\"", arg1.c_str(), arg2.c_str(), arg2.c_str());
-        } else {
-            level.m_voteString = va("%s %s", arg1.c_str(), arg2.c_str());
-        }
-
-        if (level.m_nextVoteTime) {
-            level.m_nextVoteTime = 0;
-            gi.SendConsoleCommand(va("%s", level.m_voteString.c_str()));
         }
 
         if (!Q_stricmp(arg1.c_str(), "g_gametype")) {
@@ -10044,7 +10206,7 @@ void Player::CallVote(Event *ev)
             );
             break;
         case VOTE_OPTION_TEXT:
-            if (strchr(arg2.c_str(), ';')) {
+            if (!IsVoteTextSafe(arg2.c_str())) {
                 HUDPrint(va("%s\n", gi.LV_ConvertString("Invalid vote text entered.")));
                 return;
             }
@@ -11943,6 +12105,18 @@ void Player::TickSprint()
     if (last_ucmd.rightmove || last_ucmd.upmove) {
         m_fLastSprintTime = 0;
     }
+}
+
+float Player::GetWalkSpeed() const
+{
+    if (g_protocol < PROTOCOL_MOHTA_MIN) {
+        // AA 1.11 walks at sv_walkspeed (registered "150", Linux 0x240029;
+        // ClientMove 0x288928 and, in noclip, 0x288954) and has no
+        // sv_walkspeedmult
+        return sv_walkspeed->value;
+    }
+
+    return sv_runspeed->value * sv_walkspeedmult->value;
 }
 
 float Player::GetRunSpeed() const

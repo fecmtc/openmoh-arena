@@ -752,8 +752,9 @@ Sentient::Sentient()
     charge_start_time = 0;
     poweruptype       = 0;
     poweruptimer      = 0;
-    // do better lighting on all sentients
-    edict->s.renderfx |= RF_EXTRALIGHT;
+    // Changed in OPM
+    //  No RF_EXTRALIGHT ("do better lighting on all sentients", from FAKK2):
+    //  stock never sets it (Linux 0x2b2d29, 0x2b2d38; SD-091).
     edict->s.renderfx |= RF_SHADOW;
     // sentients have precise shadows
     edict->s.renderfx |= RF_SHADOW_PRECISE;
@@ -3087,6 +3088,16 @@ void Sentient::FootstepMain(trace_t *trace, int iRunning, int iEquipment)
     vec3_t vPos;
     vec3_t midlegs;
     str    sSoundName;
+
+    if (g_gametype->integer != GT_SINGLE_PLAYER && !sv_netoptimize->integer) {
+        // Both PlayNonPvsSound calls below return at once in this case, so
+        // the only lasting effect is the equipment roll; keep it so the
+        // rand() stream (bullet spread uses it too) matches stock.
+        if (iEquipment) {
+            (void)random(); // stock's `random() < 0.3` equipment roll
+        }
+        return;
+    }
 
     VectorCopy(trace->endpos, vPos);
     sSoundName = "snd_step_";

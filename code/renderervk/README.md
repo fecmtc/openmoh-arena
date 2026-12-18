@@ -517,7 +517,7 @@ below are done.
   soundtrack (it only silenced them before), and `cg_tauntsounds 0` plays
   no taunt of another player (see Implementation notes, Sound system)
 - `r_fastSync` (2026-10-24, Plan 34, the renderer): JayRewd's pull request
-  #1 on MoHAA-Reloaded merged and reworked. `r_fastSync 1` (latched,
+  #1 on MoH-Reloaded merged and reworked. `r_fastSync 1` (latched,
   archived, default 0) presents with mailbox instead of immediate when
   `r_swapInterval` is 0 (the default): no tearing, every refresh shows the
   newest finished frame; immediate where there is no mailbox. The pull
@@ -577,7 +577,7 @@ below are done.
   same frames, no validation message, no SDL patch (see Performance,
   Present timing, and Implementation notes, SDL 3)
 - the internet server browser (2026-10-24, Plan 37, the engine's GameSpy
-  code): JayRewd's pull request #3 on MoHAA-Reloaded merged and reworked.
+  code): JayRewd's pull request #3 on MoH-Reloaded merged and reworked.
   Servers are queried while the masters still send their lists, 32 at a
   time (two lists share them) instead of 4 to 15 from `rate`, a server
   that doesn't answer in 0.4 s is asked once more (1 s), and the status
@@ -638,7 +638,11 @@ below are done.
   the press on average instead of 10.0 (95th percentile 12.3 instead of
   17.5), a click 3.1 instead of 6.1; at 250 with `cl_movefps 125` forward
   3.7 instead of 5.5; no command waits any more; at 250 with
-  `cl_movefps 100` nothing changes (see Performance, Command rate)
+  `cl_movefps 100` nothing changes (see Performance, Command rate). Since
+  2026-12-06 (issue #4) a reliable command gets one packet of its own,
+  not one every 8 ms until acknowledged; such a packet keeps the last
+  packet's eye info and command time, and the ping counts from the packet
+  that first carried the command
 - the temporal path (2026-10-26, Plan 41, the renderer; the user's request:
   what modern ambient occlusion and anti-aliasing need first): with
   `r_temporal 1` (latched, off by default) the 3D views of a frame are
@@ -960,6 +964,8 @@ below are done.
 | `vk_framelog.c` | the frame log (`r_vkFrameLog`, `vkframelog`): the per-frame exports timed, the backend's counters and GPU time of every frame, the dump (see Performance, Frame spikes) |
 | `vk_submit.c` | the submit thread (`r_vkSubmitThread 1`): submits and presents the frames, acquires the swapchain image of the next frame after each present, copies a frame drawn offscreen (see Implementation notes, Submit thread) |
 | `vk_output.c` | HDR output (`r_hdrOutput`): the window's HDR state (Vulkan surface formats, SDL), the swapchain's mode, paper white and peak, the 3D view's expansion parameters, the output pass (see Implementation notes, HDR output) |
+| `vk_radar.c` | the Competitive HUD radar's picture made on the GPU (`RE_RegisterRadar2D`, `RE_Radar2DHeight`): the floors' list copied to the GPU, the two kernels, the picture copied into its place in the 2D atlas as an upload (see Implementation notes, Radar picture) |
+| `vk_blur.c` | the Reloaded menus' blurred backdrop (`*frameblur`, `vk_frame_blur`): the frame halved twice by blits, a Gaussian there (two compute passes, `shaders/frame_blur.comp`), the quarter scaled into the image the menus stretch over the screen |
 | `vk_temporal.c` | the temporal path (`r_temporal 1`): the scene's images, render passes and pipeline layout, the depth pyramid, the composite into the frame (see Implementation notes, Temporal path) |
 | `tr_smp.c` | the render thread (`r_smp 1`): runs the back end's command lists handed over at `EndFrame`, the front end's waits for it (`R_FrontEndSync`), its start and stop with the renderer (see Implementation notes, Render thread) |
 | `tr_temporal.c` | the temporal path's views and history: the scene begins and ends, the camera's and the entities' last frame, the skinned entities' last bones (see Implementation notes, Temporal path) |
@@ -970,10 +976,12 @@ below are done.
 | `shaders/skinned.vert` | the vertex shader of skinned draws (skinning, `rgbGen lightingSpherical` and `tcGen environment`/`environmentmodel`), built with and without `gl_ClipDistance`; its outputs are `generic.vert`'s |
 | `shaders/effects.vert` | the vertex shader of the static geometry's draws with effects (deforms, `tcGen` and `tcMod`, `distFade`, static models' dynamic lights; see Implementation notes, Effects shader), built with and without `gl_ClipDistance`; its outputs are `generic.vert`'s |
 | `shaders/hiz_build.comp`, `shaders/taa_resolve.comp`, `shaders/temporal_composite.*`, `shaders/temporal_common.glsl` | the temporal path's passes after the scene (`hiz_build.comp` built three times: `PREPARE`, the default, `TAIL`; `taa_resolve.comp` the anti-aliasing) and what they and the passes to come that read its buffers share (included); `generic.*`, `skinned.vert` and `effects.vert` are also built with `TEMPORAL` defined for its scene |
+| `shaders/radar.comp`, `shaders/radar.glsl` | the radar's picture for a height: the whole picture (a thread a texel) and, built with `CHANGING`, a storey's change (a thread a cell that can change); `radar.glsl` holds the floor's alphas, the UI's own bytes (`RM_Paint`) with the division by 56 rounded as the CPU's |
+| `shaders/frame_blur.comp` | the menus' backdrop's Gaussian at a quarter of the screen: across into a half-float image, and built with `VERTICAL` down back into the quarter |
 | `shaders/output.frag` | HDR output's pass: the frame into the swapchain image, SDR, HDR10 (PQ) or scRGB, and the calibration screens' patterns; its vertex shader is `temporal_composite.vert` |
-| `shaders/compile_shaders.sh` | regenerates `vk_shaders.c`, `vk_shaders_temporal.c` and `vk_shaders_hdr.c` with `glslc` (an argument, `main`, `temporal` or `hdr`, writes only that one) |
-| `shaders/glslang_as_glslc.sh` | glslang standing in for `glslc` (`GLSLC=shaders/glslang_as_glslc.sh shaders/compile_shaders.sh`): maps the options and writes the words as `-mfmt=c` does; the arrays since 2026-10-31 come from glslang 16.6.0 this way |
-| `vk_shaders.c`, `vk_shaders_temporal.c`, `vk_shaders_hdr.c` | generated SPIR-V as C arrays (committed, so builds don't need `glslc`) |
+| `shaders/compile_shaders.sh` | regenerates `vk_shaders.c`, `vk_shaders_temporal.c`, `vk_shaders_hdr.c`, `vk_shaders_radar.c` and `vk_shaders_blur.c` with `glslc` (an argument, `main`, `temporal`, `hdr`, `radar` or `blur`, writes only that one) |
+| `shaders/glslang_as_glslc.sh` | glslang standing in for `glslc` (`GLSLC=shaders/glslang_as_glslc.sh shaders/compile_shaders.sh`): maps the options and writes the words as `-mfmt=c` does; the arrays since 2026-10-31 come from glslang 16.6.0 this way, but for the ambient occlusion's and `taa_resolve.comp`'s in `vk_shaders_temporal.c` (shaderc 2026.1's `glslc`) |
+| `vk_shaders.c`, `vk_shaders_temporal.c`, `vk_shaders_hdr.c`, `vk_shaders_radar.c`, `vk_shaders_blur.c` | generated SPIR-V as C arrays (committed, so builds don't need `glslc`; `vk_shaders_radar.c` and `vk_shaders_blur.c` from shaderc 2026.1's `glslc`) |
 | `tools/` | build-against-build screenshot comparison and performance scripts, view lists, the OpenGL check (see Testing) |
 | `WINDOWS_TESTING.md` | a tester's checklist for Windows: commands, cvars, what to send back |
 | `tr_immediate.c` | `glBegin`/`glEnd` emulation for debug and 2D drawing, emits indexed triangles or lines |
@@ -1076,7 +1084,7 @@ is needed for `r_vkValidation`.
 cmake -S . -B build-vk -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build-vk
 cd build-vk/RelWithDebInfo
-./openmohaa +set fs_basepath ~/Documents/moh \
+./mohreloaded +set fs_basepath ~/Documents/moh \
     +set fs_homepath /tmp/moh-home +set r_fullscreen 0 +set r_mode 3
 ```
 
@@ -1103,7 +1111,7 @@ Cvars of the backend:
 | `r_staticEffects` (default 1) | 0 leaves the static batches whose shaders deform vertexes or compute texture coordinates or colors per vertex to the CPU (tess) instead of the effects shader (see Implementation notes, Effects shader) |
 | `r_staticTerrain` (default 1) | 0 copies the LOD terrain's vertexes into tess every frame instead of drawing them from the terrain pool (see Implementation notes, Terrain) |
 | `r_terrainCache` (default 7) | bits: 1 the LOD terrain's geomorph leaves out the patches whose vertexes need no new height, 2 its merging leaves out the patches where nothing changed since every merge in them failed, 4 a patch's indexes are kept until its triangles change; 0 walks everything every frame (the same tessellation either way, see Implementation notes, Terrain) |
-| `r_batch2D` (default 3) | bits: 1 draws consecutive 2D pics, strings and triangles of one shader as one surface, 2 leaves out the boxes of `DrawBox` with alpha 0 (they change no pixel); 0 draws every 2D call as it comes (see Implementation notes, 2D batches) |
+| `r_batch2D` (default 3) | bits: 1 draws consecutive 2D pics, strings, triangles, polygons and boxes of one shader, or of the UI's atlas page (`RegisterImage2D`'s images, the boxes' white texel), as one surface across `Set2DWindow`, `RE_Scissor` and 2D color changes (the vertexes placed and clipped on the CPU, the color in each vertex; `tr_draw.c`, 2D batches), 2 leaves out the boxes of `DrawBox` with alpha 0 (they change no pixel); 0 draws every 2D call as it comes (see Implementation notes, 2D batches) |
 | `r_vkFrameLog` (latched, default 0) | the frame log: 1 records the last 131072 frames (larger values: that many), see `vkframelog` below and Performance, Frame spikes; 0 costs nothing |
 | `r_vkSubmitThread` (latched, archived, default 0) | 1: a thread submits and presents the frames and acquires the swapchain images, so the main thread never waits in `vkQueueSubmit`, `vkAcquireNextImageKHR` or `vkQueuePresentKHR` (see Implementation notes, Submit thread, and Performance, Submit thread); with the render thread (`r_smp 1`) the render thread submits its frames itself and the thread only presents them and acquires (Plan 53: 9,886 to 11,327 frames a second at the `dm/mohdm6` spot at 2560x1440, 13,098 to 16,450 at 1280x720). The swapchain then has 5 images without vsync, 3 with FIFO. The startup line `Vulkan present mode: ..., N swapchain images, N frames in flight, submit thread` says what is used |
 | `r_vkLatency` (default 0) | 1: `vkinfo` prints, since the last `vkinfo`, percentiles of each frame's input to its present, to the GPU done with it (its last timestamp on the CPU's clock through `VK_KHR_calibrated_timestamps`), with vsync and present ids to it seen shown (looked at without waiting after each present: up to a refresh late), and the main thread's frame times; the input time is the end of the main thread's `EndFrame` before the frame (the game reads its input at the start of the next `Com_Frame`). For measurements (see Performance, Less GPU wait). `r_vkSubmitThread 3` (tests): the render thread's frames handed over whole, as before Plan 53 |
@@ -1335,8 +1343,8 @@ code/renderervk/tools/glcheck.sh
 - `compare.sh`: writes the cfg (`shots.py`), runs it with two builds,
   `A` (the reference, default `base`: `renderer_base.so`, a copy of the
   build before) and `B` (default `vulkan`), with the engine binaries
-  `A_BIN` and `B_BIN` of `MOH_BINDIR` (default `openmohaa`; a wrapper
-  script `exec <dir>/openmohaa "$@"` runs a build with its own cgame.so,
+  `A_BIN` and `B_BIN` of `MOH_BINDIR` (default `mohreloaded`; a wrapper
+  script `exec <dir>/mohreloaded "$@"` runs a build with its own cgame.so,
   which is loaded from the binary's directory), through `run.sh`, then
   prints per channel the max and mean absolute difference and the number of
   differing pixels for every view (`tgadiff.py`), and writes PNG copies
@@ -1407,7 +1415,7 @@ the frames of a deterministic view are then identical to the bit, run
 after run, but for the lists that differ between two runs of the same
 build (snow, smoke, AI and vehicles, some near-camera pixels; the checks
 below name them). For an engine
-change, copy the old `openmohaa` under another name (`MOH_BIN=<name>
+change, copy the old `mohreloaded` under another name (`MOH_BIN=<name>
 run.sh vulkan <list>`, or the binary field of `cmplists.sh`); for a
 cgame change, give the old build its own directory and a wrapper.
 
@@ -3393,7 +3401,7 @@ The frame log of the Vulkan renderer records every frame with what
 happened in it. Off by default; `r_vkFrameLog` is latched, so:
 
 ```sh
-./openmohaa +set r_vkFrameLog 1 ...        # or in the console: r_vkFrameLog 1; vid_restart
+./mohreloaded +set r_vkFrameLog 1 ...      # or in the console: r_vkFrameLog 1; vid_restart
 ```
 
 then, in the console, `vkframelog clear` before what should be measured
@@ -5435,7 +5443,20 @@ packet with a new command only while that command's server time is less
 than 1000 / `cl_maxpackets` past the server time of the last packet's
 newest command, and sends at once when it is earlier (the grid started
 again); a packet without a new command (reliable commands only) and
-`cl_movefps 0` count real time as before. The grid's commands are a whole
+`cl_movefps 0` count real time as before. Since 2026-12-06 (issue #4) a
+reliable command newer than the last packet's (`p_reliableSequence`) gets
+one such packet, not one every 8 ms until acknowledged. Such a packet
+carries no new command (with `cl_packetdup 0` none, and no eye info), so
+it records the last packet's eye info and command time, the ones the
+server holds, instead of a stand-in (no eye offset, `cl.viewangles`) and
+0, and `CL_ParseSnapshot`'s ping skips it, counting from the packet that
+first carried the command. Measured on `metal` (the same code, 20 ms each
+way): with `cl_packetdup 0` the next packet's eye-info delta started from
+a value the server didn't hold after 19 of 19 such packets before, 0 of 23
+after; the ping read 8 to 9 ms low on 6 of 328 snapshots at
+`cl_packetdup 1` and up to 71 ms low on 34 of 328 at 0 before, never
+after (remote prediction's lead and the lagometer use it). The grid's
+commands are a whole
 step apart in server time, so at the defaults (`cl_maxpackets 125`, 8 ms;
 `cl_movefps` 85 to 125, 8 to 11 ms) each goes out in the frame that makes
 it. Counted in real time they didn't: a command made by a frame less than
@@ -7147,7 +7168,11 @@ thread, both and neither, vsync, the temporal path, the early submission
 levelshot, a resampled shot, the overdraw). With `r_smp 0` and bindless textures (`r_vkBindless 1`) a map load
 reports 84 messages (a descriptor set updated while a command buffer that
 binds it records): the same before this plan and before the merge
-(783b7414), none with `r_vkBindless 0`; not fixed here.
+(783b7414), none with `r_vkBindless 0`; not fixed here. Fixed since
+(2026-11-21, see Implementation notes, Bindless textures): the frame's
+bindless set was written after a draw bound it when the UI baked a font
+page mid-frame; the map load and the team page are clean under validation
+with `r_smp` 0 and 1.
 
 ### Coordinate conventions
 
@@ -7529,7 +7554,8 @@ selects the sample count (see Implementation notes).
     system after showing and toggling (SDL 2 did that inside). The modes
     listed come from `SDL_GetFullscreenDisplayModes`: under Wayland the
     output's own and SDL's emulated ones, fewer than Xwayland's list. The
-    swapchain size is `SDL_GetWindowSizeInPixels`.
+    swapchain size is `SDL_GetWindowSizeInPixels`, read on the main thread
+    once a frame (`vk_update_window`, see Render thread).
   - Native Wayland: SDL 3 picks it on a Wayland desktop whose compositor
     has fifo-v1 (KWin 6.6 has); the mouse's relative motion then comes
     straight from KWin's relative pointer (`dx_unaccel`), without
@@ -7897,7 +7923,9 @@ selects the sample count (see Implementation notes).
     the thread. The floating strings add polys to the scene
     (`RE_AddPolyToScene`): the front end's, not recorded. A font's shader
     is loaded by the front end before its string is recorded (files, the
-    hunk), with the thread idle.
+    hunk), with the thread idle, and every loaded font's again at a
+    registration (`R_ReloadFontShaders`), after the map load made them
+    stale: the thread draws the strings of a kept 2D list.
   - `RE_SetRenderTime` is a command too (`RB_SetRenderTime`: the 2D shader
     time, and the ghost textures' update and upload, on the thread).
   - Anything else that touches the back end's or Vulkan's state from the
@@ -7976,6 +8004,25 @@ selects the sample count (see Implementation notes).
     face, a world batch with a model's modelview). Serialising the
     hand-over (a test cvar that waited right after it) showed no
     differences, so the race was in the overlap.
+  - The window (2026-11-30): SDL's window calls are the main thread's.
+    `VKimp_EndFrame` (the gamma ramp with the focus, a fullscreen toggle)
+    runs at `RE_EndFrame`, not in `RB_SwapBuffers`, and waits for the
+    thread before a toggle. The window's size in pixels is read for the
+    thread once a frame (`vk_update_window` at `BeginFrame`,
+    `VK_GetDrawableSize`), its properties, for the HDR state, with its
+    surface.
+  - Sphere lights (2026-11-30, `r_fastentlight 0`): the back end traced
+    each lit entity's sun and lights (`CM_BoxTrace`, as the flares did)
+    and walked the leaves with `light_reference_count`, which
+    `R_GatherLightSources` uses on the main thread. The front end chooses
+    them now, after the view's surfaces are made (`R_SphereLights`): the
+    sun's trace and the lights that light the entity, in the back end's
+    order and no more than it takes, in the entity's `sphereLights`; how
+    the scene is lit is decided with it (`R_SphereSetupScene`). A debug
+    build running the old choice beside it found every light the same.
+  - The skin data (2026-11-30): the table is added to on the main thread
+    only, with the thread idle (`R_SkinTiki`), at a model's registration;
+    the back end only finds, and draws a model without on the CPU.
 - **Mid-frame flush.** `vk_read_pixels`, and uploads that don't fit in the
   staging buffer, submit what the frame recorded so far, wait for it and
   continue in the same command buffers (a new main-buffer "segment").
@@ -8026,7 +8073,8 @@ selects the sample count (see Implementation notes).
   which gives the draws a version (`drawGeometry_t::version`), and a draw
   with the same version, positions pointer, stride and vertex count as the
   previous one binds the copy made for it (the indexes too when they are
-  the same array and count; the dlight pass has its own). The copy is valid
+  the same array and count; the dlight pass draws without a version, as its
+  hit indexes change in one array). The copy is valid
   until the frame's vertex buffer is reused from its start (new frame,
   mid-frame flush). A constant color, and the texture coordinates of a
   unit that isn't used (the positions, which the shader ignores), are read
@@ -8064,14 +8112,23 @@ selects the sample count (see Implementation notes).
   twice (`generic_bindless_frag`, `-DBINDLESS`), the vertex shaders write
   the slots either way. A set is written at its frame's begin, when that
   frame is done, for the slots that changed since it was last written (a
-  pending frame's set can't be written); the frame being recorded has its
-  set written at once, so a texture made in a frame is drawn in it. A
-  free slot holds the default texture, the last slot (which the table
-  never hands out) is the default's, and a slot freed in the frame being
-  recorded isn't handed out again in it, since the frame's earlier draws
-  read it. Two edges: a texture respecified in a frame (the ghost textures)
-  shows its new contents to the frame's earlier draws too, and the
-  per-texture sets are still made (the fallback's path stays whole).
+  pending frame's set can't be written); the frame being recorded gets a
+  change at once, so a texture made in a frame is drawn in it. Its set is
+  written in place only until a draw of the command buffer binds it:
+  writing a bound set makes the command buffer invalid (validation: "was
+  destroyed or updated without UPDATE_AFTER_BIND"; the UI baking a font
+  page the first time it draws a size did that on the team page and the
+  connect screen). After that the change goes in the next of the frame
+  slot's `VK_TEXTURE_ARRAY_SETS` (4) sets, a copy of the current one with
+  the change, which the draws after bind and the frame keeps as its set;
+  the earlier draws keep theirs (`textureArrayCopies` in `vkinfo`, 5 or 6 in a
+  map load and the team page). With all four bound in the command buffer
+  the frame so far is submitted and waited for (`VK_FlushAndWait`), which
+  begins a command buffer with none bound. A free slot holds the default
+  texture, the last slot (which the table never hands out) is the
+  default's, and a slot freed in the frame being recorded isn't handed out
+  again in it. The per-texture sets are still made (the fallback's path
+  stays whole).
   Without the limits, dynamic indexing or stride 0 bindings (the
   per-instance fallback would read `firstInstance`), or with `r_vkBindless
   0`, the sets per texture as before.
@@ -8280,9 +8337,8 @@ selects the sample count (see Implementation notes).
   `R_FaceViewPlanes`; the sky's faces outside the view were tried on
   2026-10-23 and left in, see Performance, Busy moments). Brush models
   keep GL1's culling. `RE_LoadWorldMap` resets the view cluster (`tr.viewCluster`), as `RE_BeginRegistration`
-  does: the client loads a world without a registration when it connects
-  to another server from a game, and `R_MarkLeaves`, finding the old map's
-  last cluster again at the new map's first view, listed no leaf.
+  does: `R_MarkLeaves`, finding the old map's last cluster again at the new
+  map's first view, would list no leaf.
 - **Dynamic lights** (`r_fastdlights 0`, the default; `tr_light.c`,
   `vk_add_dlights`, `vk_set_lightmap_dlights`). GL1 relit the lightmap of
   every surface a light reached, texel by texel (`R_RealDlightFace`,
@@ -8403,8 +8459,10 @@ selects the sample count (see Implementation notes).
   of its surfaces has a shader that can be skinned on the GPU (`R_SkinPasses`), and
   those registered before the map load at the end of the registration
   (`R_SkinRegisteredModels`): its first draw used to add it, 0.6 ms more
-  than GL1 in that frame for a player model; the first draw still adds
-  what that missed (a custom shader). Everything is forgotten at each map
+  than GL1 in that frame for a player model; the back end only finds it
+  now, so what that misses (a model shown before a map is loaded) is
+  skinned on the CPU, and `r_gpuSkinning` turned on during a map adds the
+  registered models' at the next frame (`R_SkinBeginFrame`). Everything is forgotten at each map
   load (`R_ClearSkinData`, after `vk_finish`), which comes before the
   models the map's cgame registers. What changes every
   frame goes into the frame data, a 2 MB host-visible buffer per frame
@@ -8549,6 +8607,54 @@ selects the sample count (see Implementation notes).
   included (37 of the 40 boxes a frame in matches). Its state changes are
   kept, so the draws after it see the same state; with `r_measureOverdraw`
   (its fragments counted in the stencil buffer) the box is drawn.
+- **Radar picture** (`vk_radar.c`, `shaders/radar.comp`, `radar.glsl`;
+  `RE_RegisterRadar2D` in `tr_image.c`, `RE_Radar2DHeight` in `tr_draw.c`;
+  2026-11-18, the Vulkan half of `metal-reloaded`'s 5572f254). The
+  Competitive HUD's radar (`cl_uicomp.cpp`) lists each cell's floors once a
+  map and walk (`radar2D_t`) and gives them to the renderer; the picture for
+  a storey's height is then made on the GPU, a storey's change a number.
+  The list is copied to a storage buffer through the staging buffer (the
+  UI's memory given back at once). The picture is placed as
+  `RegisterImage2D`'s would be (`R_Image2D`: a room in the 2D atlas page,
+  or a texture of its own when too big for it) and drawn from there by the
+  same 2D path, so its pixels are the UI's own picture's: radar.comp writes
+  the room buffer, the room as the page holds it (its edge texels copied
+  around it, as `R_AtlasFill`'s), and `VK_UploadTextureGPU` copies it there
+  as an upload is copied (the upload command buffer, or the main one after
+  the draws that read the old texels, ending the render pass; compute in
+  the main command buffer makes the next draws bind everything again). The
+  whole picture (a new list): a thread a room texel. A storey's change: a
+  thread a cell of those that can change (more than one floor, or a side),
+  writing only its texels that do, then the room copied whole.
+  `RE_Radar2DHeight` is queued for the render thread with `r_smp` (a
+  command of the frame's list, never of a 2D list being made), so the main
+  thread no longer waits for the render thread at a storey's change as
+  `RegisterImage2D` does. **Exact:** every operation of `RM_Paint` rounded
+  on its own as x86-64's SSE does (`precise`: no fused multiply-add, no
+  reordering), the division by 56 corrected (`RM_Div56`: the quotient's
+  last 3 bits cleared, the exact remainder's quotient added; RADV's
+  division is up to 2.5 ulp off and needs it), checked over every float
+  height distance in [60, 125] by every shade (2,315,256,064 cases: 0
+  differ on RADV and llvmpipe; RADV's plain division differs in 161
+  distances), and in the game against a C copy of `RM_Paint` after every
+  paint. The UI hands the floors over at the load's end
+  (`UI_CompHud_LoadEnd`), after the load's other pictures, so the picture
+  takes the room the UI's own one would take: in the middle of the load it
+  took another room, and the page's sampling at another place differs by a
+  grey level in a few pixels (as the cursor's 65467930 found). Measured
+  (test-only timers; a stock 1.11 match, MoH Arena's obj_team2 at timescale
+  4, 43 to 45 storey changes, 1920x1080, 2 texels a cell: a 1124x626
+  picture, 10,481 cells that can change): a storey's change took the main
+  thread 1.27 ms mean (1.13 median, 6.5 max, 55 ms over the match) with
+  `r_smp`, its wait for the render thread included, 0.71 ms without, the
+  UI's worker 1.9 ms more (the floors listed again, the picture painted),
+  the GPU 79 µs (the upload's copy); now the main thread 0.2 µs with
+  `r_smp` (a queued command), 43 µs without (18 of them the recording, the
+  rest the open 2D batch drawn there), no worker, the GPU 104 µs (the
+  dispatch and the room's copy). At 2560x1440 (3 texels a cell): 2.13 ms
+  of the main thread and 171 µs of the GPU before, 0.2 µs and 203 µs now.
+  The load's end: the floors listed on the main thread (1.3 ms) and given
+  (0.2 to 0.6 ms: the list's copy, the whole picture recorded).
 - **Crosshair** (cgame's `CG_UpdateCrosshair` and `CG_DrawCrosshair` in
   `cg_drawtools.cpp`, the renderer's `DrawBoxes` in `tr_draw.c`; 2026-10-24,
   Plan 39, as on the `metal` branch, its bccff6f9). `ui_crosshair 1` (the
@@ -8563,14 +8669,29 @@ selects the sample count (see Implementation notes).
   `cg_crosshair_thickness` (2) are pixels at 1080 lines (CS2's default
   crosshair without its outline: arms two pixels thick and eight long, a
   gap of four), scaled with the screen's height as CS2 does it (rounded
-  to whole pixels, at least 1), and `cg_crosshair_color` is `RRGGBB` (a
+  half away from zero, at least 1 when above 0), and `cg_crosshair_color` is `RRGGBB` (a
   leading `#` too;
   anything else is white). The layout is worked out when cgame takes the
-  renderer's configuration (a map load, `vid_restart`), so a change of
-  the cvars shows after one of those, and a frame only draws. The arms sit
-  around a center square as wide as they are thick, the same whole number
-  of pixels from it on every side (the gap less half the thickness, at
-  least 1), so the crosshair is symmetric at any size. It shows where the
+  renderer's configuration (a map load, `vid_restart`) and, since
+  2026-11-15, when a crosshair cvar changes (`CG_DrawCrosshair` compares
+  the sum of their modification counts once a frame); a frame otherwise
+  only draws. Since 2026-11-15 laid out as CS2 draws its static cross, to
+  the pixel (checked against a CS2 screenshot: 0 of 3600 pixels differ):
+  around the screen's middle pixel (width / 2, height / 2) a line t thick
+  has (t + 1) / 2 pixels before it; the gap counts from that pixel, the
+  arms ending gap pixels before it and starting gap pixels after it (a
+  pixel sooner when t is odd), so at gap 0 they meet and a negative gap
+  draws as 0. Also CS2's other settings (`cg_crosshair_alpha`, `_outline`
+  0/1/2, `_outline_color`, `_outline_alpha`, `_dot`, `_t`, length 0 for
+  no arms, out-of-range values clamped where read): the outline, always
+  one pixel, round every piece or above and left of it (CS2's half
+  outline), is a second `DrawBoxes` call before the crosshair's, only when
+  on; pieces and strips are joined into boxes that don't overlap, the
+  outline cut away under the pieces (`CG_CrosshairUnion`), so nothing
+  blends twice where they meet, as in CS2. One difference stays: CS2 blends a see-through crosshair in linear
+  light (white at alpha 230 over grey 104 gives 246, here 240); at alpha
+  255 there is none. The client's `crosshair_import`/`_export`
+  (`cl_crosshair.c`) read and write CS2's share codes. It shows where the
   stock one did (`STAT_CROSSHAIR`, not with `PMF_NO_HUD` or at the
   intermission; the stock code's zoom test drew nothing without
   `STAT_CROSSHAIR`) and leaves the 2D color white, as the stock image's
@@ -9035,19 +9156,20 @@ selects the sample count (see Implementation notes).
 - **Frame log** (`vk_framelog.c`, `r_vkFrameLog`). When the cvar is set as
   the renderer starts, `GetRefAPI` returns wrappers of the exports that run
   every frame (the ones `tools/rtimer/rtimer.c` wraps, timed the same way)
-  instead of the exports; otherwise it returns them unchanged, and the only
-  trace of the log is one test of `vk_frameLog` per frame in
-  `VK_CollectTimestamps`. Each frame's record is filled at `EndFrame` from
-  the difference of `vkStats_t` since its `BeginFrame` (so the fence wait
-  at the start of the frame, in the first 2D call, and the acquire after
-  the present are in it; what the backend does between frames, a map load
-  with the pipelines created at its end, is no frame's, like the
-  registration time between frames, which `load` leaves out too; until
-  2026-10-18 it went to the first frame after it) and completed at the next `BeginFrame` (its
-  interval, the engine's time after it); the GPU timestamps come two frames
-  later, when the slot is reused (`VK_FrameLogGpu`, matched by frame
-  serial). Nothing of the frames, submissions, presents or acquires
-  changes; the wrappers cost about 15 µs per frame (two clock reads around
+  instead of the exports. With logging off, exports and swap commands stay
+  unchanged. Only the existing GPU and submit callbacks test
+  `vk_frameLog`. Without SMP the wrappers sample counters at
+  `BeginFrame` and `EndFrame`. With SMP the wrapped exports mark the
+  beginning of the frame in the command stream and request a logged swap.
+  The back end takes the difference there, even when the main thread has
+  started the next frame. It records the actual swap serial for delayed
+  GPU timestamps and submit jobs. The main thread completes the interval
+  at the next `BeginFrame`. An SMP dump joins outstanding render and submit
+  work. It does not wait for GPU queries (`gpu_end` zero means unavailable).
+  Before this fix, SMP log counters and present/GPU associations could be
+  missing or belong to another frame. Use synchronized `vkinfo` totals
+  for those older runs. In earlier measurements the wrappers cost about
+  15 µs per frame (two clock reads around
   each of the ~300 2D calls of the HUD) while the log is on.
 - **Shutdown and `vid_restart`.** `vk_shutdown` stops the submit thread
   (every frame handed over submitted first), waits for the device,
@@ -9161,7 +9283,13 @@ selects the sample count (see Implementation notes).
     data again when it was made without them, which the temporal shaders
     would read out of bounds). Not moved: CPU deforms, the effects
     shader's deforms, skeletal models skinned on the CPU, the terrain's
-    geomorphs. Portal views have no motion of their own.
+    geomorphs. Portal views have no motion of their own. The depth hack's
+    draws (the first-person weapon, its flash) have a projection of their
+    own when the game gives one (`refdef_t` `viewmodel_fov_x/y`,
+    `viewParms.vmProjection`, `RB_DepthHackProjection`): their last position
+    is through the last frame's of that one (`vk_set_prev_projection`,
+    `RB_TemporalPrevVmProjection`), so a weapon that moves with the camera
+    has no motion.
   - *After the scene* (`VK_TemporalResolve`): the depth pyramid
     (`R32G32_SFLOAT`, min and max view distance, level 0 half the
     framebuffer's size; the weapon and the sky at the far distance: they
@@ -9254,7 +9382,9 @@ selects the sample count (see Implementation notes).
     ladder's rung) was in it or not as the last frame's jitter had it and
     lost its history every few frames (the weapon and the sky are
     at the far distance in the pyramid, so what the weapon covered takes
-    none either). The history is read with Catmull-Rom (5 bilinear taps; at
+    none either). The history is read with Catmull-Rom (5 bilinear taps,
+    kept between the views' outer texel centers: past the views' edge,
+    which the history doesn't hold, the edge repeats; at
     a texel's center within 1/1024, a still camera, the texel alone since
     Plan 49: Catmull-Rom's weights are 0, 1, 0, 0 there,
     `vkt.linearSampler`), clipped in YCoCg toward the box of mean ± the
@@ -9631,6 +9761,10 @@ selects the sample count (see Implementation notes).
     `r_temporalShow` 9 and 10 (the composite reads what the queue would
     still be writing) and `r_aoNormals` (the occlusion then reads the
     scene's normals, the graphics queue's); switching drains first.
+    The semaphores don't order two frames' compute submissions, so each
+    compute command buffer begins with a barrier after the queue's work
+    before it: the last frame's compute wrote the history this one reads,
+    and reads what this one writes.
     `vkinfo`'s gpu frame no longer sees the occlusion (it times the
     graphics command buffers): compare wall time. Still frames match the
     synchronous path's within a level (the converged occlusion of two
@@ -10864,7 +10998,7 @@ Done:
     the build before, no validation message.
 
 34. `r_fastSync` (2026-10-24, see Status and Performance, Present timing;
-    the renderer): JayRewd's pull request #1 on MoHAA-Reloaded
+    the renderer): JayRewd's pull request #1 on MoH-Reloaded
     ("r_fastSync: prefer mailbox on Wayland when uncapped", against an
     acquire stall of immediate, 0.2 ms a frame in fullscreen, that its
     author saw on Wayland with NVIDIA) merged without conflicts, then
@@ -10922,7 +11056,7 @@ Done:
     Not taken: a patch of SDL that checks D-Bus every 100 ms (1.2 µs more;
     CI builds SDL from its tag and would have to patch it).
 37. The internet server browser (2026-10-24, JayRewd's pull request #3 on
-    MoHAA-Reloaded, "pipelined server discovery so the browser fills
+    MoH-Reloaded, "pipelined server discovery so the browser fills
     faster", merged as a654b3bc; see Status and Testing): kept the
     queries that start while the masters still send, 32 queries in flight
     shared by the lists, a first query of 0.4 s and a second for a server
@@ -11702,3 +11836,116 @@ variable-length array, checked with clang's `-Wvla`).
     textures' validation messages at a map load (above); the plan numbers
     50 to 52 of the `vulkan` branch (the occlusion's work) and of this one
     (the render thread, each stage cheaper) overlap since the merge.
+54. What Omaha changed in the temporal and output passes since the fork
+    (2026-11-21, the owner's request: port Omaha's ambient occlusion, TAA,
+    motion blur and their settings). This renderer forked from Omaha's
+    `vulkan` branch at f4550a54 (Plan 43); Plans 44 to 52 reached both, so
+    the effects' shaders and passes are the same code (every shader but
+    `output.frag` byte for byte). Taken from Omaha since:
+    - time going back is a cut (Omaha's d243cc60): when the scene's time is
+      less than the last frame's (Omaha's demo seeking in place; a guard
+      here: a whole real objective match, rounds included, 54,517 frames
+      with TAA, never went back), the temporal path starts a new history
+      for the camera and the
+      entities (it kept the old one when the camera landed within
+      `r_temporalCutDist`, so TAA, ambient occlusion and motion blur smeared
+      the frame before into the one after); a light flare's fade that starts
+      in the future restarts (`tr_flares.c`: a visible flare stayed hidden,
+      a hidden one shown, until the time caught up); swipes and ghost
+      textures take no negative step.
+    - `r_hdrOutputActive` (Omaha's 70c35fc5, read only): 1 while HDR output
+      runs on an HDR swapchain, 2 while the HDR look runs (`r_hdrOutput 2`
+      with the temporal path), 0 otherwise, for the client's Options (its
+      CALIBRATE button); worked out by the back end, set on the front end
+      (`vk_output_publish` from `RE_BeginFrame`; Omaha's 76939284).
+      Calibration refused (`r_hdrOutputTest 1` without HDR or the HDR look)
+      sets `r_hdrOutputTest` back to 0 on the front end too, the refusal
+      printed once (Omaha's fea286f5): the back end set the cvar from the
+      render thread with `r_smp 1`.
+    - `r_contrast` (Omaha's 843a74c0, 789b59f4 and fea286f5; archived,
+      default 1, 0.5 to 2, live): contrast of the whole picture (the 3D
+      view, the HUD, the menus) around mid gray of the gamma-encoded frame,
+      as a monitor's contrast, in the output pass (`output.frag`). An SDR
+      swapchain now always has the output pass (it was the HDR look's only;
+      `vko.hdrLook` keeps that mode's own behavior) and its images are color
+      attachments wherever the surface allows (without TRANSFER_SRC too); a
+      frame goes through the pass, drawn offscreen, while `r_contrast` isn't
+      1, decided as the frame begins (`VK_OutputBeginFrame`) and kept to its
+      present (a swapchain made again at present fills only its own fields,
+      `VK_OutputFillTarget`). Not on the calibration screens; screenshots
+      are taken before it, without it. At 1 the frames are drawn and sent
+      as before. Not taken: Omaha's `r_colorblind` (the owner's choice).
+      `vk_shaders_hdr.c` was made with this machine's glslc (shaderc
+      2026.1): `compile_shaders.sh` with it gives the other three files
+      other bytes than the glslang that made them, so they were left alone.
+    - `r_vibrance` (ours, the owner's request: CS2-style colour without
+      Enhanced Rendering; archived, default 1, 0 to 2, live): the colour
+      saturation of the whole picture in the output pass beside
+      `r_contrast` (after it): about BT.709 luma in linear light, the
+      composite's `r_saturation` math, over the HUD and the menus too, as a
+      graphics driver's Digital Vibrance or Saturation. Omaha has none (its
+      `r_saturation` is the 3D view's, with the temporal path). The frame's
+      grade (`vko.contrast`, `vko.vibrance`, `vko.gradeFrame`): a frame goes
+      through the pass while either isn't 1.
+    - Enhanced Rendering's rules (Omaha's 70c35fc5, the client's
+      `cl_effects.cpp` and `cl_effects_logic.h`, unit tested by
+      `test_effects_logic`): `r_taa`, `r_ao`, `r_motionBlur` or `r_dof`
+      (not in Omaha's rules: its menu has no depth of field) on turns
+      `r_temporal` on (latched: it starts with the next `vid_restart`);
+      `r_temporal` turned off turns the four off, so it doesn't come back.
+      Whether they change in the console or a config (in Options their rows
+      are off until it is on); the rules also run before every renderer
+      start, so the renderer never starts with an effect on and the path
+      off. Omaha's third rule (`r_hdrOutput` turned on from 0 turned
+      `r_temporal` on) is left out: Enhanced Rendering is the one master
+      switch (notuern's advice), which HDR doesn't turn on (HDR output
+      works without it, the 3D view at paper white; the HDR look needs it).
+      `r_saturation` and `r_hdrExpand` play no part: their defaults would
+      turn the path on for everyone.
+    - Better than Omaha's: the path only while something reads it
+      (`VK_TemporalSceneWanted`, notuern's advice to the owner: "just turning
+      on r_temporal ... has a per pixel frame cost that is fairly big").
+      With `r_temporal 1` and no effect on (no `r_taa`, `r_ao`,
+      `r_motionBlur`, `r_dof`, `r_temporalShow`, `r_temporalJitter`, HDR
+      output on an HDR swapchain or the HDR look), a frame's 3D views are
+      drawn as without the path (`vk_begin_scene` declines them, as it does
+      a view after the scene), and the readers' images left are freed
+      first. `r_saturation` alone doesn't keep the path (its default 1.1
+      would): the colours are 10 % richer only while an effect runs. Frames
+      of the `dm/mohdm6` room with no effect on are `r_temporal 0`'s to the
+      bit (the build before: 39 % of the pixels off by up to 5). Frame time
+      medians (Radeon 780M, uncapped, the room; off, then on with no effect
+      the build before and now): 1920x1080 0.383, 1.019, 0.399 ms;
+      2560x1440 0.609, 1.704, 0.632; 3840x2160 1.268, 3.591, 1.269. With
+      the effects both builds the same: TAA 2.08, 3.64, 8.30; ambient
+      occlusion HIGH 2.48, 4.33, 9.58; motion blur (still) 1.41, 2.39, 5.62;
+      depth of field 2.36, 3.86, 9.21; TAA, occlusion and blur 3.93, 6.89,
+      16.07 ms at the three sizes.
+    - The settings (Omaha's ENHANCEMENTS, 70c35fc5, as rows of the client's
+      Options page, `cl_uimain.cpp`): VIDEO's new ENHANCED RENDERING
+      section: Enhanced Rendering (`r_temporal`), Anti-Aliasing (TAA),
+      Ambient Occlusion OFF LOW MEDIUM HIGH ULTRA (`r_ao` and
+      `r_aoQuality` in one row), Motion Blur and Depth of Field OFF LOW
+      MEDIUM HIGH (with `r_motionBlurQuality`, `r_dofQuality`), HDR OFF HDR
+      HDR LOOK (`r_hdrOutput`) and Calibrate HDR (`r_hdrOutputTest 1`, on
+      while `r_hdrOutputActive` isn't 0 and nothing waits for APPLY); under
+      PICTURE's Brightness, Contrast (`r_contrast`). APPLY restarts the
+      video for `r_temporal` and `r_hdrOutput`. Enhanced Rendering is the
+      master switch (notuern's advice, passed on by the owner): the four
+      effects' rows are off, greyed and unclickable, while it is off (as
+      APPLY will take it: `OF_UNDER`), where Omaha hides them. The owner's
+      choices: one row an effect with its levels (not Omaha's switch and
+      quality rows), the section on VIDEO, depth of field added, no
+      colorblind mode. Omaha's
+      Modern UI calibration menu is not taken: this client's own screens
+      (`DrawHdr`) stay.
+    - Measured on this branch's machine (Radeon 780M, RADV, 1920x1080,
+      uncapped, the `dm/mohdm6` room at 448 -160 108, frame time medians
+      of `vkframelog`; the GPU column reads 0.015 to 0.025 ms on RADV, not
+      usable): `r_temporal 0` 0.383 ms, 1 alone 1.02, with `r_taa`, `r_ao`
+      and `r_motionBlur` 3.91; `r_contrast` 1 0.383 ms on this branch and
+      the one before, 1.2 0.557 (each twice, the builds alternated in the
+      same minutes). The effects one by one (the build before, the same
+      code): anti-aliasing 2.52, ambient occlusion LOW to ULTRA 2.82, 2.55,
+      2.79, 3.63 (`r_aoAsync 0`; HIGH with it 2.61), motion blur still 1.53,
+      depth of field 2.49, over 1.09 with the path alone.

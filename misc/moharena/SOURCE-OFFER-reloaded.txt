@@ -2,7 +2,7 @@ OpenMoH Arena - written offer for source code
 =============================================
 
 This package contains @PROGRAM@, built from OpenMoH Arena, a modified
-version of OpenMoHAA that includes work from MoHAA-Reloaded and Project:
+version of OpenMoHAA that includes work from MoH Reloaded and Project:
 Omaha. All three are free software under the GNU General Public License,
 version 2 or (at your option) any later version. The license is in
 COPYING.txt next to this file.

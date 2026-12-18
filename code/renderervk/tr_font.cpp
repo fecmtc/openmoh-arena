@@ -55,6 +55,12 @@ void R_ShutdownFont() {
         header_sgl = &s_loadedFonts_sgl[i];
         memset(header_sgl, 0, sizeof(*header_sgl));
     }
+
+    // Added: emptied with the tables, so a renderer that stays loaded (a
+    // dlclose need not unload it) fills the same slots again; every user
+    // loads its fonts again after a vid_restart
+    s_numLoadedFonts = 0;
+    s_numLoadedFonts_sgl = 0;
 }
 
 void R_SetFontHeightScale(float scale)
@@ -146,7 +152,7 @@ fontheader_sgl_t* R_LoadFont_sgl(const char* name)
         }
     }
 
-    if (s_numLoadedFonts >= MAX_LOADED_FONTS)
+    if (s_numLoadedFonts_sgl >= MAX_LOADED_FONTS)
     {
         ri.Printf(PRINT_WARNING, "LoadFont: Too many fonts loaded!  Couldn't load %s\n", name);
         return NULL;
@@ -511,6 +517,26 @@ fontheader_t* R_LoadFont(const char* name) {
     return header;
 }
 
+/*
+=============
+R_ReloadFontShaders
+
+At a registration (RE_BeginRegistration), once the shaders are made again:
+every font's shaders, which the map load left to be loaded again
+(r_sequencenumber), loaded here on the main thread with the render thread
+idle. Not at a string's draw: with r_smp the render thread draws the
+strings of a kept 2D list, and R_FindShader is the main thread's
+=============
+*/
+void R_ReloadFontShaders(void)
+{
+    int i;
+
+    for (i = 0; i < s_numLoadedFonts_sgl; i++) {
+        R_LoadFontShader(&s_loadedFonts_sgl[i]);
+    }
+}
+
 void R_LoadFontShader(fontheader_sgl_t* font)
 {
     int i;
@@ -521,7 +547,8 @@ void R_LoadFontShader(fontheader_sgl_t* font)
     save = r_sequencenumber;
     r_sequencenumber = -1;
     Com_sprintf(filename, sizeof(filename), "gfx/fonts/%s", font->name);
-    font->shader = R_FindShader(filename, -1, qfalse, qfalse, qfalse, qfalse);
+    // Added: a face the UI baked (RegisterImage2D) has no shader script: its image's 2D shader
+    font->shader = R_FindShader(filename, R_ShaderTextExists(filename) ? -1 : LIGHTMAP_2D, qfalse, qfalse, qfalse, qfalse);
     r_sequencenumber = save;
 
     if (!font->shader) {
@@ -568,6 +595,9 @@ void R_DrawString_sgl(fontheader_sgl_t* font, const char* text, float x, float y
     starty = y;
     if (pvVirtualScreen) {
         R_VirtualScreenScale(pvVirtualScreen, &fWidthScale, &fHeightScale, &fGlyphScale);
+        // Added: the string starts on a whole pixel, so glyphs a texel each stay sharp
+        startx = x = floorf(x * fWidthScale + 0.5f) / fWidthScale;
+        starty = y = floorf(y * fHeightScale + 0.5f) / fHeightScale;
     }
 
     if (!font) {
@@ -587,7 +617,7 @@ void R_DrawString_sgl(fontheader_sgl_t* font, const char* text, float x, float y
     }
 
     charHeight = s_fontHeightScale * font->height * s_fontGeneralScale;
-    R_Begin2D((shader_t*)font->shader, R2D_GLYPHS, 0, 0);
+    R_Begin2D((shader_t*)font->shader, 0, 0);
 
     for (i = 0; text[i]; i++) {
         unsigned char c;
@@ -635,7 +665,7 @@ void R_DrawString_sgl(fontheader_sgl_t* font, const char* text, float x, float y
 				font->indirection[c] = indirected;
             }
 
-            RB_CHECKOVERFLOW(4, 6);
+            R_2DReserve(4, 6);
 
             loc = &font->locations[indirected];
 
@@ -662,6 +692,11 @@ void R_DrawString_sgl(fontheader_sgl_t* font, const char* text, float x, float y
             tess.xyz[tess.numVertexes + 3][0] = x + s_fontGeneralScale * loc->size[0] * 256.0;
             tess.xyz[tess.numVertexes + 3][1] = y + charHeight;
             tess.xyz[tess.numVertexes + 3][2] = s_fontZ;
+
+            // the 2D color (a global color's stage reads it there)
+            for (v = 0; v < 4; v++) {
+                Com_Memcpy(tess.vertexColors[tess.numVertexes + v], backEnd.color2D, 4);
+            }
 
             // indices
             tess.indexes[tess.numIndexes] = tess.numVertexes;
@@ -935,7 +970,7 @@ static void R_LoadFontShaders(fontheader_t* font) {
 }
 
 void R_DrawString(fontheader_t* font, const char* text, float x, float y, int maxlen, const float *pvVirtualScreen) {
-    if (glConfig.smpActive && !R_OnRenderThread()) {
+    if (R_2DQueued()) {
         string2DCommand_t *cmd;
         size_t len = strlen(text);
 
@@ -943,7 +978,7 @@ void R_DrawString(fontheader_t* font, const char* text, float x, float y, int ma
         if (len > 8191) {
             len = 8191;
         }
-        cmd = (string2DCommand_t *)R_GetCommandBuffer((int)(sizeof(*cmd) + PAD(len + 1, sizeof(void *))));
+        cmd = (string2DCommand_t *)R_2DCommandBuffer((int)(sizeof(*cmd) + PAD(len + 1, sizeof(void *))));
         if (!cmd) {
             return;
         }
@@ -988,8 +1023,8 @@ float R_GetFontStringWidth_sgl(const fontheader_sgl_t* font, const char* s)
 
     for (i = 0; s[i]; i++)
     {
-        int indirected;
-        char c = *s;
+        int           indirected;
+        unsigned char c = (unsigned char)s[i];
 
         if (c == '\t')
         {

@@ -21,9 +21,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "cg_local.h"
+#include "cg_remotepredict.h"
+#include "cg_viewkick.h"
 #include "cg_parsemsg.h"
-// Added in MoH Arena: the limits of cg_fov in the modern UI
-#include "../qcommon/moharena_limits.h"
 
 //============================================================================
 
@@ -230,6 +230,80 @@ static void CG_OffsetThirdPersonView(void)
 
 /*
 ===============
+CG_ViewModelSettings
+
+cg_viewmodel_movedrop (Options' Weapon Dip) scales how far the first-person
+weapon dips and pulls back while moving (CG_CalcViewModelMovement), from 0
+(not at all, like CS2) to 1 (the game's own). Called once a frame: it only
+compares the modification count until the setting changes
+===============
+*/
+static float vmMoveDrop = 1;
+static int   vmMoveDropModCount = -1;
+
+void CG_ViewModelSettings(void)
+{
+    float v;
+
+    if (cg_viewmodel_movedrop->modificationCount == vmMoveDropModCount) {
+        return;
+    }
+
+    v = cg_viewmodel_movedrop->value;
+    if (!(v >= 0.0f && v <= 1.0f)) {
+        // out of range (or not a number): the nearest limit
+        v = v > 1.0f ? 1.0f : v < 0.0f ? 0.0f : 0;
+        cgi.Cvar_Set(cg_viewmodel_movedrop->name, va("%g", v));
+    }
+
+    vmMoveDrop         = v;
+    vmMoveDropModCount = cg_viewmodel_movedrop->modificationCount;
+}
+
+/*
+===============
+CG_ViewModelMoveDrop
+
+cg_viewmodel_movedrop as CG_ViewModelSettings took it: 0 to 1
+===============
+*/
+float CG_ViewModelMoveDrop(void)
+{
+    return vmMoveDrop;
+}
+
+/*
+===============
+CG_MirrorViewModel
+
+With cg_righthand 0, the first-person model (and what is attached to it, the
+weapon) is mirrored across the plane of the view's forward and up axes: the
+same picture, flipped left to right. The renderer turns the culling of a
+first-person model with a mirrored axis around
+===============
+*/
+void CG_MirrorViewModel(refEntity_t *pREnt)
+{
+    const float *vLeft = cg.refdef.viewaxis[1];
+    vec3_t       vDelta;
+    int          i;
+
+    VectorSubtract(pREnt->origin, cg.refdef.vieworg, vDelta);
+    VectorMA(pREnt->origin, -2.0f * DotProduct(vDelta, vLeft), vLeft, pREnt->origin);
+    VectorSubtract(pREnt->lightingOrigin, cg.refdef.vieworg, vDelta);
+    VectorMA(pREnt->lightingOrigin, -2.0f * DotProduct(vDelta, vLeft), vLeft, pREnt->lightingOrigin);
+
+    for (i = 0; i < 3; i++) {
+        // VectorMA evaluates its scale once per component, after writing the
+        // earlier ones into this same axis: take the distance first
+        const float fDist = DotProduct(pREnt->axis[i], vLeft);
+
+        VectorMA(pREnt->axis[i], -2.0f * fDist, vLeft, pREnt->axis[i]);
+    }
+}
+
+/*
+===============
 CG_OffsetFirstPersonView
 
 ===============
@@ -422,7 +496,8 @@ void CG_OffsetFirstPersonView(refEntity_t *pREnt, qboolean bUseWorldPosition)
 
             VectorMA(origin, fPhase, vLeft, origin);
 
-            fPhase = sin(cg.fCurrentViewBobPhase - 0.94);
+            // stock 1.11's phase offset (cgamex86.dll 0x300775cc)
+            fPhase = sin(cg.fCurrentViewBobPhase - 0.9424778f);
             fPhase = (fabs(fPhase) - 0.5) * cg.fCurrentViewBobAmp * 0.06;
 
             if (fPhase > 16.0) {
@@ -472,6 +547,7 @@ void CG_OffsetFirstPersonView(refEntity_t *pREnt, qboolean bUseWorldPosition)
         VectorMA(pREnt->origin, vDelta[0], mat[0], pREnt->origin);
         VectorMA(pREnt->origin, vDelta[1], mat[1], pREnt->origin);
         VectorMA(pREnt->origin, vDelta[2], mat[2], pREnt->origin);
+
     }
 
     VectorCopy(origin, cg.playerHeadPos);
@@ -484,7 +560,11 @@ CG_CalcFov
 Fixed fov at intermissions, otherwise account for fov variable and zooms.
 ====================
 */
-#define WAVE_AMPLITUDE 1
+// the field of view of the first-person weapon (cg_fov's default)
+#define CG_VIEWMODEL_FOV 80.0f
+
+// 1.25 in stock 1.11 (cgamex86.dll 0x3004944d, the double at 0x30077608)
+#define WAVE_AMPLITUDE 1.25
 #define WAVE_FREQUENCY 0.4
 
 static int CG_CalcFov(void)
@@ -523,37 +603,35 @@ static int CG_CalcFov(void)
     // set it
     cg.refdef.fov_x    = fov_x;
     cg.refdef.fov_y    = fov_y;
+
+    if (cg.camera_fov != CG_VIEWMODEL_FOV && !cg.predicted_player_state.stats[STAT_INZOOM]
+        && !(cg.snap->ps.pm_flags & PMF_CAMERA_VIEW)) {
+        // the first-person weapon keeps cg_fov's default whatever cg_fov is (like CS2's,
+        // which has its own): its field of view made the way the scene's is. Zoomed or
+        // through a camera, the scene's
+        float vm_fov_x, vm_fov_y;
+
+        if (fov_ratio == 1) {
+            vm_fov_x = CG_VIEWMODEL_FOV;
+        } else {
+            vm_fov_x = RAD2DEG(atan(tan(DEG2RAD(CG_VIEWMODEL_FOV / 2.0)) * fov_ratio)) * 2.0;
+        }
+        x        = cg.refdef.width / tan(vm_fov_x / 360 * M_PI);
+        vm_fov_y = atan2(cg.refdef.height, x);
+        vm_fov_y = vm_fov_y * 360 / M_PI;
+        if (inwater) {
+            vm_fov_x += v;
+            vm_fov_y -= v;
+        }
+
+        cg.refdef.viewmodel_fov_x = vm_fov_x;
+        cg.refdef.viewmodel_fov_y = vm_fov_y;
+    }
     cg.fRefFovXCos     = cos(fov_x / 114.0f);
     cg.fRefFovXSin     = sin(fov_x / 114.0f);
     cg.fRefFovYCos     = cos(fov_y / 114.0f);
     cg.fRefFovYSin     = sin(fov_y / 114.0f);
     cg.zoomSensitivity = cg.refdef.fov_y / 75.0;
-
-    /*
-     * Changed in Omaha: cg_zoomSensitivity mode for modern UI (ui_legacy 0):
-     *   off    -> 1.0 (no FOV scale)
-     *   legacy -> fov_y / 75 (retail Quake)
-     *   screen -> tan(zoom/2)/tan(hip/2) (screen-distance)
-     * Legacy UI always uses fov_y/75.
-     */
-    // Changed in MoH Arena: "legacy", an empty value and an unknown value all keep the original line above
-    if (CG_ModernUI() && cg_zoomSensitivity) {
-        if (!Q_stricmp(cg_zoomSensitivity->string, "off")) {
-            cg.zoomSensitivity = 1.0f;
-        } else if (!Q_stricmp(cg_zoomSensitivity->string, "screen")) {
-            float hipFov = cg_fov ? cg_fov->value : 80.0f;
-            float zoomFov = cg.camera_fov;
-
-            if (hipFov < 1.0f) {
-                hipFov = 1.0f;
-            }
-            if (zoomFov < 1.0f) {
-                zoomFov = 1.0f;
-            }
-            cg.zoomSensitivity =
-                (float)(tan(DEG2RAD(zoomFov * 0.5)) / tan(DEG2RAD(hipFov * 0.5)));
-        }
-    }
     return inwater;
 }
 
@@ -606,6 +684,7 @@ static int CG_CalcViewValues(void)
 {
     playerState_t *ps;
     float          SoundAngles[3];
+    float          kick[2];
 
     memset(&cg.refdef, 0, sizeof(cg.refdef));
 
@@ -620,44 +699,11 @@ static int CG_CalcViewValues(void)
 
     cg.refdefViewAngles[2] += ps->fLeanAngle * 0.1;
 
+    CG_ViewKick_Frame(kick);
     if (cg.snap->ps.stats[STAT_HEALTH] > 0) {
         VectorSubtract(cg.refdefViewAngles, cg.predicted_player_state.damage_angles, cg.refdefViewAngles);
-        cg.refdefViewAngles[0] += cg.viewkick[0];
-        cg.refdefViewAngles[1] += cg.viewkick[1];
-
-        if (cg.viewkick[0] || cg.viewkick[1]) {
-            int   i;
-            float fDecay;
-
-            for (i = 0; i < 2; i++) {
-                fDecay = cg.viewkick[i] * cg.viewkickRecenter;
-                if (fDecay > cg.viewkickMaxDecay) {
-                    fDecay = cg.viewkickMaxDecay;
-                } else if (fDecay < -cg.viewkickMaxDecay) {
-                    fDecay = -cg.viewkickMaxDecay;
-                }
-
-                if (fabs(fDecay) < cg.viewkickMinDecay) {
-                    if (fDecay > 0.0) {
-                        fDecay = cg.viewkickMinDecay;
-                    } else {
-                        fDecay = -cg.viewkickMinDecay;
-                    }
-                }
-
-                if (cg.viewkick[i] > 0.0) {
-                    cg.viewkick[i] -= fDecay * (float)cg.frametime / 1000.0;
-                    if (cg.viewkick[i] < 0.0) {
-                        cg.viewkick[i] = 0.0;
-                    }
-                } else {
-                    cg.viewkick[i] -= fDecay * (float)cg.frametime / 1000.0;
-                    if (cg.viewkick[i] > 0.0) {
-                        cg.viewkick[i] = 0.0;
-                    }
-                }
-            }
-        }
+        cg.refdefViewAngles[0] += kick[0];
+        cg.refdefViewAngles[1] += kick[1];
     }
 
     // FIXME: fffx screen shake on win32 builds?
@@ -702,34 +748,22 @@ static int CG_CalcViewValues(void)
 
     // if we are in a camera view, we take our audio cues directly from the camera
     if (ps->pm_flags & PMF_CAMERA_VIEW) {
-        vec3_t fpOrigin, fpAngles;
+        // Set the aural position to that of the camera
+        VectorCopy(cg.camera_origin, cg.refdef.vieworg);
 
-        /* Added in Omaha: client-side first-person chase override. */
-        // Added in MoH Arena: in both UIs. CG_SpectateFP_Wanted decides: the server's first-person switch,
-        //  else the modern UI's cvar
-        if (CG_SpectateFP_CalcEye(fpOrigin, fpAngles)) {
-            VectorCopy(fpOrigin, cg.refdef.vieworg);
-            VectorCopy(fpAngles, cg.refdefViewAngles);
-            /* Fixed in Omaha: keep head/sound anchors in sync with FP eye (was chase height). */
-            VectorCopy(cg.refdef.vieworg, cg.playerHeadPos);
-        } else {
-            // Set the aural position to that of the camera
-            VectorCopy(cg.camera_origin, cg.refdef.vieworg);
+        // Set the aural axis to the camera's angles
+        VectorCopy(cg.camera_angles, cg.refdefViewAngles);
 
-            // Set the aural axis to the camera's angles
-            VectorCopy(cg.camera_angles, cg.refdefViewAngles);
+        if (cg_protocol >= PROTOCOL_MOHTA_MIN && (ps->pm_flags & PMF_DAMAGE_ANGLES)) {
+            // Handle camera shake
+            VectorSubtract(cg.refdefViewAngles, cg.predicted_player_state.damage_angles, cg.refdefViewAngles);
+        }
 
-            if (cg_protocol >= PROTOCOL_MOHTA_MIN && (ps->pm_flags & PMF_DAMAGE_ANGLES)) {
-                // Handle camera shake
-                VectorSubtract(cg.refdefViewAngles, cg.predicted_player_state.damage_angles, cg.refdefViewAngles);
-            }
-
-            if (ps->camera_posofs[0] || ps->camera_posofs[1] || ps->camera_posofs[2]) {
-                vec3_t vAxis[3], vOrg;
-                AnglesToAxis(cg.refdefViewAngles, vAxis);
-                MatrixTransformVector(ps->camera_posofs, vAxis, vOrg);
-                VectorAdd(cg.refdef.vieworg, vOrg, cg.refdef.vieworg);
-            }
+        if (ps->camera_posofs[0] || ps->camera_posofs[1] || ps->camera_posofs[2]) {
+            vec3_t vAxis[3], vOrg;
+            AnglesToAxis(cg.refdefViewAngles, vAxis);
+            MatrixTransformVector(ps->camera_posofs, vAxis, vOrg);
+            VectorAdd(cg.refdef.vieworg, vOrg, cg.refdef.vieworg);
         }
 
         // copy view values
@@ -771,6 +805,7 @@ void CG_EyeAngles(vec3_t *o_vAngles)
     (*o_vAngles)[0] = cg.refdefViewAngles[0];
     (*o_vAngles)[1] = cg.refdefViewAngles[1];
     (*o_vAngles)[2] = cg.refdefViewAngles[2];
+    CG_ViewKick_Eyes(*o_vAngles);
 }
 
 float CG_SensitivityScale()
@@ -888,6 +923,9 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
         return;
     }
 
+    // Added: remote prediction reads every new snapshot as it arrives
+    CG_RP_BeginFrame();
+
     // this counter will be bumped for every valid scene we generate
     cg.clientFrame++;
 
@@ -906,41 +944,20 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
         // no entities should be marked as interpolating
     }
 
-    // Changed in MoH Arena: the modern UI has its own limits, for the size of the view;
-    //  cg_fov is written only when its value has to change
-    if (CG_ModernUI()) {
-        char fovText[MOHARENA_FOV_TEXT_MAX];
-        int  fovWidth;
-        int  fovHeight;
-
-        fovWidth  = cg.refdef.width;
-        fovHeight = cg.refdef.height;
-        if (!fovWidth || !fovHeight) {
-            // no view was built yet
-            fovWidth  = cgs.glconfig.vidWidth;
-            fovHeight = cgs.glconfig.vidHeight;
-        }
-
-        if (MoHArena_ClampFov(cg_fov->string, fovWidth, fovHeight, fovText, sizeof(fovText))) {
-            cgi.Cvar_Set("cg_fov", fovText);
-        }
-    } else {
-        //
-        // Added in OPM
-        //  Clamp the fov to avoid artifacts
-        if (cg_fov->value < 65) {
-            cgi.Cvar_Set("cg_fov", "65");
-        } else if (cg_fov->value > 120) {
-            cgi.Cvar_Set("cg_fov", "120");
-        }
+    //
+    // Added in OPM
+    //  Clamp the fov to avoid artifacts
+    if (cg_fov->value < 65) {
+        cgi.Cvar_Set("cg_fov", "65");
+    } else if (cg_fov->value > 120) {
+        cgi.Cvar_Set("cg_fov", "120");
     }
+
+    // the first-person weapon's dip while moving (Weapon Dip)
+    CG_ViewModelSettings();
 
     // update cg.predicted_player_state
     CG_PredictPlayerState();
-
-    /* Added in Omaha: rebuild FP spectate synthetic state before view/camera. */
-    // Added in MoH Arena: in both UIs, for the server's first-person switch (CG_SpectateFP_Wanted)
-    CG_SpectateFP_Update();
 
     // build cg.refdef
     CG_CalcViewValues();
@@ -1057,6 +1074,9 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
     // Added in OPM
     CG_ProcessPlayerModel();
 
+    // Added in Reloaded: the player aimed at, tagged in place of their head icon
+    CG_TeamTagFrame();
+
     // build the render lists
     if (!cg.hyperspace) {
         CG_AddPacketEntities(); // after calcViewValues, so predicted player state is correct
@@ -1071,11 +1091,6 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
 
     // update audio positions
     cgi.S_Respatialize(cg.snap->ps.clientNum, cg.SoundOrg, cg.SoundAxis);
-
-    // make sure the lagometerSample and frame timing isn't done twice when in stereo
-    if (stereoView != STEREO_RIGHT) {
-        CG_AddLagometerFrameInfo();
-    }
 
     CG_UpdateTestEmitter();
     CG_AddPendingEffects();

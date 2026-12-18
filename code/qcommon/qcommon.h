@@ -295,70 +295,13 @@ typedef struct {
 #endif
 } netchan_t;
 
-/*
-Packet profiling
-*/
-
-#define NETPROF_PACKET_FRAGMENTED 1
-#define NETPROF_PACKET_DROPPED    2
-#define NETPROF_PACKET_MESSAGE    4
-
-#define NETPROX_MAX_PACKETS       64
-
-typedef struct {
-	int updateTime;
-	int size;
-	int flags;
-} netprofpacket_t;
-
-typedef struct {
-	int updateTime;
-	int index;
-	netprofpacket_t packets[NETPROX_MAX_PACKETS];
-
-	// Timing
-	int lastCalcTime;
-	int lowestUpdateTime;
-	int highestUpdateTime;
-
-	// Accumulators
-	int totalPackets;
-	int totalSize;
-	int numFragmented;
-	int numDropped;
-	int numConnectionLess;
-	int totalBytesConnectionLess;
-
-	// Rates
-	int packetsPerSec;
-	int bytesPerSec;
-
-	// Percentages
-	int percentFragmented;
-	int percentDropped;
-	int percentConnectionLess;
-
-	float latency;
-} netprofpacketlist_t;
-
-typedef struct {
-	qboolean initialized;
-	int rate;
-	netprofpacketlist_t downstream;
-	netprofpacketlist_t upstream;
-} netprofclient_t;
-
 void Netchan_Init( int qport );
 void Netchan_Setup(netsrc_t sock, netchan_t *chan, netadr_t adr, int qport, int challenge, qboolean compat);
 
-void Netchan_Transmit( netchan_t *chan, size_t length, const byte *data, netprofpacketlist_t *packetlist );
-void Netchan_TransmitNextFragment( netchan_t *chan, netprofpacketlist_t *packetlist );
+void Netchan_Transmit( netchan_t *chan, size_t length, const byte *data );
+void Netchan_TransmitNextFragment( netchan_t *chan );
 
-qboolean Netchan_Process( netchan_t *chan, msg_t *msg, netprofpacketlist_t *packetlist );
-
-void NetProfileAddPacket(netprofpacketlist_t* list, size_t size, int flags);
-void NetProfileSetPacketFlags(netprofpacketlist_t* list, int flags);
-void NetProfileCalcStats(netprofpacketlist_t* list, int time);
+qboolean Netchan_Process( netchan_t *chan, msg_t *msg );
 
 /*
 ==============================================================
@@ -805,6 +748,7 @@ long	FS_FOpenFileRead(const char* filename, fileHandle_t* file, qboolean uniqueF
 // file IO goes through FS_ReadFile, which Does The Right Thing already.
 
 int		FS_FileIsInPAK(const char *filename, int *pChecksum );
+qboolean	FS_FileInGamePak(const char *filename);
 // returns 1 if a file is in the PAK file, otherwise -1
 
 size_t	FS_Write( const void *buffer, size_t len, fileHandle_t f );
@@ -816,6 +760,15 @@ void	FS_FCloseFile( fileHandle_t f );
 // note: you can't just fclose from another DLL, due to MS libc issues
 
 long		FS_ReadFileEx(const char* qpath, void** buffer, qboolean quiet);
+
+// Added: files compiled in (the client's, cmake/utils/embed_files.cmake),
+// read when no file on disk or in a pak has the name, pure or not, and listed
+typedef struct builtinFile_s {
+	const char			*name;
+	const unsigned char	*data;
+	int					size;
+} builtinFile_t;
+void		FS_SetBuiltinFiles(const builtinFile_t *files);
 long		FS_ReadFile(const char* qpath, void** buffer);
 const char	*FS_Gamedir( void );
 // returns the length of the file
@@ -895,12 +848,10 @@ void FS_Remove( const char *osPath );
 void FS_Remove_HomeData( const char *homePath );
 
 void	FS_FilenameCompletion( const char *dir, const char *ext,
-		qboolean stripExt, void(*callback)(const char *s), qboolean allowNonPureFilesOnDisk );
+		qboolean stripExt, void(*callback)(const char *s), qboolean allowNonPureFilesOnDisk, qboolean wantSubs );
 
 const char* FS_GetCurrentGameDir();
 void	FS_GetRelativeFilename( const char *currentDirectory, const char *absoluteFilename, char *out, size_t destlen );
-
-void FS_FileTime(const char* filename, char* date, char* size);
 
 void FS_CorrectCase(char* path);
 
@@ -927,7 +878,7 @@ void Field_Clear( field_t *edit );
 void Field_AutoComplete( field_t *edit );
 void Field_CompleteKeyname( void );
 void Field_CompleteFilename( const char *dir,
-		const char *ext, qboolean stripExt, qboolean allowNonPureFilesOnDisk );
+		const char *ext, qboolean stripExt, qboolean allowNonPureFilesOnDisk, qboolean wantSubs );
 void Field_CompleteCommand( char *cmd,
 		qboolean doCommands, qboolean doCvars );
 void Field_CompletePlayerName( const char **names, int count );
@@ -1019,6 +970,8 @@ qboolean	Com_IsVoipTarget(uint8_t *voipTargets, int voipTargetsSize, int clientN
 void		Com_StartupVariable( const char *match );
 // Added in MoH Arena: qtrue when the game was started with the modern UI (ui_legacy 0)
 qboolean	MoHArena_ModernUI( void );
+// Added in MoH Arena: qtrue when the Reloaded build was started with ui_legacy 1 (the stock HUD)
+qboolean	MoHArena_LegacyUI( void );
 // checks for and removes command line "+set var arg" constructs
 // if match is NULL, all set commands will be executed, otherwise
 // only a set with the exact name.  Only used during startup.
@@ -1037,7 +990,6 @@ void	Com_PresentMark( uint64_t token );
 extern	cvar_t	*paused;
 extern	cvar_t	*config;
 extern	cvar_t	*fps;
-extern	cvar_t	*fps_location;
 extern	cvar_t	*developer;
 extern	cvar_t	*com_dedicated;
 extern	cvar_t	*com_speeds;
@@ -1217,23 +1169,19 @@ void CL_InitKeyCommands( void );
 void CL_Init( void );
 void CL_Disconnect();
 void CL_AbnormalDisconnect();
+void SCR_AbortUpdate( void );	// Added: an error ended the frame (Com_Error)
 void CL_Shutdown(const char *finalmsg, qboolean disconnect, qboolean quit);
-qboolean CL_FinishedIntro(void);
 qboolean CL_CommandPerFrame(void);	// cl_movefps 0: frames of 1 ms or more (Com_Frame)
-void CL_FinishedStartStage(void);
 void CL_SetFrameNumber(int frameNumber);
 void CL_Frame( int msec );
 qboolean CL_GameCommand( void );
 void CL_KeyEvent (int key, qboolean down, unsigned time);
 
-void CL_Key_ForceCommand(int key, unsigned int time);
 
 void CL_CharEvent( int key );
 // char events are for field typing, not game control
 
 void CL_GetMouseState( int *x, int *y, unsigned int *buttons );
-
-void CL_SetMousePos( int x, int y );
 
 void CL_MouseEvent( int dx, int dy, int time );
 
@@ -1262,9 +1210,6 @@ void CL_CDDialog( void );
 
 void CL_FlushMemory( void );
 // dump all memory on an error
-
-void CL_ShutdownAll(qboolean shutdownRef);
-// shutdown client
 
 void CL_InitRef(void);
 // initialize renderer interface
@@ -1352,7 +1297,8 @@ typedef enum {
 	SE_MOUSE,	// evValue and evValue2 are reletive signed x / y moves
 	SE_JOYSTICK_AXIS,	// evValue is an axis number and evValue2 is the current state (-127 to 127)
 	SE_CONSOLE,	// evPtr is a char*
-	SE_PACKET	// evPtr is a netadr_t followed by data bytes to evPtrLength
+	SE_PACKET,	// evPtr is a netadr_t followed by data bytes to evPtrLength
+	SE_CLEAR_KEYS	// lose focus after preceding input has been dispatched
 } sysEventType_t;
 
 typedef struct {
@@ -1402,8 +1348,9 @@ void	Sys_Print( const char *msg );
 // Sys_Milliseconds should only be used for profiling purposes,
 // any game related timing information should come from event timestamps
 int		Sys_Milliseconds (void);
-// a monotonic clock in microseconds (the fps counter) and in nanoseconds
-// (the frame limiter's deadlines)
+// the same monotonic clock in microseconds (the fps counter) and in nanoseconds
+// (the frame limiter's deadlines):
+// Sys_Milliseconds() == Sys_Microseconds() / 1000 == Sys_Nanoseconds() / 1000000
 int64_t	Sys_Microseconds (void);
 int64_t	Sys_Nanoseconds (void);
 // sleeps for about ns nanoseconds, as closely as the platform's timers can
@@ -1439,9 +1386,7 @@ char	*Sys_SteamPath(void);
 char	*Sys_GogPath(void);
 char	*Sys_MicrosoftStorePath(void);
 
-#ifdef __APPLE__
-char    *Sys_DefaultAppPath(void);
-#endif
+char    *Sys_DefaultAppPath(void); // Changed: every platform (fs_apppath)
 
 char	*Sys_DefaultHomeConfigPath(void);
 char	*Sys_DefaultHomeDataPath(void);
@@ -1552,13 +1497,32 @@ typedef struct {
 
 void	Huff_Compress(msg_t *buf, int offset);
 void	Huff_Decompress(msg_t *buf, int offset);
+void	Huff_InitTree(huff_t *tree);
 void	Huff_Init(huffman_t *huff);
 void	Huff_addRef(huff_t* huff, byte ch);
 int		Huff_Receive (node_t *node, int *ch, byte *fin);
 void	Huff_transmit (huff_t *huff, int ch, byte *fout, int maxoffset);
 void	Huff_offsetReceive (node_t *node, int *ch, byte *fin, int *offset, int maxoffset);
 void	Huff_offsetTransmit (huff_t *huff, int ch, byte *fout, int *offset, int maxoffset);
+
+// Codes for a fixed tree. Nine bits fit in two bytes at any bit offset.
+#define HUFF_PREFIX_BITS 9
+typedef struct {
+	byte symbol, length;	// length 0 leaves the prefix to the tree walk
+} huffPrefix_t;
+
+typedef struct {
+	qboolean		built;
+	int				length[HMAX];	// -1: not tabled, use Huff_offsetTransmit
+	unsigned int	bits[HMAX];		// bit i is the i-th bit sent (root first)
+	huffPrefix_t	decode[1 << HUFF_PREFIX_BITS];
+} huffCodeTable_t;
+
+void	Huff_BuildCodeTable (const huff_t *huff, huffCodeTable_t *table);
+void	Huff_offsetReceiveCode (const huffCodeTable_t *table, node_t *tree, int *ch, byte *fin, int *offset, int maxoffset);
+void	Huff_offsetTransmitCode (const huffCodeTable_t *table, huff_t *huff, int ch, byte *fout, int *offset, int maxoffset);
 void	Huff_putBit( int bit, byte *fout, int *offset);
+void	Huff_putBits( unsigned int value, int n, byte *fout, int *offset);
 int		Huff_getBit( byte *fout, int *offset);
 
 extern huffman_t clientHuffTables;

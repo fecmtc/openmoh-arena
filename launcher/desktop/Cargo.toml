@@ -2,7 +2,7 @@
 name = "mohlauncher"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.92"
 description = "MoHAA Launcher for Windows and Linux: starts MoHAA Reloaded's game for Allied Assault, Spearhead or Breakthrough"
 license = "GPL-3.0-or-later"
 publish = false
@@ -24,7 +24,7 @@ tar = { version = "0.4", default-features = false }
 zip = { version = "7", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 slint-build = "~1.18"

@@ -56,7 +56,7 @@ PLATFORM WINDOW (sdl/sdl_vkimp.c)
 
 void		VKimp_Init( void );			// create the window and fill glConfig video fields
 void		VKimp_Shutdown( void );		// destroy the window
-void		VKimp_EndFrame( void );		// handle window changes (fullscreen toggle) after presenting
+void		VKimp_EndFrame( void );		// the window's part of the frame's end, on the main thread (RE_EndFrame)
 
 // appended to the errors of a system without Vulkan (no loader, driver or
 // device, no window with a Vulkan surface)
@@ -82,6 +82,10 @@ LIFECYCLE
 void		vk_initialize( void );
 // release every GPU resource; called before the window is destroyed
 void		vk_shutdown( void );
+void		vk_prepare_shutdown( void );
+qboolean	vk_shutdown_pending( void );
+void		vk_fatal_error( int result, const char *operation );
+qboolean	vk_failed( void );
 
 // a frame is everything recorded between two vk_end_frame() calls;
 // vk_begin_frame() is called at the start of each frame, but drawing,
@@ -106,6 +110,7 @@ typedef enum {
 	TEXFMT_RGB8,		// alpha is ignored and samples as 1
 	TEXFMT_RGBA4,		// 16-bit storage requested by r_texturebits; RGBA8 is acceptable
 	TEXFMT_RGB5,		// 16-bit storage requested by r_texturebits; RGB8 is acceptable
+	TEXFMT_A8,			// black with 8-bit alpha
 	TEXFMT_BC1_RGB,		// DXT1, pre-compressed data
 	TEXFMT_BC1_RGBA,	// DXT1 with 1-bit alpha, pre-compressed data
 	TEXFMT_BC2,			// DXT3, pre-compressed data
@@ -136,14 +141,28 @@ typedef enum {
 // for mipmapped textures, anisotropy from r_ext_texture_filter_anisotropic
 // and r_ext_max_anisotropy.
 void		vk_create_texture( image_t *image, int width, int height, int mipLevels, texFormat_t format );
-// upload RGBA8 pixels (rows tightly packed, top row first) to a region of
+// upload RGBA8 or A8 pixels (rows tightly packed, top row first) to a region of
 // one mip level. Uploads may happen in the middle of a frame: draws recorded
 // before the upload see the old contents, draws after it the new ones.
-void		vk_upload_texture( image_t *image, int mipLevel, int x, int y, int width, int height, const byte *rgba );
+void		vk_upload_texture( image_t *image, int mipLevel, int x, int y, int width, int height, const byte *pixels );
+// make a texture (one RGBA level) again at another size, its texels kept at 0,0 (waits for the GPU when a draw not yet submitted reads it)
+void		vk_resize_texture( image_t *image, int width, int height );
 // upload one complete mip level of a BC-compressed texture
 void		vk_upload_compressed_texture( image_t *image, int mipLevel, int width, int height, const byte *data, int size );
 // release the storage of an image and reset image->texnum to 0
 void		vk_destroy_texture( image_t *image );
+// The Competitive HUD radar's picture made on the GPU (vk_radar.c, RE_RegisterRadar2D): image's texels, in its
+// place (in the 2D atlas page at image->atlasRoom with its edge texels copied around it, as R_AtlasFill's; else a
+// texture of its own, made at its size), for height z from each cell's floors, the UI's own picture's bytes. The
+// floors (radar->memory) are copied to the GPU and given back here, in every case. Uploaded as vk_upload_texture's
+// (the draws recorded before see the old texels). qfalse: not on this device (the image unchanged). After
+// R_FrontEndSync
+qboolean	vk_radar_image( const image_t *image, const radar2D_t *radar, float z );
+// its texels for height z, for the draws after this (an image that isn't the radar's: nothing); the render
+// thread's, or the front end's without it
+void		vk_radar_height( const image_t *image, float z );
+// the image no longer the radar's picture (its texels from the CPU again, or freed); after R_FrontEndSync
+void		vk_radar_forget( const image_t *image );
 // minification filter of mipmapped textures; magnification is nearest for the
 // TEXFILTER_NEAREST* modes and linear otherwise
 void		vk_set_texture_filter( texFilter_t filter );
@@ -321,6 +340,11 @@ void		vk_ao_scene( const float *fog );
 // the last frame's modelview of the following draws while the modelview is
 // the current one (vk_set_modelview); NULL: the camera's motion only
 void		vk_set_prev_modelview( const float *matrix );
+// the last frame's projection of the following perspective draws, while
+// they have a projection other than the view's (the first-person weapon's
+// own); NULL: the view's (vkSceneView_t prevProjection). A scene starts
+// with NULL
+void		vk_set_prev_projection( const float *matrix );
 // the following draws show what the motion vectors don't follow (effects,
 // sprites, flares, animated textures): blended ones put their share of the
 // pixel into the scene's alpha, where the anti-aliasing takes less history
@@ -572,6 +596,12 @@ qboolean	vk_skin_frame_room( int numWords );
 // a number that changes with every frame (the frame data starts empty);
 // starts the frame
 unsigned int vk_frame_serial( void );
+// the frame as drawn so far, blurred into image ("*frameblur", about a
+// VK_FRAME_BLUR-th of the color target's size: vk_blur.c), once a frame;
+// whether the device can
+#define VK_FRAME_BLUR		4
+void		vk_frame_blur( image_t *image );
+qboolean	vk_frame_blur_supported( void );
 
 #define CLEAR_COLOR		1
 #define CLEAR_DEPTH		2	// to 1.0
@@ -618,6 +648,12 @@ int			vk_readback_dropped( void );
 // with HDR output its 3D scene is drawn without the expansion, so the
 // readback is the SDR frame (vk_output.c)
 void		vk_sdr_frame( void );
+// r_hdrOutputActive, and r_hdrOutputTest refused, set on the front end
+// (RE_BeginFrame; vk_output.c)
+void		vk_output_publish( void );
+// the window's size as the render thread reads it, read from SDL on the
+// main thread (RE_BeginFrame, before the first swapchain; vk_instance.c)
+void		vk_update_window( void );
 
 // Depth and stencil reads (vk_read_pixels with READ_DEPTH_FLOAT or
 // READ_STENCIL8, vk_queue_depth_reads) need a depth buffer that some

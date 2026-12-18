@@ -30,14 +30,6 @@ typedef struct {
 } static_media_t;
 
 //
-// cvars
-//
-extern cvar_t *ui_health_start;
-extern cvar_t *ui_health_end;
-extern cvar_t *sound_overlay;
-extern cvar_t *cl_movieaudio;
-
-//
 // initialization
 //
 void CL_FillUIDef(void);
@@ -47,8 +39,6 @@ void CL_ShutdownUI(void);
 //
 // general ui stuff
 //
-extern inventory_t  client_inv;
-extern bind_t       client_bind;
 extern cvar_t      *cl_greenfps;
 extern qboolean     server_loading;
 extern const UColor UWhiteChatMessageColor;
@@ -59,13 +49,7 @@ const char *CvarGetForUI(const char *name, const char *defval);
 void        UI_ClearState(void);
 void        CL_BeginRegistration(void);
 void        CL_EndRegistration(void);
-qboolean    CL_IsBeginRegistrationActive(void);
-float       UI_GetObjectivesTop(void);
 void        UI_GetHighResolutionScale(vec2_t scale);
-/* Added in Omaha: ui_scale for legacy gmbox/dmbox (1 while a modern HUD pack paints them). */
-float       UI_GetMessageBoxUiScale(void);
-/* Added in Omaha: re-lay out code-built FAKK overlays when the effective ui_scale changes. */
-void        UI_ApplyFakkOverlayUiScale(void);
 
 //
 // menu
@@ -75,38 +59,19 @@ extern Menu *ui_pLoadingMenu;
 void     UI_ShowMenu(const char *name, qboolean bForce);
 void     UI_HideMenu(const char *name, qboolean bForce);
 void     UI_ForceMenuOff(bool force);
-void     UI_GetPlayerModel_f(void);
-void     UI_ApplyPlayerModel_f(void);
-/* Added in Omaha: push ui_dm_*_set into dm_* userinfo without touching name. */
-void     UI_ApplyPlayerModelsFromUi(void);
 void     UI_PushMenu(const char *name);
 void     UI_PopMenu(qboolean restore_cvars);
 void     UI_ForceMenu(const char *name);
 qboolean UI_BindActive(void);
-void     UI_SetReturnMenuToCurrent(void);
 void     UI_ActivateView3D(void);
-void     UI_EnterModernInputMode(void);
-void     UI_EnterModernInputModeKeepKeys(void);
-void     UI_LeaveModernInputMode(void);
 void     UI_MenuEscape(const char *name);
 void     UI_CreateScoreboard(void);
+// Added in MoH Arena: the stock compass's frame on the screen while it shows (ui_legacy 1)
+qboolean UI_LegacyCompass(UIRect2D *frame);
 qboolean UI_MenuActive(void);
 qboolean UI_MenuUp(void);
-/* Added in Omaha: letterbox state for modern HUD suppress. */
-qboolean UI_LetterboxActive(void);
 void     UI_FocusMenuIfExists(void);
 void     UI_DrawConnect(void);
-void     UI_CreateDialog(
-        const char *title,
-        char       *cvarname,
-        const char *command,
-        const char *cancelCommand,
-        int         width,
-        int         height,
-        const char *shader,
-        const char *okshader,
-        const char *cancelshader
-    );
 void UI_ToggleDMConsole(int iMode);
 void UI_ShowScoreboard_f(const char *pszMenuName);
 void UI_HideScoreboard_f(void);
@@ -131,7 +96,6 @@ void UI_DeleteScoreBoardItems(int iMaxIndex);
 //
 void     UI_BeginLoad(const char *pszMapName);
 void     UI_EndLoad(void);
-void     UI_AbortLoad(void);
 int      CL_FontStringWidth(fontheader_t *pFont, const char *pszString, int iMaxLen);
 void     UI_BeginLoadResource(void);
 void     UI_EndLoadResource(void);
@@ -140,6 +104,9 @@ qboolean UI_IsResourceLoaded(const char *name);
 void     UI_RegisterLoadResource(const char *name);
 void     UI_ClearResource(void);
 void     UI_LoadResource(const char *name);
+// Added: the load's progress (0 to 1, -1 not known: the map has no timing
+// file yet); *what: the start of the name of the resource loading
+float    UI_LoadProgress(const char **what);
 
 //
 // windows
@@ -150,24 +117,20 @@ void UI_DeactiveFloatingWindows(void);
 // console
 //
 void     UI_OpenConsole(void);
-void     UI_EnsureConsoleFocused(void);
-void     UI_WantsKeyboard(void);
-qboolean UI_ConsoleAllowed(void);
 qboolean UI_ConsoleIsVisible(void);
 qboolean UI_ConsoleIsOpen(void);
 void     UI_CloseConsole(void);
 void     UI_ToggleConsole(void);
 void     UI_OpenDMConsole(int iMode);
 void     UI_CloseDMConsole(void);
+// Added: a scoreboard is shown
+qboolean UI_ScoreboardShown(void);
+// Added: the scoreboard's cursor (a right click while it shows): on; a key
+// event it takes (the right button's press: on, or off again)
+qboolean UI_ScoreboardCursor(void);
+qboolean UI_ScoreboardKey(int key, qboolean down, unsigned time);
 void     UI_ToggleDMConsole(int iMode);
-void     UI_OpenDeveloperConsole(void);
-void     UI_CloseDeveloperConsole(void);
 void     UI_PrintConsole(const char *msg);
-
-/* Added in Omaha: legacy surfaces that should suspend modern design input. */
-qboolean UI_LegacyOverlayOwnsInput(void);
-/* Added in Omaha: Continue / loading wait before finishloadingscreen. */
-qboolean UI_IsLoadingContinueVisible(void);
 
 //
 // callbacks
@@ -175,5 +138,5 @@ qboolean UI_IsLoadingContinueVisible(void);
 void UI_Update(void);
 void UI_ServerLoaded(void);
 void UI_ResolutionChange(void);
-void UI_KeyEvent(int key, qboolean down, unsigned int time);
+void UI_KeyEvent(int key, unsigned int time);
 void UI_CharEvent(int ch);

@@ -30,6 +30,36 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../tiki/tiki_shared.h"	// skelBoneCache_t (the frame's bone pool)
 #include "../tiki/tiki_mesh.h"		// MAX_SKELBONES, MAX_SKELMORPH
 
+#if defined( _MSC_VER )
+#include <intrin.h>	// _BitScanForward64 (VK_LowestBit)
+#endif
+
+/*
+===============
+VK_LowestBit
+
+Index of the lowest set bit of a non-zero value
+===============
+*/
+static ID_INLINE int VK_LowestBit( uint64_t bits ) {
+#if defined( __GNUC__ ) || defined( __clang__ )
+	return __builtin_ctzll( bits );
+#elif defined( _MSC_VER ) && ( defined( _M_X64 ) || defined( _M_ARM64 ) )
+	unsigned long i;
+
+	_BitScanForward64( &i, bits );
+	return (int)i;
+#else
+	int i = 0;
+
+	while ( !( bits & 1 ) ) {
+		bits >>= 1;
+		i++;
+	}
+	return i;
+#endif
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -138,7 +168,6 @@ typedef struct {
     vec3_t worldOrigin;
     vec3_t traceOrigin;
     float radius;
-    struct mnode_s* leaves[8];
     void(*TessFunction) (unsigned char* dstColors);
     union {
         unsigned char level[4];
@@ -159,8 +188,17 @@ typedef struct spherel_s {
     int spot_light;
     float spot_radiusbydistance;
 	vec3_t spot_dir;
-    int reference_count;
+    int reference_count;	// the front end's, the main thread's (R_SphereLightEntity, R_GatherLightSources)
 } spherel_t;
+
+// how a scene's entities are lit by sphere (R_SphereSetupScene), fixed by
+// the front end for the scene and read by the back end (RB_Sphere_SetupEntity)
+typedef enum {
+	SPHERE_LIGHTING_FULLBRIGHT,	// r_light_nolight, a scene without the world, a HUD one at the origin
+	SPHERE_LIGHTING_STUDIO,		// a HUD scene lit by a studio's lights (RDF_STUDIOLIGHT)
+	SPHERE_LIGHTING_HUD,		// a HUD scene: lit by the world at the eyes
+	SPHERE_LIGHTING_WORLD		// lit by the world where each entity is
+} sphereLighting_t;
 
 typedef struct dlight_s {
 	vec3_t	origin;
@@ -185,6 +223,15 @@ typedef struct {
 	float		lodpercentage[2];
 	qboolean	sphereCalculated;
 	int			lightingSphere;
+	// its sphere lighting's sun and lights, chosen by the front end
+	// (R_SphereLights) for RB_Sphere_SetupEntity: whether the sun was traced
+	// (it is in the sun's leaves), seen and where the trace ended, and the
+	// lights that light it, in order: their indexes in tr.sLights
+	qboolean		sphereLit;
+	qboolean		sunTraced, sunVisible;
+	vec3_t			sunEnd;
+	unsigned short	sphereLights[MAX_REAL_LIGHTS];
+	int				numSphereLights;
 	int			numMorphs;		// morph weights R_AddSkelSurfaces put in skeletorMorphCache
 
 	// what tr_skin.c put in the frame data for it (RB_SkinEntity): words of
@@ -556,6 +603,8 @@ typedef struct shader_s {
 	int			lightmapIndex;			// for a shader to match, both name and lightmapIndex must match
 
 	int			index;					// this shader == tr.shaders[index]
+	int			join2D, join2DGen;		// the 2D draws it joins (R_2DJoinClass), made at R_2DShadersChanged's join2DGen - 1
+	struct image_s	*atlas2D;			// ... and its first stage's image when in the 2D atlas
 	int			sortedIndex;			// this shader == tr.sortedShaders[sortedIndex]
 	unsigned	pipelineClass;			// what of the shader decides its draws' pipelines; opaque shaders are sorted by it (r_sortPipelines)
 
@@ -688,6 +737,10 @@ typedef struct {
 	// surfaces are drawn from them (RB_SkelMesh, tr_skin.c)
 	skelBoneCache_t		*skelBones;
 	int					*skelMorphs;
+	// how its entities are lit by sphere, and the lights the front end chose
+	// for them (backEndData's sphereLights; R_SphereSetupScene)
+	sphereLighting_t	sphereLighting;
+	qboolean			sphereLitShaders;	// r_drawspherelights without r_fastentlight
     qboolean sky_portal;
     float sky_alpha;
     vec3_t sky_origin;
@@ -697,6 +750,9 @@ typedef struct {
     qboolean skybox_farplane;
     qboolean render_terrain;
 	//==
+
+	// refdef_t's: the field of view of the depth hack's draws, 0: the scene's
+	float		viewmodel_fov_x, viewmodel_fov_y;
 
 } trRefdef_t;
 
@@ -756,7 +812,10 @@ typedef struct {
 	int			viewportX, viewportY, viewportWidth, viewportHeight;
 	float		fovX, fovY;
 	float		projectionMatrix[16];
-	float		weaponProjectionMatrix[16];	// Added in MoH Arena, from Omaha: uncapped near plane for RF_DEPTHHACK
+	// the depth hack's draws (the first-person weapon) have a projection of
+	// their own (refdef_t viewmodel_fov_x/y): not in a portal
+	qboolean	vmProjection;
+	float		vmProjectionMatrix[16];
 	cplane_t	frustum[5];
 	vec3_t		visBounds[2];
 	float		zFar;
@@ -815,6 +874,7 @@ typedef struct srfMarkFragment_s {
 	int iIndex;
 	int numVerts;
 	polyVert_t* verts;
+	qhandle_t hShader;	// of a terrain mark (RE_AddTerrainMarkToScene)
 } srfMarkFragment_t;
 
 typedef struct srfDisplayList_s {
@@ -1001,14 +1061,15 @@ typedef struct srfTerrain_s {
 // draws the frame while the next frame's tessellation changes the lists
 typedef struct {
 	surfaceType_t		surfaceType;	// SF_TERRAIN_PATCH
-	const srfTerrain_t	*live;			// the patch's own lists (the fallback without a copy)
+	const srfTerrain_t	*live;			// patch lists, single-threaded CPU draws only
 	int					nVerts, nTris;
 	dlightMask_t		dlightBits, dlightMap;
-	const glIndex_t		*indexes;		// NULL: no copy (the frame's pool was full)
+	const glIndex_t		*indexes;
 	int					numIndexes;
 } terrainPatchFrame_t;
 #define MAX_TERRAIN_FRAME_PATCHES	4096
 #define MAX_TERRAIN_FRAME_INDEXES	( 256 * 1024 )
+#define TERRAIN_PATCHES_PER_PAGE	64
 
 typedef struct cTerraPatchUnpacked_s {
     srfTerrain_t drawinfo;
@@ -1331,6 +1392,7 @@ typedef struct {
 	int		c_dlightSurfacesCulled;
 	int		c_dlightMaps;
 	int		c_dlightTexels;
+	float	c_overDraw;	// asynchronous readbacks collected by the front end
 } frontEndCounters_t;
 
 #define	FOG_TABLE_SIZE		256
@@ -1364,6 +1426,7 @@ typedef struct {
 	float		projection[16];
 	float		modelview[16];
 	int			faceCulling;
+	qboolean	faceCullingMirror;	// faceCulling's, turned around (R_Cull)
 	int			cntTexEnvExt;
 	int			cntnvblendmode;
 	long unsigned int glStateBits;
@@ -1374,7 +1437,8 @@ typedef struct {
 
 typedef struct {
 	int		c_surfaces, c_shaders, c_vertexes, c_indexes, c_totalIndexes, c_characterlights;
-	float	c_overDraw;
+	int		c_draws, c_draws2D, c_vertexes2D;	// GPU draws (vk_draw), those in 2D and their vertexes: r_speeds 7
+	uint64_t token, texels;
 	
 	int		c_dlightVertexes;
 	int		c_dlightIndexes;
@@ -1393,7 +1457,9 @@ typedef struct {
 	trRefdef_t	refdef;
 	viewParms_t	viewParms;
 	orientationr_t	ori;
-	backEndCounters_t	pc;
+	backEndCounters_t	pc, completed;
+	unsigned int imageFrame;
+	qboolean countTexels; // sampled while idle, never read a changing cvar in R_Bind
 	qboolean	isHyperspace;
 	trRefEntity_t	*currentEntity;
     qboolean skyRenderedThisView;	// flag for drawing sun
@@ -1428,11 +1494,9 @@ typedef struct {
 	// keeps the entities' motion for the next frame
 	qboolean	temporalScene;
 	qboolean	temporalPrimary;
-
-	// r_smp: the terrain slots the scene being drawn changed (RB_TerrainPool)
-	const struct terrainSlotChange_s	*terrainChanges;
-	int				numTerrainChanges;
-	qboolean		terrainChangesAll;
+	// the current entity is a first-person one with a mirrored axis (the
+	// left-handed view weapon): its culling is turned around (R_Cull)
+	qboolean	entityMirrored;
 } backEndState_t;
 
 /*
@@ -1468,8 +1532,10 @@ typedef struct {
 	image_t					*flareImage;
 	image_t					*whiteImage;			// full of 0xff
 	image_t					*identityLightImage;	// full of tr.identityLightByte
+	image_t					*frameBlurImage;		// "*frameblur.tga": the frame blurred where it is drawn (vk_frame_blur), NULL unsupported
 
 	shader_t				*defaultShader;
+	shader_t				*white2D;		// the 2D atlas's white texel (R_White2D)
 	shader_t				*shadowShader;
 	shader_t				*projectionShadowShader;
 
@@ -1629,6 +1695,9 @@ extern	cvar_t	*r_drawworld;			// disable/enable world rendering
 extern	cvar_t	*r_speeds;				// various levels of information display
 extern  cvar_t	*r_detailTextures;		// enables/disables detail texturing stages
 extern	cvar_t	*r_novis;				// disable/enable usage of PVS
+// Added: the PVS used to draw the world also takes in the clusters within this many units of the
+// view (R_MarkLeaves); 0: the view's cluster's alone
+extern	cvar_t	*r_fatpvs;
 extern	cvar_t	*r_nocull;
 extern	cvar_t	*r_showcull;
 extern	cvar_t	*r_facePlaneCull;		// enables culling of planar surfaces with back side test
@@ -1800,7 +1869,6 @@ extern	cvar_t* r_loadftx;
 
 extern  cvar_t* r_showSkeleton;
 extern  cvar_t* r_developer;
-extern  cvar_t* r_fps;
 
 //====================================================================
 
@@ -1950,6 +2018,8 @@ void Draw_StretchPic2(float x, float y, float w, float h, float s1, float t1, fl
 void Draw_TilePic(float x, float y, float w, float h, qhandle_t hShader);
 void Draw_TilePicOffset(float x, float y, float w, float h, qhandle_t hShader, int offsetX, int offsetY);
 void Draw_TrianglePic(const vec2_t vPoints[3], const vec2_t vTexCoords[3], qhandle_t hShader);
+void DrawPolygon2D(const float (*points)[4], int count, qhandle_t hShader);
+void RE_Radar2DHeight(qhandle_t shader, float z);
 void DrawBox(float x, float y, float w, float h);
 void AddBox(float x, float y, float w, float h);
 void DrawBoxes(const float (*boxes)[4], int count, const float *color);
@@ -1962,16 +2032,24 @@ void RE_Scissor(int x, int y, int width, int height);
 void DrawLineLoop(const vec2_t* points, int count, int stipple_factor, int stipple_mask);
 
 // 2D batches (tr_draw.c)
-typedef enum {
-	R2D_STREAM,		// RB_Vertex2f and friends: vertex colors from the 2D color
-	R2D_GLYPHS		// R_DrawString_sgl: no vertex colors
-} r2dSource_t;
-
 extern cvar_t *r_batch2D;	// 1: 2D draws of one shader in one surface, 2: transparent boxes left out
 extern cvar_t *r_sortPipelines;	// 1: opaque shaders ordered by the pipelines their draws bind
 
 void R_IssuePending2DCommands( void );
-void R_Begin2D( shader_t *shader, r2dSource_t source, int numVertexes, int numIndexes );
+void R_Begin2D( shader_t *shader, int numVertexes, int numIndexes );
+void R_2DReserve( int numVertexes, int numIndexes );
+qboolean R_2DQueued( void );
+void *R_2DCommandBuffer( int bytes );
+int RE_Begin2DList( int handle );
+void RE_End2DList( void );
+void RE_Draw2DList( int handle );
+void RE_Free2DList( int handle );
+void R_2DListsEndFrame( void );
+void R_2DListsShutdown( void );
+void R_2DTransform( float *x, float *y );
+void R_2DScissor( qboolean clip );
+shader_t *R_White2D( void );	// the atlas's white texel (tr_image.c)
+void R_2DShadersChanged( void );	// an image made again or the atlas resized: the shaders' 2D info made again (tr_draw.c)
 void R_End2D( void );
 void R_End2DBatch( void );
 void R_Forget2DBatch( void );
@@ -2015,6 +2093,12 @@ image_t* R_CreateImageOld(
 );
 
 qboolean R_ImageExists(const char* name);
+qhandle_t RE_RegisterImage2D(const char *name, byte *rgba, int width, int height);
+qhandle_t RE_RegisterTexture2D(const char *name, byte *rgba, int width, int height);
+qhandle_t RE_RegisterMask2D(const char *name, const byte *alpha, int width, int height);
+qhandle_t RE_RegisterRadar2D(const char *name, const radar2D_t *radar, float z);
+void R_AtlasShutdown( void );
+qboolean R_ShaderTextExists(const char *name);
 int R_CountTextureMemory();
 qboolean R_LoadRawImage(const char *name, byte **pic, int *width, int *height);
 void R_FreeRawImage(byte *pic);
@@ -2031,14 +2115,11 @@ const void *RB_TakeScreenshotCmd( const void *data );
 void RB_TakePendingScreenshots( void );
 void R_ProcessReadbacks( void );
 void R_FlushReadbacks( void );
-void	R_ScreenShot_f( void );
-void	R_ScreenShotPNG_f( void );
 
 void	R_InitImages( void );
 void	R_FreeImage(image_t* image);
 void	R_DeleteTextures( void );
 void    R_FreeUnusedImages( void );
-int		R_SumOfUsedImages( void );
 skin_t	*R_GetSkinByHandle( qhandle_t hSkin );
 
 const void *RB_TakeVideoFrameCmd( const void *data );
@@ -2151,6 +2232,7 @@ typedef struct shaderCommands_s
 	shaderStage_t	**xstages;
     qboolean no_global_fog;
     qboolean vertexColorValid;
+    qboolean colors2D;		// the 2D color is in the vertexes: a global color's stage reads it there (tr_draw.c)
 
 	// a batch drawn from the static geometry (tr_staticgeom.c,
 	// STATIC_BATCH_ON) doesn't fill the vertex arrays above: numVertexes
@@ -2272,6 +2354,7 @@ void R_ClearSkelMeshes( void );
 int R_SkinPasses( const shader_t *shader );
 void R_SkinRegisterModel( const model_t *mod );
 void R_SkinRegisteredModels( void );
+void R_SkinBeginFrame( void );
 qboolean RB_SkinSurface( skelSurfaceGame_t *sf, int mesh, int render_count );
 void RB_SkinDraw( drawGeometry_t *geometry );
 
@@ -2281,6 +2364,7 @@ void RB_TemporalBeginView( void );
 void RB_TemporalEndScene( void );
 void RB_TemporalAo( void );
 void RB_TemporalModelview( void );
+const float *RB_TemporalPrevVmProjection( void );
 void RB_TemporalDeformTime( float *seconds, int *msec );
 qboolean RB_TemporalReactive( qboolean override );
 qboolean RB_ShaderAnimated( shader_t *shader );
@@ -2374,6 +2458,9 @@ void RB_Grid_SetupEntity();
 void RB_Grid_SetupStaticModel();
 void RB_Light_Fullbright(unsigned char* colors);
 void R_Sphere_InitLights();
+void R_SphereSetupScene(trRefdef_t *rd);
+qboolean R_SphereLitSurface(const trRefdef_t *rd, const shader_t *shader, const trRefEntity_t *ent);
+void R_SphereLights(int firstDrawSurf);
 int R_GatherLightSources(const vec3_t vPos, vec3_t* pvLightPos, vec3_t* pvLightIntensity, int iMaxLights);
 
 int R_LightForPoint(vec3_t point, vec3_t ambientLight, vec3_t directedLight, vec3_t lightDir);
@@ -2478,6 +2565,7 @@ FONT
 void R_ShutdownFont();
 fontheader_t* R_LoadFont(const char* name);
 void R_LoadFontShader(fontheader_sgl_t* font);
+void R_ReloadFontShaders(void);
 void R_DrawString(fontheader_t* font, const char* text, float x, float y, int maxlen, const float *pvVirtualScreen);
 void R_DrawFloatingString(fontheader_t* font, const char* text, const vec3_t org, const vec4_t color, float scale, int maxlen);
 float R_GetFontHeight(const fontheader_t* font);
@@ -2551,6 +2639,7 @@ SWIPE
 */
 void RB_DrawSwipeSurface(surfaceType_t* pswipe);
 void RE_SwipeBegin(float thistime, float life, qhandle_t shader);
+void RE_SwipePoint(vec3_t point1, vec3_t point2, float time);
 void RE_SwipeEnd();
 void R_AddSwipeSurfaces();
 
@@ -2864,6 +2953,23 @@ typedef struct {
 	int		commandId;
 } end2DBatchCommand_t;
 
+typedef struct {
+	int						commandId;
+	const struct r2dList_s	*list;
+} list2DCommand_t;
+
+typedef struct {
+	int			commandId;
+	int			count;			// float points[count][4] follow
+	qhandle_t	hShader;
+} polygon2DCommand_t;
+
+typedef struct {
+	int			commandId;
+	qhandle_t	hShader;		// the radar's picture (RE_RegisterRadar2D)
+	float		z;
+} radarHeight2DCommand_t;
+
 // r_smp: a terrain pool slot the front end's tessellation changed, for the
 // render thread's copy of the pool (tr_terrain.c, vk_sync_terrain_pool_smp)
 typedef struct terrainSlotChange_s {
@@ -2872,17 +2978,6 @@ typedef struct terrainSlotChange_s {
 	float	st[2][2];
 } terrainSlotChange_t;
 #define MAX_TERRAIN_CHANGES	4096
-
-typedef struct {
-	int commandId;
-	int type;				// shotType_t (tr_init.c)
-	int x;
-	int y;
-	int width;				// a resampled shot: the size of the file
-	int height;
-	char fileName[MAX_OSPATH];
-	char message[MAX_OSPATH + 64];	// console command run once the file is written, or empty
-} screenshotCommand_t;
 
 // what a pixel readback of the back end is for (vk_read_pixels_async): the
 // main thread writes it once the GPU has done it (R_ProcessReadbacks)
@@ -2919,6 +3014,7 @@ typedef enum {
 	RC_SPRITE_SURFS,
 	RC_DRAW_BUFFER,
 	RC_SWAP_BUFFERS,
+	RC_FRAMELOG_SWAP,
 	RC_SCREENSHOT,
 	RC_VIDEOFRAME,
 	RC_COLORMASK,
@@ -2940,7 +3036,11 @@ typedef enum {
 	RC_2D_WINDOW,
 	RC_2D_SCISSOR,
 	RC_2D_SHADER_TIME,
-	RC_SET_RENDER_TIME
+	RC_2D_LIST,
+	RC_2D_POLYGON,
+	RC_SET_RENDER_TIME,
+	RC_2D_RADAR_HEIGHT,
+	RC_FRAMELOG_BEGIN
 } renderCommand_t;
 
 
@@ -2983,9 +3083,7 @@ typedef struct {
 	int		numTerrainChanges;
 	int		firstTerrainChange;	// of the scene being built
 	qboolean	terrainChangesAll;	// every slot: the shadow was refreshed in full
-	// r_smp: the front end waits for this list (a screenshot, a video frame,
-	// the overdraw readback: the engine's temporary memory and files)
-	qboolean	syncAfterIssue;
+	qboolean	screenshotQueued;	// front end only, until this frame is handed off
 	// the static models' surfaces of the frame (R_AddStaticModelSurfaces),
 	// pointed to by its draw surfaces, and the level of detail each was
 	// added with: the frame's own, since the render thread reads them while
@@ -2998,6 +3096,8 @@ typedef struct {
 	int			numTerrainSurfs;
 	glIndex_t	*terrainIndexes;	// MAX_TERRAIN_FRAME_INDEXES
 	int			numTerrainIndexes;
+	// Overflow pages belong to this frame slot, just like terrainSurfs.
+	glIndex_t	*terrainOverflow[MAX_TERRAIN_FRAME_PATCHES / TERRAIN_PATCHES_PER_PAGE];
 	// the bones and morph weights of the frame's skeletal models
 	// (R_AddSkelSurfaces), which RB_SkelMesh and the skin upload read: the
 	// frame's own instead of TIKI_Skel_Bones, which every scene reset
@@ -3025,7 +3125,6 @@ void R_AddDrawSurfCmd( drawSurf_t *drawSurfs, int numDrawSurfs );
 void R_AddSpriteSurfCmd( drawSurf_t* drawSurfs, int numDrawSurfs );
 void RB_ExecuteRenderCommands( const void *data );
 
-void R_SavePerformanceCounters(void);
 void R_InitCommandBuffers( void );
 void R_ShutdownCommandBuffers( void );
 
@@ -3037,9 +3136,10 @@ void *R_GetCommandBufferReserved( int bytes, int reservedBytes );
 extern cvar_t	*r_smp;
 extern backEndData_t	*backEndDataArray[2];
 qboolean	R_OnRenderThread( void );
+void		R_AbortRenderThread( int error, const char *operation ) Q_NO_RETURN;
 void		R_FrontEndSync( void );
 void		R_IssueRenderCommandsThreaded( const void *cmds );
-int			R_RenderThreadBackEndMsec( void );
+void		R_PerformanceCounters( void );
 qboolean	vk_present_waits( void );					// vk.c: the present waits for the display (vsync)
 void		vk_prepare_input_wait( void );				// vk.c: r_smp's wait before the input (R_IssueFrameThreaded)
 int			vk_input_wait( void );
@@ -3054,7 +3154,8 @@ void		RB_Draw_String( fontheader_t *font, const char *text, float x, float y, in
 void		R_TerrainSnapshotChanges( void );
 void		vk_terrain_shadow_all( const float *xyz, const float *st, int stride, int numSlots );
 const float	*vk_terrain_shadow_slots( void );					// r_smp: the render thread's copy of every slot (7 floats: xyz, 2 st), NULL without a pool; never written with r_smp 0
-qboolean	vk_sync_terrain_pool_smp( const terrainSlotChange_t *changes, int count, qboolean all );
+void		vk_terrain_shadow_changes( const terrainSlotChange_t *changes, int count, qboolean all );
+qboolean	vk_sync_terrain_pool_smp( void );
 
 void R_AddDrawSurfCmd( drawSurf_t *drawSurfs, int numDrawSurfs );
 
@@ -3063,6 +3164,9 @@ void RE_StretchPic ( float x, float y, float w, float h,
 					  float s1, float t1, float s2, float t2, qhandle_t hShader );
 void RE_BeginFrame( stereoFrame_t stereoFrame );
 void RE_EndFrame( int *frontEndMsec, int *backEndMsec );
+void R_EndFrameLogged( int *frontEndMsec, int *backEndMsec );
+const void *RB_FrameLogBegin( const void *data );
+void RB_FrameLogEnd( void );
 void RE_SaveJPG(char* filename, int quality, int image_width, int image_height,
     unsigned char* image_buffer, int padding);
 size_t RE_SaveJPGToBuffer(byte* buffer, size_t bufSize, int quality,

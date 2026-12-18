@@ -101,17 +101,6 @@ kbutton_t	in_buttons[16];
 
 qboolean	in_mlooking;
 
-void IN_ToggleMouse( void ) {
-	if( in_guimouse )
-	{
-		IN_MouseOff();
-	}
-	else
-	{
-		IN_MouseOn();
-	}
-}
-
 void IN_MouseOn( void ) {
 	if( !in_guimouse )
 	{
@@ -367,7 +356,12 @@ static void CL_NullbindKey( kbutton_t *b, kbutton_t *opposite, qboolean down ) {
 }
 
 void IN_UpDown(void) {IN_KeyDown(&in_up);}
-void IN_UpUp(void) {IN_KeyUp(&in_up);}
+void IN_UpUp(void) {
+	IN_KeyUp(&in_up);
+	if ( !Cmd_Argv(1)[0] ) {
+		in_up.wasPressed = qfalse; // manual release, discard any edge
+	}
+}
 void IN_DownDown(void) {IN_KeyDown(&in_down);}
 void IN_DownUp(void) {IN_KeyUp(&in_down);}
 void IN_LeftDown(void) {IN_KeyDown(&in_left);}
@@ -448,12 +442,6 @@ void IN_Button14Down(void) {IN_KeyDown(&in_buttons[14]);}
 void IN_Button14Up(void) {IN_KeyUp(&in_buttons[14]);}
 void IN_Button15Down(void) {IN_KeyDown(&in_buttons[15]);}
 void IN_Button15Up(void) {IN_KeyUp(&in_buttons[15]);}
-
-void IN_ButtonDown (void) {
-	IN_KeyDown(&in_buttons[1]);}
-void IN_ButtonUp (void) {
-	IN_KeyUp(&in_buttons[1]);}
-
 void IN_CenterView (void) {
 	cl.viewangles[PITCH] = -SHORT2ANGLE(cl.snap.ps.delta_angles[PITCH]);
 }
@@ -554,17 +542,6 @@ void CL_GetMouseState( int *x, int *y, unsigned int *buttons )
 			*buttons = 0;
 		}
 	}
-}
-
-/*
-=================
-CL_SetMousePos
-=================
-*/
-void CL_SetMousePos( int x, int y )
-{
-	cl.mousex = x;
-	cl.mousey = y;
 }
 
 /*
@@ -843,6 +820,7 @@ CL_ClearButtons
 */
 void CL_ClearButtons( void ) {
 	memset( in_buttons, 0, sizeof( in_buttons ) );
+	in_up.wasPressed = qfalse;
 }
 
 /*
@@ -968,6 +946,13 @@ static void CL_ApplyLook( void ) {
 	}
 }
 
+// Add the mouse fraction before integer conversion, both in the preview
+// and in the sealed command. Only the latter drains cl.lookMove.
+static void CL_AddLookMove( usercmd_t *cmd ) {
+	cmd->rightmove = ClampChar( cmd->rightmove + cl.lookMove[0] );
+	cmd->forwardmove = ClampChar( cmd->forwardmove + cl.lookMove[1] );
+}
+
 /*
 =================
 CL_CreateCmd
@@ -985,8 +970,7 @@ usercmd_t CL_CreateCmd( void ) {
 
 	// what the mouse added since the last cmd (CL_ApplyLook)
 	cmd.buttons |= cl.lookButtons;
-	cmd.rightmove = ClampChar( cmd.rightmove + cl.lookMove[0] );
-	cmd.forwardmove = ClampChar( cmd.forwardmove + cl.lookMove[1] );
+	CL_AddLookMove( &cmd );
 	cl.lookButtons = 0;
 	cl.lookMove[0] = cl.lookMove[1] = 0;
 
@@ -1003,6 +987,14 @@ usercmd_t CL_CreateCmd( void ) {
 	return cmd;
 }
 
+
+// A wheel notch is a complete press and release at a single timestamp.
+// Preview and the early-step decision may observe it but never consume it.
+static qboolean CL_JumpTap( void ) {
+	return in_up.wasPressed && !in_up.active && !in_up.msec
+		&& !in_down.active && !in_down.msec && !Key_GetCatcher()
+		&& !UI_MenuActive() && !UI_ConsoleIsOpen();
+}
 
 // the sub-grid (cl_movesubgrid, CL_SubGridStep)
 static struct {
@@ -1034,12 +1026,12 @@ takes the event. Use and the movement keys stay on the grid. notuern's
 idea, as on the metal branch.
 =================
 */
-static int CL_SubGridStep( int interval, int elapsed ) {
+static int CL_SubGridStep( int interval, int elapsed, int now ) {
 	int		half = interval / 2;
-	int		before = cmd_sub.prevNow - ( cl.serverTime - elapsed );	// the frame before's elapsed
+	int		before = cmd_sub.prevNow - ( now - elapsed );	// the frame before's elapsed
 	int		seen = half;
 
-	cmd_sub.prevNow = cl.serverTime;
+	cmd_sub.prevNow = now;
 	if ( cmd_sub.early && elapsed >= interval ) {
 		cmd_sub.step = 0;
 		cmd_sub.early = qfalse;
@@ -1047,7 +1039,7 @@ static int CL_SubGridStep( int interval, int elapsed ) {
 	if ( !cmd_sub.step && elapsed < interval && cl_movesubgrid->integer > 0 ) {
 		if ( in_buttons[0].wasPressed || in_buttons[1].wasPressed ) {
 			seen = before;
-		} else if ( !cmd_sub.upHeld && ( in_up.active || in_up.msec ) ) {
+		} else if ( !cmd_sub.upHeld && ( in_up.active || in_up.msec || CL_JumpTap() ) ) {
 			seen = elapsed >= half && in_up.active && in_up.downtime == (unsigned)com_frameTime ? half : before;
 		}
 		if ( seen < half ) {
@@ -1075,7 +1067,7 @@ cl_movefps 0 is stock: one per frame, each step as long as its frame.
 */
 void CL_CreateNewCommands( void ) {
 	usercmd_t	cmd;
-	int			interval, elapsed, step, cmdTime, count, i;
+	int			interval, elapsed, step, cmdTime, count, i, now;
 	qboolean	upNow;
 
 	// before the first snapshot cl.serverTime doesn't run, and cl_movefps 0
@@ -1087,21 +1079,25 @@ void CL_CreateNewCommands( void ) {
 		cmd_sub.prevNow = cl.serverTime;
 	}
 
+	// the frame's own time, not yet cl.serverTime's (a demo's is)
+	now = interval && !clc.demoplaying ? CL_ServerTimeNow() : cl.serverTime;
+
 	// no need to create usercmds until we have a gamestate
 	if ( clc.state < CA_PRIMED ) {
 		return;
 	}
 
 	count = 1;
-	cmdTime = cl.serverTime;
+	cmdTime = now;
 	if ( interval ) {
-		elapsed = cl.serverTime - cl.cmds[cl.cmdNumber & CMD_MASK].serverTime;
+		elapsed = now - cl.cmds[cl.cmdNumber & CMD_MASK].serverTime;
 		// else the first one, or the time went back (map_restart) or jumped
 		// (a hitch, or under 10 frames a second: one step of all of it, as
 		// before, so that a packet with the last one's usercmds
-		// (cl_packetdup) stays within MAX_PACKET_USERCMDS): from now on
-		if ( elapsed >= 0 && elapsed <= 100 ) {
-			step = CL_SubGridStep( interval, elapsed );
+		// (cl_packetdup) stays within MAX_PACKET_USERCMDS): from now on.
+		// The time delta's own steps back (2 ms) wait
+		if ( elapsed >= -100 && elapsed <= 100 ) {
+			step = CL_SubGridStep( interval, elapsed, now );
 			if ( elapsed < step ) {
 				return;
 			}
@@ -1110,7 +1106,7 @@ void CL_CreateNewCommands( void ) {
 		} else {
 			cmd_sub.step = 0;
 			cmd_sub.early = qfalse;
-			cmd_sub.prevNow = cl.serverTime;
+			cmd_sub.prevNow = now;
 		}
 	}
 
@@ -1133,7 +1129,12 @@ void CL_CreateNewCommands( void ) {
 	}
 	old_com_frameTime = com_frameTime;
 
-	// generate the commands for this frame
+	// Sample before CL_KeyState clears the durations. An active press
+	// with no elapsed time yet can still become a tap in this millisecond.
+	const qboolean tap = CL_JumpTap();
+	if ( !upNow || in_up.msec ) {
+		in_up.wasPressed = qfalse;
+	}
 	cmd = CL_CreateCmd ();
 	for ( i = 0; i < count; i++ ) {
 		if ( i ) {
@@ -1147,6 +1148,11 @@ void CL_CreateNewCommands( void ) {
 		cmd.serverTime = cmdTime + i * interval;
 		cl.cmdNumber++;
 		cl.cmds[cl.cmdNumber & CMD_MASK] = cmd;
+		// Never replicate a synthetic edge into the catch-up copies or
+		// override an opposing joystick axis.
+		if ( i == 0 && tap && !cmd.upmove ) {
+			cl.cmds[cl.cmdNumber & CMD_MASK].upmove = 1;
+		}
 	}
 
 	// the sub-grid: after an early usercmd the rest of the step, back to the
@@ -1181,50 +1187,42 @@ void CL_GetViewUserCmd( usercmd_t *ucmd ) {
 =================
 CL_LiveKeyFraction
 
-The share of this cl_movefps interval CL_KeyMove will store if the key stays
-as it is until the command is sealed. Does not touch key->msec or downtime
-(CL_KeyState does, and the real command still needs them).
+The share of the next usercmd's window CL_KeyMove will store if the key stays
+as it is until the command is sealed. The window runs from the newest
+command's frame, gone ms ago, as CL_KeyState's: not from that command's
+server time, which is up to a frame and a step older (the frame that seals a
+command draws a later server time, CL_SendCmd comes before CL_SetCGameTime).
+Does not touch key->msec or downtime (CL_KeyState does, and the real command
+still needs them).
 
-projectHold counts the rest of the interval while the key is down. Turn
-keys are sampled by CL_AdjustAngles earlier in this frame, so the sealed
-command gets about none of them; projecting those would move the picture
-and the replay would take it back.
+While strafing, CL_AdjustAngles skips the turn keys, so they project
+the rest of the hold just like direct movement keys.
 =================
 */
-static float CL_LiveKeyFraction( const kbutton_t *key, int interval, int elapsed, qboolean projectHold ) {
-	int		msec, remain;
-
-	if ( interval < 1 ) {
-		interval = 1;
-	}
-	remain = interval - elapsed;
-	if ( remain < 0 ) {
-		remain = 0;
-	}
+static float CL_LiveKeyFraction( const kbutton_t *key, int window, int gone ) {
+	int		msec;
 
 	msec = (int)key->msec;
 	if ( key->active ) {
 		if ( !key->downtime ) {
-			msec = interval;
+			msec = window;
 		} else {
 			msec += (int)( com_frameTime - key->downtime );
 		}
 		if ( msec < 0 ) {
 			msec = 0;
 		}
-		if ( projectHold ) {
-			msec += remain;
-		}
+		msec += window - gone;
 	}
 
 	if ( msec < 0 ) {
 		msec = 0;
 	}
-	if ( msec > interval ) {
-		msec = interval;
+	if ( msec > window ) {
+		msec = window;
 	}
 
-	return (float)msec / (float)interval;
+	return (float)msec / (float)window;
 }
 
 /*
@@ -1240,9 +1238,8 @@ view.
 =================
 */
 void CL_GetLiveUserCmd( usercmd_t *ucmd ) {
-	int			i, interval, elapsed, movespeed;
+	int			i, interval, gone, window, movespeed;
 	int			forward, side, up;
-	unsigned	weapon;
 
 	interval = CL_MoveInterval();
 	if ( !interval ) {
@@ -1255,44 +1252,41 @@ void CL_GetLiveUserCmd( usercmd_t *ucmd ) {
 
 	*ucmd = cl.cmds[cl.cmdNumber & CMD_MASK];
 
-	elapsed = cl.serverTime - ucmd->serverTime;
-	if ( elapsed < 0 ) {
-		elapsed = 0;
+	// the keys' window: from the newest command's frame to the next one's,
+	// the interval in all, or longer with frames longer than it
+	gone = com_frameTime - old_com_frameTime;
+	if ( gone < 0 ) {
+		gone = 0;
 	}
-	if ( elapsed > interval ) {
-		elapsed = interval;
-	}
+	window = gone > interval ? gone : interval;
 
 	movespeed = 127;
 	forward = 0;
 	side = 0;
 	up = 0;
 	if ( in_strafe.active ) {
-		side += movespeed * CL_LiveKeyFraction( &in_right, interval, elapsed, qfalse );
-		side -= movespeed * CL_LiveKeyFraction( &in_left, interval, elapsed, qfalse );
+		side += movespeed * CL_LiveKeyFraction( &in_right, window, gone );
+		side -= movespeed * CL_LiveKeyFraction( &in_left, window, gone );
 	}
-	side += movespeed * CL_LiveKeyFraction( &in_moveright, interval, elapsed, qtrue );
-	side -= movespeed * CL_LiveKeyFraction( &in_moveleft, interval, elapsed, qtrue );
-	up += movespeed * CL_LiveKeyFraction( &in_up, interval, elapsed, qtrue );
-	up -= movespeed * CL_LiveKeyFraction( &in_down, interval, elapsed, qtrue );
-	forward += movespeed * CL_LiveKeyFraction( &in_forward, interval, elapsed, qtrue );
-	forward -= movespeed * CL_LiveKeyFraction( &in_back, interval, elapsed, qtrue );
+	side += movespeed * CL_LiveKeyFraction( &in_moveright, window, gone );
+	side -= movespeed * CL_LiveKeyFraction( &in_moveleft, window, gone );
+	up += movespeed * CL_LiveKeyFraction( &in_up, window, gone );
+	up -= movespeed * CL_LiveKeyFraction( &in_down, window, gone );
+	forward += movespeed * CL_LiveKeyFraction( &in_forward, window, gone );
+	forward -= movespeed * CL_LiveKeyFraction( &in_back, window, gone );
 
 	ucmd->forwardmove = ClampChar( forward );
 	ucmd->rightmove = ClampChar( side );
 	ucmd->upmove = ClampChar( up );
 
-	ucmd->rightmove = ClampChar( ucmd->rightmove + (int)cl.lookMove[0] );
-	ucmd->forwardmove = ClampChar( ucmd->forwardmove + (int)cl.lookMove[1] );
+	CL_AddLookMove( ucmd );
 
-	weapon = ucmd->buttons & GetWeaponCommandMask( WEAPON_COMMAND_MAX_VER17 );
-	ucmd->buttons = weapon;
+	ucmd->buttons &= GetWeaponCommandMask( WEAPON_COMMAND_MAX_VER17 );
 	for ( i = 0; i < 15; i++ ) {
 		if ( in_buttons[i].active || in_buttons[i].wasPressed ) {
 			ucmd->buttons |= 1 << i;
 		}
 	}
-	ucmd->buttons |= weapon;
 
 	if ( UI_MenuActive() || UI_ConsoleIsOpen() ) {
 		ucmd->buttons |= BUTTON_TALK;
@@ -1308,6 +1302,9 @@ void CL_GetLiveUserCmd( usercmd_t *ucmd ) {
 	}
 
 	CL_JoystickMove( ucmd );
+	if ( !ucmd->upmove && CL_JumpTap() ) {
+		ucmd->upmove = 1;
+	}
 
 	for ( i = 0; i < 3; i++ ) {
 		ucmd->angles[i] = ANGLE2SHORT( cl.viewangles[i] );
@@ -1370,7 +1367,7 @@ qboolean CL_ReadyToSendPacket( void ) {
 	int		delta;
 
 	// don't send anything if playing back a demo
-	if ( clc.demoplaying || clc.state == CA_CINEMATIC ) {
+	if ( clc.demoplaying ) {
 		return qfalse;
 	}
 
@@ -1406,6 +1403,15 @@ qboolean CL_ReadyToSendPacket( void ) {
 		Cvar_Set( "cl_maxpackets", "125" );
 	}
 	oldPacketNum = (clc.netchan.outgoingSequence - 1) & PACKET_MASK;
+
+	// a reliable command no packet has carried yet (a weapon switch, a
+	// reload, a chat line) goes once cl_maxpackets allows in real time, with
+	// or without a new usercmd; the packets after carry it with their
+	// usercmds until the server has it
+	if ( clc.reliableSequence > cl.outPackets[ oldPacketNum ].p_reliableSequence
+		&& cls.realtime - cl.outPackets[ oldPacketNum ].p_realtime >= 1000 / cl_maxpackets->integer ) {
+		return qtrue;
+	}
 
 	// the sub-grid's usercmds (cl_movesubgrid) go at once: cl_maxpackets
 	// would hold one made half a step after the packet before
@@ -1468,7 +1474,7 @@ void CL_WritePacket( void ) {
 	usereyes_t	eyeInfo;
 
 	// don't send anything if playing back a demo
-	if ( clc.demoplaying || clc.state == CA_CINEMATIC ) {
+	if ( clc.demoplaying ) {
 		return;
 	}
 
@@ -1597,11 +1603,13 @@ void CL_WritePacket( void ) {
 		}
 	}
 	else {
-        eyeInfo.ofs[0] = 0;
-        eyeInfo.ofs[1] = 0;
-        eyeInfo.ofs[2] = 0;
-        eyeInfo.angles[0] = cl.viewangles[0];
-        eyeInfo.angles[1] = cl.viewangles[1];
+		// no usercmd (a reliable command's own packet): the server reads no
+		// eye info from it and keeps the last packet's, so this one records
+		// the last one's eye info and usercmd time (oldcmd is nullcmd), for
+		// the next packet's delta and CL_ReadyToSendPacket
+		oldPacketNum = ( clc.netchan.outgoingSequence - 1 ) & PACKET_MASK;
+		eyeInfo = cl.outPackets[ oldPacketNum ].p_eyeinfo;
+		nullcmd.serverTime = cl.outPackets[ oldPacketNum ].p_serverTime;
 	}
 
 	//
@@ -1611,6 +1619,7 @@ void CL_WritePacket( void ) {
 	cl.outPackets[ packetNum ].p_realtime = cls.realtime;
 	cl.outPackets[ packetNum ].p_serverTime = oldcmd->serverTime;
 	cl.outPackets[ packetNum ].p_cmdNumber = cl.cmdNumber;
+	cl.outPackets[ packetNum ].p_reliableSequence = clc.reliableSequence;
 	cl.outPackets[ packetNum ].p_eyeinfo = eyeInfo;
 	clc.lastPacketSentTime = cls.realtime;
 
@@ -1647,11 +1656,12 @@ void CL_SendCmd( void ) {
 	// we create commands even if a demo is playing,
 	CL_CreateNewCommands();
 
-	// nothing new for the server: no usercmd since the last packet and no
-	// reliable command waiting
+	// nothing new for the server: no usercmd and no reliable command since
+	// the last packet (one sent rides with the usercmds until the server
+	// has it, without packets of its own)
 	if ( clc.state == CA_ACTIVE
 		&& cl.cmdNumber == cl.outPackets[ ( clc.netchan.outgoingSequence - 1 ) & PACKET_MASK ].p_cmdNumber
-		&& clc.reliableSequence <= clc.reliableAcknowledge ) {
+		&& clc.reliableSequence <= cl.outPackets[ ( clc.netchan.outgoingSequence - 1 ) & PACKET_MASK ].p_reliableSequence ) {
 		return;
 	}
 

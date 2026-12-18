@@ -22,6 +22,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #pragma once
 
+// Added back in MoH Arena (upstream removed the stock chat box in 824f9fa7): with ui_legacy 1 (cl_ui.cpp
+// UI_LegacyBoxes) the chat and the kill lines, in the stock font
+
+// the length of the next word of a one-byte text, with its trailing spaces or hyphen (0 at its end, 1 for a control
+// character): what UIFont::DBCSGetWordBlockCount did for one-byte fonts (upstream removed it in d7c8d146)
+int UI_BoxWord(const char *text);
+
 static constexpr unsigned int DMBOX_ITEM_FLAG_BOLD  = 2u;
 static constexpr unsigned int DMBOX_ITEM_FLAG_DEATH = 4u;
 
@@ -35,11 +42,10 @@ typedef enum {
 class UIDMBox : public UIWidget
 {
     struct item_t {
-        str      string;
-        UColor   color;
-        UIFont  *font;
-        int      flags;
-        uint64_t stableId; /* Added in Omaha: foreach lifetime key */
+        str     string;
+        UColor  color;
+        UIFont *font;
+        int     flags;
     };
 
 protected:
@@ -80,10 +86,6 @@ public:
     void MoveInEvent(Event *ev);
     void DecayEvent(Event *ev);
     void Draw(void) override;
-    /* Added in Omaha: Phase 1 — modern HUD only publishes rows; skip Set2DWindow. */
-    void Display(const UIRect2D& drawframe, float parent_alpha) override;
     void setRealShow(bool b);
     void Clear(void);
-    /* Added in Omaha: applies ui_scale on the legacy HUD path. */
-    const vec2_t& getHighResScale() const override;
 };

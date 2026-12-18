@@ -1,11 +1,15 @@
 OpenMoH Arena - work by others in this build
 ============================================
 
-The renderer and many of the client's changes come from MoHAA-Reloaded by
-pstngh, with testing and ideas by notuern, a fork of OpenMoHAA published
-under the GNU General Public License, version 2 or later:
-  https://github.com/fortemoh/MoHAA-Reloaded (branch vulkan)
-OpenMoH Arena is not affiliated with or endorsed by MoHAA-Reloaded.
+The renderer, the HUD and many of the client's changes come from
+MoH Reloaded (formerly MoHAA-Reloaded) by pstngh, with testing and ideas
+by notuern, a fork of OpenMoHAA published under the GNU General Public
+License, version 2 or later:
+  https://github.com/fortemoh/MoH-Reloaded (branch vulkan)
+OpenMoH Arena is not affiliated with or endorsed by MoH Reloaded.
+
+The HUD's fonts, built into the game, are published under the SIL Open
+Font License 1.1; their licenses are in licenses/fonts next to this file.
 
 The Omaha sound mixer (s_backend omaha) comes from Project: Omaha by
 JayRewd, a fork of OpenMoHAA published under the GNU General Public

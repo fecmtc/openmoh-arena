@@ -28,10 +28,45 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 extern "C" {
 #endif
 
-#define	REF_API_VERSION		19	// 18: MoH Arena's main; 19: and MoHAA-Reloaded's FrameToken, PresentGate
+#define	REF_API_VERSION		24	// 15: DrawBoxes, 16: FrameToken, PresentGate, 17: RegisterImage2D, 18: 2D lists, 19: DrawPolygon2D, 20: RegisterTexture2D, 21: refdef_t viewmodel_fov_x/_y, 22: RegisterRadar2D, Radar2DHeight, 23: no SavePerformanceCounters, SetPerformanceCounters, 24: RegisterMask2D
 
 typedef struct dtiki_s dtiki_t;
 typedef struct skelAnimFrame_s skelAnimFrame_t;
+
+// Added: the Competitive HUD radar's floors (RegisterRadar2D). A floor, 12
+// bytes, as the GPU reads it
+typedef struct {
+    float         z;     // its height
+    float         fill;  // alpha / 255.0f
+    unsigned char alpha; // its inside's alpha
+    unsigned char sides; // bits 4-7: a stair toward its cell's left, right, north and south neighbour (drawn on
+                         // the cell's left, right, top and bottom texels); 0-3: its cell's corners cut (NW, NE,
+                         // SW, SE: no floor on either side nor across: the edge's corner smoothed)
+    unsigned short pad;
+} radarFloor_t;
+
+// A picture of cw x ch cells, texels x texels each, the top row the map's
+// north. Cell c (cy * cw + cx) has the floors cellFloors[c] up to
+// cellFloors[c + 1] (the first of equals nearest a height drawn); the cells a
+// height can change (more than one floor, a stair, or no floor and a corner
+// filled by a cell of more than one) listed in changing. A texel: 235 240 245
+// and its floor's alpha, no floor 0, at a side with a stair (fill + (0.22 +
+// 0.3 * focus - fill) * 0.8) * 255, where focus = (120 - |z - height|) / 56
+// in 0..1 (no outlines: a wall is the edge); then the edge against no floor
+// smoothed (RM_Paint in cl_uicomp.cpp: a cut corner's texels less their
+// share of it, a filled corner's the mean of the two floors beside it times
+// theirs, in eighths). All three in memory (page-aligned, memoryBytes a
+// multiple of 16384: the renderer may read it in place), freed by release
+typedef struct {
+    int                 cw, ch, texels;
+    const unsigned int *cellFloors; // cw * ch + 1, at memory's start
+    const radarFloor_t *floors;
+    const unsigned int *changing;
+    int                 numFloors, numChanging;
+    void               *memory;
+    int                 memoryBytes;
+    void (*release)(void *memory);
+} radar2D_t;
 
 
 //
@@ -122,7 +157,6 @@ typedef struct {
     void (*AddTerrainMarkToScene)(int terrainIndex, qhandle_t hShader, int numVerts, const polyVert_t* verts, int renderfx);
 
     refEntity_t* (*GetRenderEntity)(int entityNumber);
-    void    (*SavePerformanceCounters)();
 
     void    (*Set2DWindow)(int x, int y, int w, int h, float left, float right, float bottom, float top, float n, float f);
 	void	(*DrawStretchPic) ( float x, float y, float w, float h, 
@@ -184,65 +218,42 @@ typedef struct {
     // DrawBox for count boxes (x, y, width, height) in one draw, in the color given (the crosshair)
     void (*DrawBoxes)(const float (*boxes)[4], int count, const float *color);
 
-	/* Modern UI: dynamic RGBA atlas materials (clamp, no mips, no picmip, linear). */
-	qhandle_t (*CreateUIAtlas)(const char *name, const byte *rgba, int width, int height);
-	qboolean (*UpdateUIAtlas)(qhandle_t hShader, const byte *rgba, int width, int height);
+    // an RGBA image made in memory under a name (made again: its texels replaced),
+    // kept until the renderer restarts; returns its 2D shader
+    qhandle_t (*RegisterImage2D)(const char *name, byte *rgba, int width, int height);
 
-	/* Modern UI: stencil shape clipping for bitmap backgrounds. */
-	qboolean (*UiStencilAvailable)(void);
-	void (*BeginUiStencilMask)(int x, int y, int width, int height);
-	void (*BeginUiStencilDraw)(void);
-	void (*EndUiStencil)(void);
-	/* Added in Omaha: stencil mask tris — color-inert, bypasses UI2D batch. */
-	void (*DrawUiStencilMaskTris)(const float *xy, int strideBytes, int nv, const unsigned short *idx, int ni);
+    // 2D lists: what the 2D calls between Begin2DList (0: a new handle, returned)
+    // and End2DList draw, kept; drawn at End2DList and by Draw2DList again as one
+    // command. Free2DList frees one; the renderer's restart frees all. A renderer
+    // may leave them NULL (or Begin2DList return 0): the UI then draws as it comes
+    int (*Begin2DList)(int handle);
+    void (*End2DList)(void);
+    void (*Draw2DList)(int handle);
+    void (*Free2DList)(int handle);
 
-	/* Modern UI: menu world replacement (single world slot). */
-	void (*ClearWorld)(void);
-	void (*LoadMenuWorld)(const char *name);
-	qboolean (*LoadMenuWorldStaged)(const char *name);
-	void (*CommitMenuWorld)(void);
-	void (*CancelMenuWorldStaging)(void);
-	qboolean (*HasActiveWorld)(void);
+    // a convex polygon of count points (x, y, s, t each), a fan, in one draw;
+    // its edge smoothed: a band a pixel wide across it, the color to clear
+    // (s and t carried by the polygon's own mapping, which is affine)
+    void (*DrawPolygon2D)(const float (*points)[4], int count, qhandle_t shader);
 
-	/* Added in Omaha: offscreen transparent model preview PNG export (GL2). */
-	qboolean (*ExportModelPreviewPNG)( const refdef_t *fd, const char *vfsPath );
+    // RegisterImage2D's image as a texture of its own, never in the 2D atlas:
+    // a big picture drawn whole, which would make
+    // the atlas's page grow
+    qhandle_t (*RegisterTexture2D)(const char *name, byte *rgba, int width, int height);
 
-	/* Added in Omaha: batched 2D UI geometry. NULL on renderers without a GPU UI path. */
-	qboolean (*UI2DBatchSupported)(void);
-	qboolean (*UI2DCanBatchShader)(qhandle_t hShader);
-	void     (*DrawUI2D)(const ui2dVert_t *verts, int numVerts,
-	                     const unsigned short *indexes, int numIndexes, qhandle_t hShader);
-	/* Added in Omaha Stage 5: hoist IssuePending/MSAA/client-state across flushes. */
-	void     (*UI2DBatchBegin)(void);
-	void     (*UI2DBatchEnd)(void);
+    // A standalone black texture with one byte of alpha per pixel.
+    qhandle_t (*RegisterMask2D)(const char *name, const byte *alpha, int width, int height);
 
-	/* Added in Omaha: optional offscreen MSAA UI target (GL1). */
-	qboolean (*UI2DTargetAvailable)(void);
-	qboolean (*BeginUI2DTarget)(void);
-	void     (*EndUI2DTarget)(void);
-	qboolean (*UI2DTargetIsActive)(void);
-	int      (*UI2DTargetSamples)(void);
-	void     (*UI2DTargetRebind)(void);
-	/* Added in Omaha: copy last-frame UI GL event counters (ui_perf_hud). */
-	void     (*UiStatsGet)(uiGlStats_t *out);
-
-	/* Added in Omaha: soft mask-image layer RT (GL1 UI FBO). */
-	qboolean (*UiLayerAvailable)(void);
-	qboolean (*BeginUiLayer)(int fbX, int fbY, int fbW, int fbH, float uiX, float uiY, float uiW, float uiH);
-	void     (*UiLayerApplyMask)(qhandle_t hShader, float x, float y, float w, float h, float s1, float t1, float s2, float t2);
-	void     (*EndUiLayer)(void);
-
-	/* Added in Omaha: retained chrome cache RT (GL1); blit on idle frames. */
-	qboolean (*UiChromeCacheAvailable)(void);
-	qboolean (*BeginUiChromeCacheCapture)(float uiX, float uiY, float uiW, float uiH);
-	void     (*EndUiChromeCacheCapture)(void);
-	void     (*BlitUiChromeCache)(void);
-	void     (*InvalidateUiChromeCache)(void);
-
-	/* Added in Omaha: Phase 4.6 — retained UI target (append-only: keep ABI order). */
-	int      (*BeginUI2DTargetKeep)(int keep); /* 0 fail, 1 began cleared, 2 began kept */
-	void     (*UI2DClearRectFb)(int x, int y, int w, int h); /* GL window rect; w/h<=0 = whole target */
-
+    // Added for the Competitive HUD's radar; both may be NULL (the UI then
+    // makes its picture itself, RegisterImage2D). The picture made by the
+    // renderer from each cell's floors, so a storey's change costs a number,
+    // not a picture: RegisterRadar2D makes it (under a name, as
+    // RegisterImage2D) for height z and returns its 2D shader, 0 if it
+    // failed; the renderer owns radar->memory from then on, in every case
+    // (radar->release( memory ) once it is done with it). Radar2DHeight: its
+    // texels for height z, for the draws after it
+    qhandle_t (*RegisterRadar2D)(const char *name, const radar2D_t *radar, float z);
+    void (*Radar2DHeight)(qhandle_t shader, float z);
 } refexport_t;
 
 //
@@ -304,11 +315,6 @@ typedef struct {
 	void	(*FS_WriteFile)( const char *qpath, const void *buffer, int size );
 	qboolean (*FS_FileExists)( const char *file );
 
-	// cinematic stuff
-	void	(*CIN_UploadCinematic)(int handle);
-	int		(*CIN_PlayCinematic)( const char *arg0, int xpos, int ypos, int width, int height, int bits);
-	e_status (*CIN_RunCinematic) (int handle);
-
 	void	(*CL_WriteAVIVideoFrame)( const byte *buffer, int size );
 
 	// input event handling
@@ -352,7 +358,6 @@ typedef struct {
     int         (*CG_PermanentUpdateTreadMark)(treadMark_t* treadMark, float alpha, float minSegment, float maxSegment, float maxOffset, float texScale);
     void        (*CG_ProcessInitCommands)(dtiki_t* tiki, refEntity_t* ent);
     void        (*CG_EndTiki)(dtiki_t* tiki);
-    void        (*SetPerformanceCounters)(int totalTris, int totalVerts, int totalTexels, int worldTris, int worldVerts, int characterLights);
 
     debugline_t** DebugLines;
     int* numDebugLines;
@@ -408,7 +413,21 @@ typedef struct {
 } refimport_t;
 
 
-// this is the only function actually exported at the linker level
+// Optional status query, independent of the version 24 function tables.
+// A retained renderer must stay loaded until process exit.
+typedef enum {
+	REF_READY,
+	REF_RETAINED,
+	REF_SCREENSHOT_QUEUED
+} refStatus_t;
+
+#ifdef USE_RENDERER_DLOPEN
+typedef refStatus_t (QDECL *GetRefStatus_t)(void);
+#else
+refStatus_t GetRefStatus(void);
+#endif
+
+// Required entry point.
 // If the module can't init to a valid rendering state, NULL will be
 // returned.
 #ifdef USE_RENDERER_DLOPEN

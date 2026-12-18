@@ -35,18 +35,20 @@ source tree, or write to the Free Software Foundation, Inc.,
 #define ASYNC_STREAM_RING       16
 #define ASYNC_STREAM_CHUNK_SIZE (2048 * 2 * 2)
 
+// A stopped decoder still belongs to its channel, which can drain the ring.
+// Only release permits closing the stream, and only once the worker is idle.
+enum class StreamState { Decoding, Stopped, Released };
+
 struct sndAsyncStream_s {
-    snd_stream_t *stream;
+    snd_stream_t *stream; // NULL when the slot is free
     unsigned int  chunkBytes;
     unsigned int  skip; // bytes still to decode and drop before the first chunk (start offset, loop start)
     unsigned int  sizes[ASYNC_STREAM_RING];
     byte          data[ASYNC_STREAM_RING][ASYNC_STREAM_CHUNK_SIZE];
     int           head;  // next chunk to pop (main thread)
     int           count; // decoded chunks waiting
-    bool          used;  // the slot holds a stream (attached, or released while the worker still reads it)
-    bool          eof;
+    StreamState   state;
     bool          busy;  // worker is inside S_CodecReadStream for this job
-    bool          dead;  // never decode again (released, or handles closed by FS_Shutdown)
 };
 
 static std::mutex              s_asyncMutex;
@@ -66,7 +68,7 @@ static sndAsyncStream_t *S_AsyncStream_NextJob(void)
     for (i = 0; i < ASYNC_STREAM_MAX_JOBS; i++) {
         sndAsyncStream_t *job = s_asyncJobs[(s_asyncNext + i) % ASYNC_STREAM_MAX_JOBS];
 
-        if (job && job->used && !job->dead && !job->eof && job->count < ASYNC_STREAM_RING) {
+        if (job && job->state == StreamState::Decoding && job->count < ASYNC_STREAM_RING) {
             s_asyncNext = (s_asyncNext + i + 1) % ASYNC_STREAM_MAX_JOBS;
             return job;
         }
@@ -102,38 +104,33 @@ static void S_AsyncStream_Worker(void)
 
         lock.lock();
         job->busy = false;
-        if (job->dead) {
-            // released: the main thread closes the stream (S_AsyncStream_Update)
-        } else if (bytes > 0 && (unsigned int)bytes <= want) {
-            if (skipping) {
+        if (job->state == StreamState::Decoding) {
+            if (bytes <= 0 || (unsigned int)bytes > want) {
+                job->state = StreamState::Stopped;
+            } else if (skipping) {
                 job->skip -= (unsigned int)bytes;
             } else {
                 job->sizes[slot] = (unsigned int)bytes;
                 job->count++;
             }
-        } else {
-            if (bytes < 0 || (unsigned int)bytes > want) {
-                job->dead = true;
-            }
-            job->eof = true;
         }
         s_asyncIdle.notify_all();
     }
 }
 
-// FS_Shutdown closes every open handle; keep the worker off them from now on.
-static void S_AsyncStream_FSShutdown(void)
+// The codec layer is about to close its files. Memory-backed readers hold
+// their own cache reference and can keep decoding through a restart.
+void S_AsyncStream_FSShutdown(void)
 {
     std::unique_lock<std::mutex> lock(s_asyncMutex);
-    int                          i;
 
-    for (i = 0; i < ASYNC_STREAM_MAX_JOBS; i++) {
-        if (s_asyncJobs[i] && s_asyncJobs[i]->used) {
-            s_asyncJobs[i]->dead = true;
+    for (auto *job : s_asyncJobs) {
+        if (job && job->state == StreamState::Decoding && job->stream->file > 0) {
+            job->state = StreamState::Stopped;
         }
     }
-    for (i = 0; i < ASYNC_STREAM_MAX_JOBS; i++) {
-        while (s_asyncJobs[i] && s_asyncJobs[i]->busy) {
+    for (auto *job : s_asyncJobs) {
+        while (job && job->busy && job->state != StreamState::Decoding) {
             s_asyncIdle.wait(lock);
         }
     }
@@ -164,7 +161,7 @@ sndAsyncStream_t *S_AsyncStream_Attach(snd_stream_t *stream, unsigned int chunkB
         std::lock_guard<std::mutex> lock(s_asyncMutex);
 
         for (i = 0; i < ASYNC_STREAM_MAX_JOBS; i++) {
-            if (!s_asyncJobs[i] || !s_asyncJobs[i]->used) {
+            if (!s_asyncJobs[i] || !s_asyncJobs[i]->stream) {
                 freeSlot = i;
                 break;
             }
@@ -183,16 +180,13 @@ sndAsyncStream_t *S_AsyncStream_Attach(snd_stream_t *stream, unsigned int chunkB
         job->skip       = skipBytes;
         job->head       = 0;
         job->count      = 0;
-        job->used       = true;
-        job->eof        = false;
+        job->state      = StreamState::Decoding;
         job->busy       = false;
-        job->dead       = false;
 
         if (!s_asyncThread.joinable()) {
             s_asyncQuit   = false;
             s_asyncThread = std::thread(S_AsyncStream_Worker);
         }
-        fs_shutdownHook = S_AsyncStream_FSShutdown;
     }
     s_asyncWork.notify_one();
 
@@ -208,8 +202,7 @@ int S_AsyncStream_Pop(sndAsyncStream_t *job, void *out, unsigned int outSize)
         std::lock_guard<std::mutex> lock(s_asyncMutex);
 
         if (!job->count) {
-            // dead here means FS_Shutdown closed the handle: end the stream like a failed read
-            return (job->eof || job->dead) ? -1 : 0;
+            return job->state == StreamState::Decoding ? 0 : -1;
         }
         slot = job->head;
     }
@@ -239,14 +232,13 @@ void S_AsyncStream_Release(sndAsyncStream_t *job)
     {
         std::lock_guard<std::mutex> lock(s_asyncMutex);
 
-        job->dead = true;
+        job->state = StreamState::Released;
         if (job->busy) {
             // the worker still reads it: closed by a later S_AsyncStream_Update
             return;
         }
         stream      = job->stream;
         job->stream = NULL;
-        job->used   = false;
     }
 
     S_CodecCloseStream(stream);
@@ -260,13 +252,10 @@ void S_AsyncStream_Update(void)
     {
         std::lock_guard<std::mutex> lock(s_asyncMutex);
 
-        for (i = 0; i < ASYNC_STREAM_MAX_JOBS; i++) {
-            sndAsyncStream_t *job = s_asyncJobs[i];
-
-            if (job && job->used && job->dead && !job->busy && job->stream) {
+        for (auto *job : s_asyncJobs) {
+            if (job && job->state == StreamState::Released && !job->busy && job->stream) {
                 closing[n++] = job->stream;
                 job->stream  = NULL;
-                job->used    = false;
             }
         }
     }
@@ -286,7 +275,7 @@ void S_AsyncStream_Shutdown(void)
 
             // Every stream channel releases its job in clear_stream before the host shuts down.
             for (i = 0; i < ASYNC_STREAM_MAX_JOBS; i++) {
-                assert(!s_asyncJobs[i] || !s_asyncJobs[i]->used || s_asyncJobs[i]->dead);
+                assert(!s_asyncJobs[i] || s_asyncJobs[i]->state == StreamState::Released);
             }
             s_asyncQuit = true;
         }

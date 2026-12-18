@@ -22,8 +22,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // cl_cgame.c  -- client system interaction with client game
 
 #include "client.h"
+#include "cl_uicomp.h"
+#include "cl_uimenus.h"
+#include "cl_uiextras.h"
+#include "cl_lagometer.h"
 #include "cl_ui.h"
-#include "cl_uiradar.h"
 #include "cl_moharena.h" // Added in MoH Arena
 #include "cl_scoreboard_host.h"
 #include "cl_objectives_host.h"
@@ -31,6 +34,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "cl_uirender.h"
 #include "cl_uivars.h"
 #include "cl_killfeed.h"
+#include "cl_uiradar.h"
 #include "../corepp/tiki.h"
 #include "../qcommon/localization.h"
 #include "../qcommon/bg_compat.h"
@@ -151,6 +155,24 @@ CL_GetServerStartTime
 */
 int CL_GetServerStartTime( void ) {
 	return cl.serverStartTime;
+}
+
+/*
+====================
+CL_FollowEyesPlayerState
+
+Added in Reloaded
+The playerstate the view is drawn from while a followed player is watched through their eyes from a server
+sending the view from behind (the cgame's cg_followeyes.c rewrites the snapshots): what the client draws of the
+view itself (the red flash, the HUD's health and damage arrows) comes from it. NULL otherwise
+====================
+*/
+const playerState_t *CL_FollowEyesPlayerState( void ) {
+	if ( !cls.cgameStarted || !cge || !cge->CG_FollowEyesPlayerState ) {
+		return NULL;
+	}
+
+	return cge->CG_FollowEyesPlayerState();
 }
 
 /*
@@ -291,15 +313,6 @@ void CL_AddCgameCommand( const char *cmdName ) {
 	Cmd_AddCommand( cmdName, NULL );
 }
 
-/*
-=====================
-CL_CgameError
-=====================
-*/
-void CL_CgameError( const char *string ) {
-	Com_Error( ERR_DROP, "%s", string );
-}
-
 
 /*
 =====================
@@ -327,6 +340,8 @@ void CL_ConfigstringModified(int index, char* s) {
 	if ( !strcmp( old, s ) ) {
 		return;		// unchanged
 	}
+	UI_CompHud_ConfigString();
+	UI_Menus_ConfigString();
 
 	len = strlen( s );
 	if ( cl_csAppend->integer && len + 1 + cl.gameState.dataCount <= MAX_GAMESTATE_CHARS ) {
@@ -505,6 +520,8 @@ qboolean CL_GetServerCommand( int serverCommandNumber, qboolean differentServer 
 	if (MoHArena_ServerCommand()) {
 		return qfalse;
 	}
+	// Added: the Reloaded scoreboard reads the scores the cgame is given
+	UI_Menus_ServerCommand();
 
 	return CL_ProcessServerCommand(s, cmd, differentServer);
 }
@@ -555,16 +572,6 @@ void CL_CG_AddReliableCommand(const char* cmd)
 
 /*
 ====================
-CL_R_AddPolyToScene
-====================
-*/
-void CL_R_AddPolyToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts )
-{
-	re.AddPolyToScene( hShader, numVerts, verts, 1 );
-}
-
-/*
-====================
 CL_GetShaderPointer
 ====================
 */
@@ -598,14 +605,6 @@ void CL_ShutdownCGame( void ) {
 	}
 
 	Z_FreeTags( TAG_CGAME );
-}
-
-static int	FloatAsInt( float f ) {
-	int		temp;
-
-	*(float *)&temp = f;
-
-	return temp;
 }
 
 /*
@@ -852,7 +851,6 @@ void CL_InitCGameDLL( clientGameImport_t *cgi, clientGameExport_t **cge ) {
 	cgi->UI_ShowMenu				= UI_ShowMenu;
 	cgi->UI_HideMenu				= UI_HideMenu;
 	cgi->UI_FontStringWidth			= CL_FontStringWidth;
-	cgi->UI_GetObjectivesTop		= UI_GetObjectivesTop;
 	cgi->UI_GetHighResolutionScale  = UI_GetHighResolutionScale;
 	cgi->Key_StringToKeynum			= Key_StringToKeynum;
 	cgi->Key_KeynumToBindString		= Key_KeynumToBindString;
@@ -925,6 +923,13 @@ void CL_InitCGameDLL( clientGameImport_t *cgi, clientGameExport_t **cge ) {
 	cgi->CM_EntityString			= CM_EntityString;
 	cgi->GetConfigString			= CL_ConfigString;
 	cgi->R_DrawBoxes				= re.DrawBoxes;
+	cgi->UI_DrawZoomOverlay			= UI_DrawZoomOverlay;
+	cgi->UI_DrawInstaMessage		= UI_DrawInstaMessage;
+	cgi->UI_DrawObjectives			= UI_Menus_DrawObjectives;
+	cgi->UI_DrawStatusIcon			= UI_DrawStatusIcon;
+	cgi->UI_DrawLagometer			= UI_DrawLagometer;
+	cgi->Lagometer_Prediction		= CL_Lagometer_Prediction;
+	cgi->UI_DrawTeamTag				= UI_DrawTeamTag;
 	// FIXME
 	//cgi->pUnknownVar				= NULL;
 
@@ -1017,6 +1022,11 @@ void CL_InitCGame( void ) {
 
 	t1 = Sys_Milliseconds();
 
+	// Added: the Competitive HUD's pictures begun now, baked at the load's end (UI_CompHud_MapLoaded)
+	UI_CompHud_PreBake(qtrue);
+	// Added: the zoom overlays' masks too (registered at the load's end)
+	UI_Extras_PreBake(qtrue);
+
 	// find the current mapname
 	info = cl.gameState.stringData + cl.gameState.stringOffsets[ CS_SERVERINFO ];
 	mapname = Info_ValueForKey( info, "mapname" );
@@ -1064,7 +1074,16 @@ void CL_InitCGame( void ) {
 	// will cause the server to send us the first snapshot
 	clc.state = CA_PRIMED;
 
+	// Added: the Competitive HUD's radar walks the map now, while it loads
+	UI_CompHud_MapLoaded();
+	// Added: the Reloaded menus' faces and shapes baked with the load
+	UI_Menus_PreBake();
+	// Added: the HUD's extras' too (the zoom overlays' masks made while it loaded)
+	UI_Extras_PreBake(qfalse);
+
 	CL_EndRegistration();
+	// Added: the radar's picture to the renderer, after the load's other pictures
+	UI_CompHud_LoadEnd();
 
 	// Added in MoH Arena
 	MoHArena_CGameLoaded();
@@ -1108,15 +1127,6 @@ void CL_CGameRendering( stereoFrame_t stereo ) {
 	// Let cgame clean up temp models
 	//
 	cge->CG_CleanUpTempModels();
-}
-
-/*
-=====================
-CL_CGame2D
-=====================
-*/
-void CL_CGame2D( stereoFrame_t stereo ) {
-	cge->CG_Draw2D();
 }
 
 
@@ -1219,7 +1229,11 @@ void CL_FirstSnapshot( void ) {
 	cl.serverStartTime = cl.snap.serverTime;
 	cl.serverTimeDelta = cl.snap.serverTime - cls.realtime;
 
-	clc.timeDemoBaseTime = cl.snap.serverTime;
+	// Fixed: less the frames a timedemo already played, so that after a map
+	// change its time (base + frames * 50) starts at this snapshot; else it
+	// jumped ahead by every frame played and the next map was read in one
+	// frame, the cgame never run (its configstrings cycled out)
+	clc.timeDemoBaseTime = cl.snap.serverTime - clc.timeDemoFrames * 50;
 
 	// if this is the first frame of active play,
 	// execute the contents of activeAction now
@@ -1229,13 +1243,6 @@ void CL_FirstSnapshot( void ) {
 		Cbuf_AddText( cl_activeAction->string );
 		Cvar_Set( "activeAction", "" );
 	}
-
-#ifdef USE_MUMBLE
-	if ((cl_useMumble->integer) && !mumble_islinked()) {
-		int ret = mumble_link(CLIENT_WINDOW_TITLE);
-		Com_Printf("Mumble: Linking to Mumble application %s\n", ret==0?"ok":"failed");
-	}
-#endif
 
 #ifdef USE_VOIP
 	if (!clc.voipCodecInitialized) {
@@ -1275,6 +1282,38 @@ CL_UpdateSnapFlags
 */
 void CL_UpdateSnapFlags( void ) {
 	lastSnapFlags = cl.snap.snapFlags;
+}
+
+/*
+==================
+CL_ServerTimeNow
+
+The server time of this frame, as CL_SetCGameTime takes it (which comes after
+CL_SendCmd): the cl_movefps grid's clock, so that no usercmd waits for the
+frame after the one it is due in
+==================
+*/
+int CL_ServerTimeNow( void ) {
+	// cl_timeNudge is a user adjustable cvar that allows more
+	// or less latency to be added in the interest of better
+	// smoothness or better responsiveness.
+	int tn, time;
+
+	tn = cl_timeNudge->integer;
+	if (tn<-30) {
+		tn = -30;
+	} else if (tn>30) {
+		tn = 30;
+	}
+
+	time = cls.realtime + cl.serverTimeDelta - tn;
+
+	// guarantee that time will never flow backwards, even if
+	// serverTimeDelta made an adjustment or cl_timeNudge was changed
+	if ( time < cl.oldServerTime ) {
+		time = cl.oldServerTime;
+	}
+	return time;
 }
 
 /*
@@ -1345,25 +1384,7 @@ void CL_SetCGameTime( void ) {
 		// cl_freezeDemo is used to lock a demo in place for single frame advances
 
 	} else {
-		// cl_timeNudge is a user adjustable cvar that allows more
-		// or less latency to be added in the interest of better
-		// smoothness or better responsiveness.
-		int tn;
-
-		tn = cl_timeNudge->integer;
-		if (tn<-30) {
-			tn = -30;
-		} else if (tn>30) {
-			tn = 30;
-		}
-
-		cl.serverTime = cls.realtime + cl.serverTimeDelta - tn;
-
-		// guarantee that time will never flow backwards, even if
-		// serverTimeDelta made an adjustment or cl_timeNudge was changed
-		if ( cl.serverTime < cl.oldServerTime ) {
-			cl.serverTime = cl.oldServerTime;
-		}
+		cl.serverTime = CL_ServerTimeNow();
 
 		// note if we are almost past the latest frame (without timeNudge),
 		// so we will try and adjust back a bit when the next snapshot arrives

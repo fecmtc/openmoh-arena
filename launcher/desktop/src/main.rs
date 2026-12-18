@@ -1,6 +1,8 @@
-//! MoHAA Launcher for Windows and Linux. It starts the game beside it (openmohaa.exe, openmohaa) for the game
-//! picked on the left, with the player's name, the server, the crosshair and the display set here. When the project's
-//! release has a newer build than that game, it offers to update the game's files (update.rs).
+//! MoHAA Launcher for Windows and Linux. It starts the game beside it (mohreloaded.exe, mohreloaded) for the game
+//! picked at the top left, with the player's name, the server and the display set here (the crosshair is the game's:
+//! Options' HUD tab, or crosshair_import with a CS2 code). When the project's release has a newer build than that
+//! game, it offers to update the game's files (update.rs). Started with `--uri` and a join link
+//! (`mohreloaded://server/game`), it starts that game on that server and shows no window.
 
 #![windows_subsystem = "windows"]
 
@@ -11,6 +13,7 @@ mod update;
 use crate::logic::*;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -19,14 +22,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 slint::include_modules!();
 
-const CVAR_DEFAULTS: [(&str, &str); 11] = [
+const CVAR_DEFAULTS: [(&str, &str); 7] = [
     ("name", ""),
     // off unless the player turns it on (the game's own default is on): always passed, so the game agrees
     ("cl_discordPresence", "0"),
-    ("cg_crosshair_length", "8"),
-    ("cg_crosshair_gap", "4"),
-    ("cg_crosshair_thickness", "2"),
-    ("cg_crosshair_color", "FFFFFF"),
     ("r_mode", "-2"),
     ("r_customwidth", "1600"),
     ("r_customheight", "1024"),
@@ -40,16 +39,6 @@ const SETTINGS_FILE: &str = "mohlauncher.json";
 /// Set for the launcher an update started in place of the old one: the commit it updated the game to
 const UPDATED_ENV: &str = "MOHLAUNCHER_UPDATED";
 
-const COLOR_PRESETS: [(&str, u32); 7] = [
-    ("White", 0xFFFFFF),
-    ("Green", 0x00FF00),
-    ("Yellow", 0xFFFF00),
-    ("Cyan", 0x00FFFF),
-    ("Red", 0xFF0000),
-    ("Magenta", 0xFF00FF),
-    ("Black", 0x000000),
-];
-
 /// What the dialog over the window is for
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
@@ -58,7 +47,6 @@ enum Dialog {
     ChooseFolder,
     Rename(usize),
     Remove(usize),
-    CustomColor,
     /// A newer build is out: update?
     Update,
     /// The update's progress, with Cancel until the files move
@@ -77,6 +65,8 @@ enum UpdateEvent {
 struct State {
     /// The launcher's settings: mohlauncher.json in the game folder
     settings: Settings,
+    /// The normalized settings this launcher last loaded or saved.
+    saved_json: Option<String>,
     /// The launcher's own file (an update may replace it) and its folder
     own_exe: Option<PathBuf>,
     own_folder: PathBuf,
@@ -120,6 +110,7 @@ impl State {
         let mut state = State {
             game: 0,
             settings: Settings::from_json("{}"),
+            saved_json: None,
             own_exe: platform::own_exe(),
             own_folder: platform::own_folder(),
             chosen: None,
@@ -172,6 +163,7 @@ impl State {
             .as_ref()
             .and_then(|folder| std::fs::read_to_string(folder.join(SETTINGS_FILE)).ok())
             .map_or_else(|| Settings::from_json("{}"), |text| Settings::from_json(&text));
+        self.saved_json = serde_json::to_string_pretty(&self.settings).ok();
         self.game = self.settings.game;
         // an expansion picked last time whose data has gone
         if !self.available(self.game) {
@@ -213,6 +205,60 @@ impl State {
                 let _ = std::fs::copy(&old, &target);
             }
         }
+    }
+
+    /// Starts the game, on a server if `address` isn't empty, under the install lock, which is held until the game
+    /// has started. `alone`: not beside a game that is running already (a link's start; under the lock, so that two
+    /// clicks start one game). An error is a dialog's title and text.
+    fn launch(
+        &mut self,
+        folder: &Path,
+        exe: &Path,
+        (address, password, rcon): (&str, &str, &str),
+        alone: bool,
+    ) -> Result<std::process::Child, (&'static str, String)> {
+        // Do not start halfway through another launcher's install. Hold the lock through spawn.
+        let _guard = update::before_launch(exe.parent().unwrap_or(folder)).map_err(|e| ("Check the update", e))?;
+        if alone && platform::is_running(exe) {
+            return Err((LINK_TITLE, "MoH Reloaded is already running. Quit it, then open the link again.".into()));
+        }
+        // the settings an earlier start kept outside the game folder, carried over once; then what the config holds
+        // now, so that only the changes made here are passed
+        self.import_configs(folder);
+        self.reload_config();
+        // everything the game writes (configs, saves, screenshots, demos, logs) goes into the game folder
+        let mut launch = Launch {
+            game: self.game,
+            homepath: folder.display().to_string(),
+            address: address.into(),
+            password: password.into(),
+            rcon: rcon.into(),
+            ..Default::default()
+        };
+        // the game finds its data beside itself; elsewhere it's told where
+        if exe.parent().and_then(|p| p.canonicalize().ok()) != folder.canonicalize().ok() {
+            launch.basepath = folder.display().to_string();
+        }
+        let changes = self.edits.changes();
+        if !changes.iter().any(|(name, _)| name == "cl_discordPresence") {
+            launch.cvars.push(("cl_discordPresence".into(), self.edits.get("cl_discordPresence").into()));
+        }
+        for (name, value) in changes {
+            if name == "name" {
+                let name_value = value.trim();
+                if !name_value.is_empty() {
+                    launch.cvars.push((name, name_value.to_string()));
+                }
+            } else {
+                launch.cvars.push((name, value));
+            }
+        }
+        std::process::Command::new(exe)
+            .args(build_args(&launch))
+            .current_dir(folder)
+            .env_remove(UPDATED_ENV)
+            .spawn()
+            .map_err(|error| ("The game didn't start", format!("{}: {error}", exe.display())))
     }
 
     fn reload_config(&mut self) {
@@ -265,18 +311,24 @@ impl State {
         self.settings.game = self.game;
         let Some(folder) = &self.folder else { return };
         let Ok(json) = serde_json::to_string_pretty(&self.settings) else { return };
-        // a new file in place of the old one, readable by the player only: it holds passwords
+        // a new file in place of the old one, readable by the player only from its first byte: it holds
+        // passwords (a temporary file left by a launcher stopped mid-save goes first: it keeps its own mode)
         let path = folder.join(SETTINGS_FILE);
+        // An idle window can close after another launcher has saved newer settings.
+        if self.saved_json.as_ref() == Some(&json) && path.is_file() {
+            return;
+        }
         let tmp = folder.join(format!("{SETTINGS_FILE}.tmp"));
-        let written = std::fs::write(&tmp, json).is_ok() && {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            std::fs::rename(&tmp, &path).is_ok()
-        };
-        if !written {
+        let _ = std::fs::remove_file(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options.open(&tmp).and_then(|mut file| std::io::Write::write_all(&mut file, json.as_bytes())).is_ok()
+            && std::fs::rename(&tmp, &path).is_ok();
+        if written {
+            self.saved_json = Some(json);
+        } else {
             let _ = std::fs::remove_file(&tmp);
         }
         self.unwritable = !written;
@@ -285,10 +337,6 @@ impl State {
     /// Something stands in the way: no game, or a game folder that can't be written
     fn problem(&self) -> bool {
         self.folder.is_none() || self.exe.is_none() || self.unwritable
-    }
-
-    fn crosshair_rgb(&self) -> u32 {
-        parse_color(self.edits.get("cg_crosshair_color")).unwrap_or(0xFFFFFF)
     }
 }
 
@@ -325,7 +373,9 @@ fn show_fields(ui: &LauncherWindow, st: &State) {
 fn show_servers(ui: &LauncherWindow, st: &State) {
     let address = st.slot().address.trim();
     let listed = listed_servers(&st.settings, st.game);
-    ui.set_can_bookmark(!address.is_empty());
+    ui.set_list_rows(LIST_ROWS as i32);
+    ui.set_list_full(st.settings.rows(st.game) >= LIST_ROWS);
+    ui.set_can_bookmark(!address.is_empty() && st.settings.can_bookmark(st.game, address));
     ui.set_bookmarked(!address.is_empty() && listed.iter().any(|l| same_address(&l.server.address, address)));
     let items: Vec<ServerItem> = listed
         .iter()
@@ -337,52 +387,6 @@ fn show_servers(ui: &LauncherWindow, st: &State) {
         })
         .collect();
     ui.set_servers(ModelRc::new(VecModel::from(items)));
-}
-
-fn show_crosshair(ui: &LauncherWindow, st: &State) {
-    let e = &st.edits;
-    let (length, gap, thickness) = (e.get("cg_crosshair_length"), e.get("cg_crosshair_gap"), e.get("cg_crosshair_thickness"));
-    ui.set_length(int(length).clamp(1, 128));
-    ui.set_gap(int(gap).clamp(1, 64));
-    ui.set_thickness(int(thickness).clamp(1, 16));
-
-    let rgb = st.crosshair_rgb();
-    let preset = COLOR_PRESETS.iter().position(|(_, c)| *c == rgb);
-    let mut names: Vec<String> = COLOR_PRESETS.iter().map(|(n, _)| n.to_string()).collect();
-    names.push(match preset {
-        Some(_) => "Custom\u{2026}".into(),
-        None => format!("#{}", color_hex(rgb)),
-    });
-    ui.set_color_names(strings(names));
-    ui.set_color_index(preset.unwrap_or(COLOR_PRESETS.len()) as i32);
-    ui.set_crosshair_color(slint::Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
-    let luma = ((rgb >> 16) * 3 + ((rgb >> 8) & 0xFF) * 6 + (rgb & 0xFF)) / 10;
-    ui.set_crosshair_dark(luma < 64);
-
-    // three preview pixels to a HUD pixel as long as it fits, else scaled down to fit
-    let parse = |s: &str| s.trim().parse::<f64>().unwrap_or(0.0);
-    let (arms, extent) = crosshair_boxes(parse(length), parse(gap), parse(thickness));
-    let size = 96.0_f32; // ui/app.slint's Theme.preview
-    let room = size - 8.0;
-    let mut zoom = 3.0_f32;
-    if extent as f32 * zoom > room {
-        zoom = room / extent as f32;
-        if zoom >= 1.0 {
-            zoom = zoom.floor();
-        }
-    }
-    let center = arms[2].w as f32 * zoom; // the center square is as wide as the arms are thick
-    let (x0, y0) = (((size - center) / 2.0).floor(), ((size - center) / 2.0).floor());
-    let boxes: Vec<ArmBox> = arms
-        .iter()
-        .map(|b| ArmBox {
-            x: (x0 + b.x as f32 * zoom).round(),
-            y: (y0 + b.y as f32 * zoom).round(),
-            width: (b.w as f32 * zoom).round().max(1.0),
-            height: (b.h as f32 * zoom).round().max(1.0),
-        })
-        .collect();
-    ui.set_arms(ModelRc::new(VecModel::from(boxes)));
 }
 
 fn show_display(ui: &LauncherWindow, st: &mut State) {
@@ -398,7 +402,6 @@ fn show_cvars(ui: &LauncherWindow, st: &mut State) {
         ui.set_name(st.edits.get("name").into());
     }
     ui.set_discord_presence(int(st.edits.get("cl_discordPresence")) != 0);
-    show_crosshair(ui, st);
     show_display(ui, st);
 }
 
@@ -477,70 +480,58 @@ fn choose_folder(ui: &LauncherWindow, state: &Shared) {
     show_all(ui, &mut st);
 }
 
+/// The selected folder can disappear or reappear between timer ticks.
+fn refresh_folder(ui: &LauncherWindow, st: &mut State) -> bool {
+    if !st.find_game() {
+        return false;
+    }
+    st.load_settings();
+    show_all(ui, st);
+    // Bookmark indices belong to the previous folder.
+    if matches!(st.dialog, Dialog::Rename(_) | Dialog::Remove(_))
+        || (st.folder.is_some() && st.dialog == Dialog::ChooseFolder)
+    {
+        close_dialog(ui, st);
+    }
+    true
+}
+
+const NO_GAME_TITLE: &str = "The game isn't here";
+
+fn no_game_text(folder: &Path) -> String {
+    format!(
+        "{} isn't beside the launcher or in {}: keep MoHAA Launcher with the files of the download it came in.",
+        platform::GAME_EXE,
+        folder.display()
+    )
+}
+
 fn start(ui: &LauncherWindow, state: &Shared, connect: bool) {
     let mut st = state.borrow_mut();
     if st.running || st.dialog != Dialog::None {
         return;
     }
-    st.find_game();
+    if refresh_folder(ui, &mut st) && st.folder.is_some() {
+        let text = "The game folder changed. Check the folder and settings before starting the game.";
+        show_dialog(ui, &mut st, Dialog::Message, "Game folder changed", text, "OK", "");
+        return;
+    }
     let Some(folder) = st.folder.clone() else {
         ask_for_folder(ui, &mut st, "Where is MOHAA?", FIND_GAME_TEXT);
         return;
     };
     let Some(exe) = st.exe.clone() else {
-        let text = format!(
-            "{} isn't beside the launcher or in {}: keep MoHAA Launcher with the files of the download it came in.",
-            platform::GAME_EXE,
-            folder.display()
-        );
-        show_dialog(ui, &mut st, Dialog::Message, "The game isn't here", &text, "OK", "");
+        show_dialog(ui, &mut st, Dialog::Message, NO_GAME_TITLE, &no_game_text(&folder), "OK", "");
         return;
     };
-    let slot = st.slot().clone();
-    let address = slot.address.trim().to_string();
+    // (joining a server doesn't keep it: only Bookmark does)
+    let slot = if connect { st.slot().clone() } else { GameSlot::default() };
+    let address = slot.address.trim();
     if connect && address.is_empty() {
         return;
     }
-
-    // the settings an earlier start kept outside the game folder, carried over once; then what the config holds
-    // now, so that only the changes made here are passed
-    st.import_configs(&folder);
-    st.reload_config();
-    // everything the game writes (configs, saves, screenshots, demos, logs) goes into the game folder
-    let mut launch = Launch { game: st.game, homepath: folder.display().to_string(), ..Default::default() };
-    // the game finds its data beside itself; elsewhere it's told where
-    if exe.parent().and_then(|p| p.canonicalize().ok()) != folder.canonicalize().ok() {
-        launch.basepath = folder.display().to_string();
-    }
-    let changes = st.edits.changes();
-    if !changes.iter().any(|(name, _)| name == "cl_discordPresence") {
-        launch.cvars.push(("cl_discordPresence".into(), st.edits.get("cl_discordPresence").into()));
-    }
-    for (name, value) in changes {
-        if name == "name" {
-            let name_value = value.trim();
-            if !name_value.is_empty() {
-                launch.cvars.push((name, name_value.to_string()));
-            }
-        } else {
-            launch.cvars.push((name, value));
-        }
-    }
-    if connect {
-        launch.address = address.clone();
-        launch.password = slot.password.clone();
-        launch.rcon = slot.rcon.clone();
-        let game = st.game;
-        st.settings.remember_server(game, &address, &slot.password, &slot.rcon);
-    }
     st.save();
-
-    let child = std::process::Command::new(&exe)
-        .args(build_args(&launch))
-        .current_dir(&folder)
-        .env_remove(UPDATED_ENV)
-        .spawn();
-    match child {
+    match st.launch(&folder, &exe, (address, &slot.password, &slot.rcon), false) {
         Ok(mut child) => {
             st.running = true;
             st.edits.applied();
@@ -554,13 +545,34 @@ fn start(ui: &LauncherWindow, state: &Shared, connect: bool) {
                 let _ = slint::quit_event_loop();
             }
         }
-        Err(error) => {
-            let text = format!("{}: {error}", exe.display());
-            show_dialog(ui, &mut st, Dialog::Message, "The game didn't start", &text, "OK", "");
-        }
+        Err((title, text)) => show_dialog(ui, &mut st, Dialog::Message, title, &text, "OK", ""),
     }
     show_status(ui, &st);
     show_servers(ui, &st);
+}
+
+const LINK_TITLE: &str = "Join link";
+
+/// Starts the game on a join link's server, with no window. An error is the title and text of what the window then
+/// shows.
+fn open_link(arg: &OsStr) -> Result<(), (&'static str, String)> {
+    let link = arg.to_str().and_then(parse_link).ok_or((LINK_TITLE, "This link can't be used.".into()))?;
+    // a state of its own that is never saved: nothing of a link reaches mohlauncher.json
+    let mut st = State::new();
+    // (the window asks for the folder itself)
+    let folder = st.folder.clone().ok_or(("Where is MOHAA?", FIND_GAME_TEXT.into()))?;
+    if !st.available(link.game) {
+        let (title, dir) = (GAME_TITLES[link.game], GAME_DIRS[link.game]);
+        return Err((LINK_TITLE, format!("{title} isn't in {}: it has no {dir}/ folder.", folder.display())));
+    }
+    let exe = st.exe.clone().ok_or_else(|| (NO_GAME_TITLE, no_game_text(&folder)))?;
+    // the link's game with its own config, as if it had been the one picked
+    st.game = link.game;
+    st.edits = CvarEdits::new(&CVAR_DEFAULTS);
+    // the link's password, else the one kept for the server; an RCON password only ever comes from the list
+    let saved = st.slot().servers.iter().find(|s| same_address(&s.address, &link.server)).cloned().unwrap_or_default();
+    let password = if link.password.is_empty() { &saved.password } else { &link.password };
+    st.launch(&folder, &exe, (&link.server, password, &saved.rcon), true).map(drop)
 }
 
 fn dialog_accepted(ui: &LauncherWindow, st: &mut State) {
@@ -585,16 +597,6 @@ fn dialog_accepted(ui: &LauncherWindow, st: &mut State) {
             show_servers(ui, st);
             show_status(ui, st);
         }
-        Dialog::CustomColor => match parse_color(&value) {
-            Some(rgb) => {
-                st.edits.set("cg_crosshair_color", &color_hex(rgb));
-                show_crosshair(ui, st);
-            }
-            None => {
-                let text = "Six hexadecimal digits, as #RRGGBB: #00FF7F is spring green.";
-                show_input(ui, st, Dialog::CustomColor, "Crosshair color", text, &value, "Use");
-            }
-        },
         Dialog::ChooseFolder | Dialog::Message | Dialog::Update | Dialog::Updating | Dialog::None => {}
     }
 }
@@ -609,14 +611,34 @@ fn send(sender: &Sender<UpdateEvent>, weak: &slint::Weak<LauncherWindow>, event:
 /// Asks the release, from another thread, whether it has a newer build than the game found: once per start and game,
 /// and not while an update runs. With no network or no answer, nothing is said.
 fn check_for_update(ui: &LauncherWindow, st: &mut State) {
-    let Some(exe) = st.exe.clone() else { return };
-    if st.updating.is_some() || st.update_checked.as_ref() == Some(&exe) {
+    // The timer can find a different executable while an offer is open.
+    if st.dialog == Dialog::Update && st.exe != st.update_checked {
+        st.update = None;
+        close_dialog(ui, st);
+    }
+    if st.updating.is_some() || st.dialog != Dialog::None {
+        return;
+    }
+    // An interruption can leave the game executable itself in the recovery folder.
+    let exe = st.exe.clone().or_else(|| {
+        [Some(&st.own_folder), st.folder.as_ref()].into_iter().flatten()
+            .find(|folder| update::needs_cleanup(folder))
+            .map(|folder| folder.join(platform::GAME_EXE))
+    });
+    let Some(exe) = exe else { return };
+    if st.update_checked.as_ref() == Some(&exe) {
         return;
     }
     st.update_checked = Some(exe.clone());
     st.update = None;
-    if let Some(folder) = exe.parent() {
-        update::clean_up(folder);
+    if let Some(folder) = exe.parent().filter(|p| update::needs_cleanup(p)) {
+        if let Err(error) = update::lock_and_clean(folder) {
+            show_dialog(ui, st, Dialog::Message, "Check the update", &error, "OK", "");
+            return;
+        }
+    }
+    if st.exe.is_none() {
+        return;
     }
     let (sender, weak) = (st.events_sender.clone(), ui.as_weak());
     std::thread::spawn(move || {
@@ -716,17 +738,15 @@ fn finish_update(ui: &LauncherWindow, st: &mut State, result: Result<Vec<PathBuf
     match result {
         Ok(changed) => {
             let folder = st.exe.as_ref().and_then(|exe| exe.parent()).map(Path::to_path_buf);
-            st.find_game();
+            refresh_folder(ui, st);
             st.update_checked = st.exe.clone(); // the release's build now
             let replaced_self = st.own_exe.as_ref().is_some_and(|own| {
                 folder.as_ref().and_then(|f| f.canonicalize().ok()) == own.parent().and_then(|p| p.canonicalize().ok())
                     && own.file_name().is_some_and(|name| changed.iter().any(|c| c.as_os_str() == name))
             });
             if let (true, Some(own)) = (replaced_self, &st.own_exe) {
-                let started = std::process::Command::new(own)
-                    .args(std::env::args_os().skip(1))
-                    .env(UPDATED_ENV, &found.commit)
-                    .spawn();
+                // (without this one's arguments: a link it was started with isn't opened again)
+                let started = std::process::Command::new(own).env(UPDATED_ENV, &found.commit).spawn();
                 if started.is_ok() {
                     let _ = slint::quit_event_loop();
                     return;
@@ -745,6 +765,18 @@ fn updated_text(commit: &str) -> String {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    // an install (the launcher in the game folder, the game beside it) opens join links from now on
+    let installed = |exe: &PathBuf| {
+        exe.parent().is_some_and(|folder| platform::has_game_data(folder) && folder.join(platform::GAME_EXE).is_file())
+    };
+    if let Some(exe) = platform::own_exe().filter(installed) {
+        platform::register_links(&exe);
+    }
+    // started by a link: the game starts and no window opens, unless there is something to say
+    let link = link_argument(std::env::args_os()).map(|link| open_link(&link));
+    if let Some(Ok(())) = link {
+        return Ok(());
+    }
     let ui = LauncherWindow::new()?;
     ui.set_modes(strings(MODE_TITLES.iter().map(|s| s.to_string())));
     let state: Shared = Rc::new(RefCell::new(State::new()));
@@ -754,6 +786,8 @@ fn main() -> Result<(), slint::PlatformError> {
         // no game data beside the launcher or in the current folder: ask where it is
         if st.folder.is_none() {
             ask_for_folder(&ui, &mut st, "Where is MOHAA?", FIND_GAME_TEXT);
+        } else if let Some(Err((title, text))) = &link {
+            show_dialog(&ui, &mut st, Dialog::Message, title, text, "OK", "");
         } else if let Some(commit) = std::env::var_os(UPDATED_ENV) {
             // started by the update that replaced the launcher before it
             show_dialog(&ui, &mut st, Dialog::Message, "Updated", &updated_text(&commit.to_string_lossy()), "OK", "");
@@ -827,15 +861,15 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         start(&ui, &state, true);
     });
-    // the server in the fields, kept in the list without joining it (or its passwords updated)
+    // the server in the fields kept in the list (or its passwords updated): only Bookmark keeps one, and a new one only
+    // while the list has room (LIST_ROWS)
     on!(on_bookmark, |ui, st| {
         let slot = st.slot().clone();
         let address = slot.address.trim();
-        if address.is_empty() {
+        let game = st.game;
+        if address.is_empty() || !st.settings.remember_server(game, address, &slot.password, &slot.rcon) {
             return;
         }
-        let game = st.game;
-        st.settings.remember_server(game, address, &slot.password, &slot.rcon);
         st.save();
         show_servers(&ui, &st);
         show_status(&ui, &st);
@@ -856,34 +890,6 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    let crosshair_edit = |cvar: &'static str, max: i32| {
-        let weak = ui.as_weak();
-        let state = state.clone();
-        move |value: i32| {
-            let Some(ui) = weak.upgrade() else { return };
-            let mut st = state.borrow_mut();
-            st.edits.set(cvar, &value.clamp(1, max).to_string());
-            show_crosshair(&ui, &st);
-        }
-    };
-    ui.on_length_edited(crosshair_edit("cg_crosshair_length", 128));
-    ui.on_gap_edited(crosshair_edit("cg_crosshair_gap", 64));
-    ui.on_thickness_edited(crosshair_edit("cg_crosshair_thickness", 16));
-    on!(on_color_selected, |ui, st, index| {
-        if let Some((_, rgb)) = COLOR_PRESETS.get(index as usize) {
-            st.edits.set("cg_crosshair_color", &color_hex(*rgb));
-            show_crosshair(&ui, &st);
-        } else {
-            let value = format!("#{}", color_hex(st.crosshair_rgb()));
-            show_input(&ui, &mut st, Dialog::CustomColor, "Crosshair color", "Any color as #RRGGBB.", &value, "Use");
-        }
-    });
-    on!(on_reset_crosshair, |ui, st| {
-        for (name, value) in CVAR_DEFAULTS.iter().filter(|(n, _)| n.starts_with("cg_crosshair_")) {
-            st.edits.set(name, value);
-        }
-        show_crosshair(&ui, &st);
-    });
     on!(on_resolution_selected, |ui, st, index| {
         if let Some(entry) = st.resolution_entries.get(index as usize).copied() {
             st.edits.set("r_mode", &entry.mode.to_string());
@@ -909,10 +915,8 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         }
         close_dialog(&ui, &mut st);
-        match dialog {
-            Dialog::CustomColor => show_crosshair(&ui, &st), // the color menu shows the color it had
-            Dialog::Update => st.update = None,              // asked again at the next start
-            _ => {}
+        if dialog == Dialog::Update {
+            st.update = None; // asked again at the next start
         }
     });
     on!(on_dialog_accepted, shared |ui, state| {
@@ -977,14 +981,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if st.running || st.updating.is_some() {
                 return;
             }
-            if st.find_game() {
-                // another game folder (the data appeared or went away): its own settings
-                st.load_settings();
-                show_all(&ui, &mut st);
-                if st.folder.is_some() && st.dialog == Dialog::ChooseFolder {
-                    close_dialog(&ui, &mut st); // the question it asked is answered
-                }
-            } else if st.config_changed() {
+            if !refresh_folder(&ui, &mut st) && st.config_changed() {
                 st.reload_config();
                 show_cvars(&ui, &mut st);
             }

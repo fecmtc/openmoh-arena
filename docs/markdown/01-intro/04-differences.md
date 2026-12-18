@@ -419,7 +419,11 @@ Enable this feature with `set sv_netoptimize 2`.
 
 OpenMoH Arena is based on OpenMoHAA and keeps everything above. These are its
 own differences. The `-reloaded` builds have them all except the modern UI,
-which they leave out.
+which they leave out. From v0.5.0-reloaded on they run MoH Reloaded 1.0.0's
+UI, with its own crosshair, sniper scopes and hitmarker. There `ui_legacy 1`
+(MoH Arena Guard's "Use the legacy UI" box) brings back the stock in-game HUD
+and the stock team, weapon and score screens, and F7 has no crosshair or
+scope pages.
 
 ### Client-side
 

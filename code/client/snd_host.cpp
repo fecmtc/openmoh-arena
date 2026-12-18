@@ -27,7 +27,6 @@ source tree, or write to the Free Software Foundation, Inc.,
 // the active host (see snd_host.h).
 
 #include "snd_local.h"
-#include "client.h"
 
 // Never NULL: the stock entry points tolerate an uninitialized OpenAL host.
 const sndHost_t *s_sndHost = &s_sndHostOpenAL;
@@ -94,21 +93,6 @@ void S_TriggeredMusic_PlayIntroMusic()
 void S_TriggeredMusic_Stop()
 {
     s_sndHost->TriggeredMusicStop();
-}
-
-void S_SetupMovieAudio(const char *pszMovieName)
-{
-    s_sndHost->SetupMovieAudio(pszMovieName);
-}
-
-void S_StopMovieAudio()
-{
-    s_sndHost->StopMovieAudio();
-}
-
-int S_CurrentMoviePosition()
-{
-    return s_sndHost->CurrentMoviePosition();
 }
 
 void S_LoadData(soundsystemsavegame_t *pSave)

@@ -45,6 +45,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "tr_local.h"
 
 #include <SDL3/SDL.h>
+#include <setjmp.h>
 
 cvar_t	*r_smp;
 
@@ -57,7 +58,9 @@ static struct {
 	const void		*pending;		// the list handed over, not taken yet
 	qboolean		busy;			// a list taken, not finished
 	qboolean		quit;
-	int				backEndMsec;	// of the last list finished
+	jmp_buf			abortList;
+	int				error;
+	const char		*operation;
 	int				backEndUs;		// the thread's work on the last list, its waits left out
 
 	// the front end's wait before the next frame's input (R_IssueFrameThreaded)
@@ -73,8 +76,25 @@ qboolean R_OnRenderThread( void ) {
 	return smp.thread && SDL_GetCurrentThreadID() == smp.threadId;
 }
 
+// Fatal Vulkan checks cannot enter client shutdown from the render
+// thread: shutdown would try to join this very thread. Leave the list,
+// publish the failure through the usual idle handshake and exit.
+void R_AbortRenderThread( int error, const char *operation ) {
+	smp.error = error;
+	smp.operation = operation;	// VK_CHECK string literal
+	longjmp( smp.abortList, 1 );
+}
+
 static int SDLCALL R_RenderThreadMain( void *data ) {
 	(void)data;
+
+	if ( setjmp( smp.abortList ) ) {
+		SDL_LockMutex( smp.lock );
+		smp.busy = qfalse;
+		SDL_BroadcastCondition( smp.done );
+		SDL_UnlockMutex( smp.lock );
+		return 0;
+	}
 
 	SDL_LockMutex( smp.lock );
 	for ( ;; ) {
@@ -101,7 +121,6 @@ static int SDLCALL R_RenderThreadMain( void *data ) {
 
 		SDL_LockMutex( smp.lock );
 		smp.busy = qfalse;
-		smp.backEndMsec = backEnd.pc.msec;
 		smp.backEndUs = start > waits ? (int)( start - waits ) : 0;
 		SDL_BroadcastCondition( smp.done );
 	}
@@ -126,6 +145,12 @@ void R_SyncRenderThread( void ) {
 		SDL_WaitCondition( smp.done, smp.lock );
 	}
 	SDL_UnlockMutex( smp.lock );
+	if ( smp.error ) {
+		int error = smp.error;
+
+		smp.error = 0;
+		vk_fatal_error( error, smp.operation );
+	}
 }
 
 /*
@@ -182,12 +207,14 @@ void R_IssueFrameThreaded( const void *cmds ) {
 	uint64_t now = R_SmpMicroseconds();
 	int front = smp.frameStartUs && now > smp.frameStartUs ? (int)( now - smp.frameStartUs ) : 0;
 	int gpu;
-	qboolean wait;
+	qboolean wait, waitsForDisplay;
 
 	R_SyncRenderThread();
 	// the thread is idle: its times and the fence are read now
+	R_PerformanceCounters();
 	gpu = vk_last_gpu_frame_us();
 	vk_prepare_input_wait();
+	waitsForDisplay = vk_present_waits();
 	if ( front > 0 ) {
 		smp.frontUs += ( front - smp.frontUs ) * 0.1f;
 	}
@@ -201,7 +228,7 @@ void R_IssueFrameThreaded( const void *cmds ) {
 	SDL_SignalCondition( smp.wake );
 	SDL_UnlockMutex( smp.lock );
 
-	if ( vk_present_waits() ) {
+	if ( waitsForDisplay ) {
 		R_SyncRenderThread();
 	} else {
 		wait = smp.gpuUs > ( smp.frontUs + smp.backUs ) * 1.15f + 20.0f;
@@ -210,10 +237,6 @@ void R_IssueFrameThreaded( const void *cmds ) {
 		}
 	}
 	smp.frameStartUs = R_SmpMicroseconds();
-}
-
-int R_RenderThreadBackEndMsec( void ) {
-	return smp.backEndMsec;
 }
 
 /*
@@ -266,6 +289,11 @@ void R_StopRenderThread( void ) {
 		SDL_UnlockMutex( smp.lock );
 		SDL_WaitThread( smp.thread, NULL );
 		smp.thread = NULL;
+		// After a main-thread failure shutdown skips the usual sync.
+		// Consume any final error before clearing the joined thread.
+		if ( smp.error && vk_failed() ) {
+			vk_fatal_error( smp.error, smp.operation );
+		}
 	}
 	if ( smp.lock ) {
 		SDL_DestroyMutex( smp.lock );

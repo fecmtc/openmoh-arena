@@ -521,7 +521,7 @@ static void SV_Ban_f( void ) {
 
 	// otherwise send their ip to the authorize server
 	if ( svs.authorizeAddress.type != NA_BAD ) {
-		SV_NET_OutOfBandPrint( &svs.netprofile, svs.authorizeAddress,
+		NET_OutOfBandPrint(NS_SERVER, svs.authorizeAddress,
 			"banUser %i.%i.%i.%i", cl->netchan.remoteAddress.ip[0], cl->netchan.remoteAddress.ip[1], 
 								   cl->netchan.remoteAddress.ip[2], cl->netchan.remoteAddress.ip[3] );
 		Com_Printf("%s was banned from coming back\n", cl->name);
@@ -575,7 +575,7 @@ static void SV_BanNum_f( void ) {
 
 	// otherwise send their ip to the authorize server
 	if ( svs.authorizeAddress.type != NA_BAD ) {
-		SV_NET_OutOfBandPrint( &svs.netprofile, svs.authorizeAddress,
+		NET_OutOfBandPrint(NS_SERVER, svs.authorizeAddress,
 			"banUser %i.%i.%i.%i", cl->netchan.remoteAddress.ip[0], cl->netchan.remoteAddress.ip[1], 
 								   cl->netchan.remoteAddress.ip[2], cl->netchan.remoteAddress.ip[3] );
 		Com_Printf("%s was banned from coming back\n", cl->name);
@@ -973,14 +973,14 @@ static void SV_AddBanToList(qboolean isexception)
 
 		if ( NET_CompareBaseAdrMask(kickcl->netchan.remoteAddress, ip, mask) ) {
 			if ( reason ) {
-				SV_NET_OutOfBandPrint(&svs.netprofile, kickcl->netchan.remoteAddress,
+				NET_OutOfBandPrint(NS_SERVER, kickcl->netchan.remoteAddress,
 					"droperror\nYou have been banned from this server for:\n%s", reason);
 				
 				SV_SendServerCommand(NULL, "print \"" HUD_MESSAGE_WHITE "%s was banned for %s\n\"", kickcl->name, reason);
 				
 				SV_DropClient(kickcl, va("was banned for %s", reason));
 			} else {
-				SV_NET_OutOfBandPrint(&svs.netprofile, kickcl->netchan.remoteAddress,
+				NET_OutOfBandPrint(NS_SERVER, kickcl->netchan.remoteAddress,
 					"droperror\nYou have been banned from this server");
 
 				SV_SendServerCommand(NULL, "print \"" HUD_MESSAGE_WHITE "%s was banned\n\"", kickcl->name);
@@ -1394,7 +1394,7 @@ static void SV_ConSay_f(void) {
 		p[strlen(p)-1] = 0;
 	}
 
-	strcat(text, p);
+	Q_strcat(text, sizeof(text), p);
 
 	Com_Printf("%s\n", text);
 	SV_SendServerCommand(NULL, "print \"" HUD_MESSAGE_CHAT_WHITE "%s\n\"", text);
@@ -1434,7 +1434,7 @@ static void SV_ConTell_f(void) {
 		p[strlen(p)-1] = 0;
 	}
 
-	strcat(text, p);
+	Q_strcat(text, sizeof(text), p);
 
 	Com_Printf("%s\n", text);
 	SV_SendServerCommand(cl, "print \"" HUD_MESSAGE_CHAT_WHITE "%s\n\"", text);
@@ -1500,7 +1500,7 @@ static void SV_ConSayto_f(void) {
 		p[strlen(p)-1] = 0;
 	}
 
-	strcat(text, p);
+	Q_strcat(text, sizeof(text), p);
 
 	Com_Printf("%s\n", text);
 	SV_SendServerCommand(saytocl, "print \"" HUD_MESSAGE_CHAT_WHITE "%s\n\"", text);
@@ -1594,9 +1594,10 @@ static void SV_KillServer_f( void ) {
 SV_CompleteMapName
 ==================
 */
-static void SV_CompleteMapName( char *args, int argNum ) {
+static void SV_CompleteMapName( const char *args, int argNum ) {
 	if( argNum == 2 ) {
-		Field_CompleteFilename( "maps", "bsp", qtrue, qfalse );
+		// Changed: the maps in maps/'s folders too (dm/, obj/)
+		Field_CompleteFilename( "maps", "bsp", qtrue, qfalse, qtrue );
 	}
 }
 
@@ -1681,120 +1682,6 @@ SV_LoadLastGame_f
 void SV_LoadLastGame_f( void )
 {
 	Cbuf_AddText( va( "loadgame %s\n", Cvar_Get( "g_lastsave", "", 0 )->string ) );
-}
-
-/*
-=================
-SV_NetProfileDump_PrintProf
-=================
-*/
-void SV_NetProfileDump_PrintProf(fileHandle_t file, netprofclient_t* netprofile)
-{
-    size_t totalPackets;
-    char buffer[2048];
-
-	totalPackets = netprofile->downstream.totalPackets + netprofile->upstream.totalPackets;
-
-    Com_sprintf(
-        buffer,
-        sizeof(buffer),
-        "%4i %4i %4i | %3i %3i %3i | %3i %3i %3i | %3i %3i %3i | %7i %7i %7i\n",
-        netprofile->upstream.packetsPerSec,
-        netprofile->downstream.packetsPerSec,
-        netprofile->downstream.packetsPerSec + netprofile->upstream.packetsPerSec,
-        netprofile->upstream.percentFragmented,
-        netprofile->downstream.percentFragmented,
-        (unsigned int)((float)(netprofile->downstream.numFragmented + netprofile->upstream.numFragmented) / totalPackets),
-        netprofile->upstream.percentDropped,
-        netprofile->downstream.percentDropped,
-        (unsigned int)((float)(netprofile->downstream.numDropped + netprofile->upstream.numDropped) / totalPackets),
-        netprofile->upstream.percentDropped,
-        netprofile->downstream.percentDropped,
-        (unsigned int)((float)(netprofile->downstream.totalBytesConnectionLess + netprofile->upstream.totalBytesConnectionLess) / (float)(netprofile->downstream.totalSize + netprofile->upstream.totalSize)),
-        netprofile->upstream.bytesPerSec,
-        netprofile->downstream.bytesPerSec,
-        netprofile->downstream.bytesPerSec + netprofile->upstream.bytesPerSec
-	);
-
-    FS_Write(buffer, strlen(buffer), file);
-}
-
-/*
-=================
-SV_NetProfileDump_f
-=================
-*/
-void SV_NetProfileDump_f(void)
-{
-	static fileHandle_t hFile = 0;
-	client_t *client;
-	int i;
-	char buffer[2048];
-	netprofclient_t netproftotal;
-
-	if (!hFile) {
-		hFile = FS_FOpenTextFileWrite_HomeData("netprofile.log");
-        FS_ForceFlush(hFile);
-        
-		Com_sprintf(buffer, sizeof(buffer), "NetProfile.log\n\n");
-        FS_Write(buffer, strlen(buffer), hFile);
-		
-		Com_sprintf(buffer, sizeof(buffer), "Log Format:\n");
-        FS_Write(buffer, strlen(buffer), hFile);
-		
-		Com_sprintf(
-            buffer,
-			sizeof(buffer),
-            "Source: Packets per Second In/Out/Total | %%Fragments In/Out/Total | %%Dropped In/Out/Total | %%OOB Data In/Out/Total"
-            " | Data per Second In/Out/Total\n"
-            "\n");
-        FS_Write(buffer, strlen(buffer), hFile);
-	}
-
-	if (!sv_netprofile->integer) {
-		return;
-	}
-
-#ifndef DEDICATED
-    if (!com_cl_running->integer || com_sv_running->integer) {
-#else
-    if (com_sv_running->integer) {
-#endif
-		Com_sprintf(buffer, sizeof(buffer), "------------------\nServer Net Profile\n");
-		FS_Write(buffer, strlen(buffer), hFile);
-		SV_NET_CalcTotalNetProfile(&netproftotal, 1);
-
-		Com_sprintf(buffer, sizeof(buffer), "Total:        ");
-		FS_Write(buffer, strlen(buffer), hFile);
-		SV_NetProfileDump_PrintProf(hFile, &netproftotal);
-
-		Com_sprintf(buffer, sizeof(buffer), "Clientless:   ");
-		FS_Write(buffer, strlen(buffer), hFile);
-		SV_NetProfileDump_PrintProf(hFile, &svs.netprofile);
-
-		for (i = 0; i < svs.iNumClients; i++) {
-            client = &svs.clients[i];
-            if (client->state != CS_ACTIVE || !client->gentity) {
-                continue;
-            }
-
-			if (client->netchan.remoteAddress.type == NA_LOOPBACK) {
-				Com_sprintf(buffer, sizeof(buffer), "#%2i-Loopback: ", i);
-			} else {
-				Com_sprintf(buffer, sizeof(buffer), "Client #%2i:   ", i);
-			}
-
-			FS_Write(buffer, strlen(buffer), hFile);
-			SV_NetProfileDump_PrintProf(hFile, &client->netprofile);
-		}
-	}
-#ifndef DEDICATED
-	else if (com_cl_running->integer && cl_netprofile->integer) {
-        Com_sprintf(buffer, sizeof(buffer), "------------------\nClient Net Profile\n");
-        FS_Write(buffer, strlen(buffer), hFile);
-        SV_NetProfileDump_PrintProf(hFile, &cls.netprofile);
-	}
-#endif
 }
 
 /*
@@ -1934,6 +1821,12 @@ void SV_AddOperatorCommands(void) {
 	Cmd_AddCommand("map", SV_Map_f);
 	Cmd_AddCommand("devmap", SV_Map_f);
 	Cmd_AddCommand("gamemap", SV_GameMap_f);
+	// Added: Tab completes their map names
+	Cmd_SetCommandCompletionFunc("spmap", SV_CompleteMapName);
+	Cmd_SetCommandCompletionFunc("spdevmap", SV_CompleteMapName);
+	Cmd_SetCommandCompletionFunc("map", SV_CompleteMapName);
+	Cmd_SetCommandCompletionFunc("devmap", SV_CompleteMapName);
+	Cmd_SetCommandCompletionFunc("gamemap", SV_CompleteMapName);
 
 	Cmd_AddCommand("killserver", SV_KillServer_f);
 #ifndef DEDICATED
@@ -1963,7 +1856,6 @@ void SV_AddOperatorCommands(void) {
 	Cmd_AddCommand("difficultyHard", SV_HardMode_f);
 
 	// Added in 2.0
-    Cmd_AddCommand("netprofiledump", SV_NetProfileDump_f);
 	// Added in 2.30
     Cmd_AddCommand("reloadmap", SV_ReloadMap_f);
 
@@ -2666,7 +2558,6 @@ void SV_CheckSaveGame(void)
 	if (cl.serverTime >= svs.time) {
 		bSavegame = qfalse;
 		SV_SaveGame(savegame_name[0] ? savegame_name : NULL, qfalse);
-		UI_SetupFiles();
 	}
 #endif
 }

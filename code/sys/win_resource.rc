@@ -60,10 +60,10 @@ END
 #    elif TARGET_GAME == 2
        IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/openmohaab.ico"
 #    else
-       IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/openmohaa.ico"
+       IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/mohreloaded.ico"
 #    endif
 #  else
-       IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/openmohaa.ico"
+       IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/mohreloaded.ico"
 #  endif
 #else
 #  ifdef TARGET_GAME
@@ -72,10 +72,10 @@ END
 #    elif TARGET_GAME == 2
        IDI_ICON1               ICON    DISCARDABLE     "misc/windows/openmohaab.ico"
 #    else
-       IDI_ICON1               ICON    DISCARDABLE     "misc/windows/openmohaa.ico"
+       IDI_ICON1               ICON    DISCARDABLE     "misc/windows/mohreloaded.ico"
 #    endif
 #  else
-       IDI_ICON1               ICON    DISCARDABLE     "misc/windows/openmohaa.ico"
+       IDI_ICON1               ICON    DISCARDABLE     "misc/windows/mohreloaded.ico"
 #  endif
 #endif
 

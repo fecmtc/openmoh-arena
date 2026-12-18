@@ -23,6 +23,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110EV_DEFAULT301  U
 #include "cl_ui.h"
 #include "../qcommon/localization.h"
 
+// Added in MoH Arena: the stock HUD's stat labels and bars (playerstat, itemstat, statbar...), which
+// upstream removed with the stock HUD; the stock HUD is back with ui_legacy 1
 Event EV_Layout_PlayerStat
 (
     "playerstat",
@@ -63,14 +65,6 @@ Event EV_Layout_ItemIndex
     "i",
     "itemstatValue",
     "set itemstat for layout\n"
-);
-Event EV_Layout_InventoryRenderModelIndex
-(
-    "invmodelhand",
-    EV_DEFAULT,
-    "i",
-    "handindex",
-    "set the specified hand index to render a 3d model from\n"
 );
 Event EV_Layout_Statbar
 (
@@ -145,14 +139,7 @@ Event EV_Layout_Statbar_RotatorSize
     "width",
     "Sets the width of the needle for a needle statbar"
 );
-Event EV_Layout_DrawModelName
-(
-    "invmodelname",
-    EV_DEFAULT,
-    "s",
-    "name",
-    "set the name of the 3d model to render\n"
-);
+
 Event EV_Layout_RenderModel
 (
     "rendermodel",
@@ -201,40 +188,48 @@ Event EV_Layout_RenderModelAnim
     "anim",
     "Render model anim"
 );
-Event EV_ClearInvItemReference
+// Added
+Event EV_Layout_RenderModelAspect
 (
-    "clearinvitemref",
+    "modelaspect",
     EV_DEFAULT,
-    NULL,
-    NULL,
-    "used internally when the inventory is reset\n"
+    "b",
+    "bool",
+    "Render the model in a view as wide as the label (else the view's field is square: a frame that isn't stretches it)"
 );
-
+// Added
+Event EV_Layout_RenderModelStudio
+(
+    "modelstudio",
+    EV_DEFAULT,
+    "b",
+    "bool",
+    "Light the model with a studio's light of its own (else with the map's where the player is)"
+);
 CLASS_DECLARATION(UILabel, UIFakkLabel, NULL) {
-    {&EV_Layout_PlayerStat,                &UIFakkLabel::LayoutPlayerStat             },
-    {&EV_Layout_PlayerStatAlpha,           &UIFakkLabel::LayoutPlayerStatAlpha        },
-    {&EV_Layout_PlayerStatConfigstring,    &UIFakkLabel::LayoutPlayerStatConfigstring },
-    {&EV_Layout_MaxPlayerStat,             &UIFakkLabel::LayoutMaxPlayerStat          },
-    {&EV_Layout_ItemIndex,                 &UIFakkLabel::LayoutItemIndex              },
-    {&EV_Layout_InventoryRenderModelIndex, &UIFakkLabel::InventoryRenderModelIndex    },
-    {&EV_Layout_Statbar,                   &UIFakkLabel::LayoutStatbar                },
-    {&EV_Layout_StatbarTileShader,         &UIFakkLabel::LayoutStatbarTileShader      },
-    {&EV_Layout_StatbarShader,             &UIFakkLabel::LayoutStatbarShader          },
-    {&EV_Layout_StatbarTileShader_Flash,   &UIFakkLabel::LayoutStatbarTileShader_Flash},
-    {&EV_Layout_StatbarShader_Marker,      &UIFakkLabel::LayoutStatbarShader_Marker   },
-    {&EV_Layout_StatbarShader_Flash,       &UIFakkLabel::LayoutStatbarShader_Flash    },
-    {&EV_Layout_Statbar_EndAngles,         &UIFakkLabel::LayoutStatbarEndAngles       },
-    {&EV_Layout_Statbar_NeedleWidth,       &UIFakkLabel::LayoutStatbarNeedleWidth     },
-    {&EV_Layout_Statbar_RotatorSize,       &UIFakkLabel::LayoutStatbarRotatorSize     },
-    {&EV_Layout_DrawModelName,             &UIFakkLabel::LayoutModelName              },
-    {&EV_Layout_RenderModel,               &UIFakkLabel::LayoutRenderModel            },
-    {&EV_Layout_RenderModelOffset,         &UIFakkLabel::LayoutRenderModelOffset      },
-    {&EV_Layout_RenderModelRotateOffset,   &UIFakkLabel::LayoutRenderModelRotateOffset},
-    {&EV_Layout_RenderModelAngles,         &UIFakkLabel::LayoutRenderModelAngles      },
-    {&EV_Layout_RenderModelScale,          &UIFakkLabel::LayoutRenderModelScale       },
-    {&EV_Layout_RenderModelAnim,           &UIFakkLabel::LayoutRenderModelAnim        },
-    {&EV_ClearInvItemReference,            &UIFakkLabel::ClearInvItemReference        },
-    {NULL,                                 NULL                                       }
+    {&EV_Layout_PlayerStat,              &UIFakkLabel::LayoutPlayerStat             },
+    {&EV_Layout_PlayerStatAlpha,         &UIFakkLabel::LayoutPlayerStatAlpha        },
+    {&EV_Layout_PlayerStatConfigstring,  &UIFakkLabel::LayoutPlayerStatConfigstring },
+    {&EV_Layout_MaxPlayerStat,           &UIFakkLabel::LayoutMaxPlayerStat          },
+    {&EV_Layout_ItemIndex,               &UIFakkLabel::LayoutItemIndex              },
+    {&EV_Layout_Statbar,                 &UIFakkLabel::LayoutStatbar                },
+    {&EV_Layout_StatbarTileShader,       &UIFakkLabel::LayoutStatbarTileShader      },
+    {&EV_Layout_StatbarShader,           &UIFakkLabel::LayoutStatbarShader          },
+    {&EV_Layout_StatbarTileShader_Flash, &UIFakkLabel::LayoutStatbarTileShader_Flash},
+    {&EV_Layout_StatbarShader_Marker,    &UIFakkLabel::LayoutStatbarShader_Marker   },
+    {&EV_Layout_StatbarShader_Flash,     &UIFakkLabel::LayoutStatbarShader_Flash    },
+    {&EV_Layout_Statbar_EndAngles,       &UIFakkLabel::LayoutStatbarEndAngles       },
+    {&EV_Layout_Statbar_NeedleWidth,     &UIFakkLabel::LayoutStatbarNeedleWidth     },
+    {&EV_Layout_Statbar_RotatorSize,     &UIFakkLabel::LayoutStatbarRotatorSize     },
+    {&EV_Layout_RenderModel,             &UIFakkLabel::LayoutRenderModel            },
+    {&EV_Layout_RenderModelOffset,       &UIFakkLabel::LayoutRenderModelOffset      },
+    {&EV_Layout_RenderModelRotateOffset, &UIFakkLabel::LayoutRenderModelRotateOffset},
+    {&EV_Layout_RenderModelAngles,       &UIFakkLabel::LayoutRenderModelAngles      },
+    {&EV_Layout_RenderModelScale,        &UIFakkLabel::LayoutRenderModelScale       },
+    {&EV_Layout_RenderModelAnim,         &UIFakkLabel::LayoutRenderModelAnim        },
+    {&EV_Layout_RenderModelAspect,       &UIFakkLabel::LayoutRenderModelAspect      },
+    {&EV_Layout_RenderModelStudio,       &UIFakkLabel::LayoutRenderModelStudio      },
+    {NULL,                               NULL                                       }
 };
 
 UIFakkLabel::UIFakkLabel()
@@ -245,13 +240,16 @@ UIFakkLabel::UIFakkLabel()
     m_stat_configstring           = -1;
     m_maxstat                     = -1;
     m_itemindex                   = -1;
-    m_inventoryrendermodelindex   = -1;
-    m_rendermodel                 = false;
     m_statbar_or                  = L_STATBAR_NONE;
     m_statbar_material            = NULL;
     m_statbar_material_flash      = NULL;
     m_statbar_material_marker     = NULL;
-    m_lastitemindex               = -1;
+    m_lastfrac                    = 0;
+    m_flashtime                   = 0;
+    m_statbar_tile                = false;
+    m_rendermodel = false;
+    m_modelaspect = false;
+    m_modelstudio = false;
 }
 
 void UIFakkLabel::LayoutPlayerStat(Event *ev)
@@ -277,22 +275,6 @@ void UIFakkLabel::LayoutMaxPlayerStat(Event *ev)
 void UIFakkLabel::LayoutItemIndex(Event *ev)
 {
     m_itemindex = ev->GetInteger(1);
-}
-
-void UIFakkLabel::InventoryRenderModelIndex(Event *ev)
-{
-    m_inventoryrendermodelindex = ev->GetInteger(1);
-}
-
-void UIFakkLabel::LayoutModelName(Event *ev)
-{
-    m_sDrawModelName = ev->GetString(1);
-}
-
-void UIFakkLabel::ClearInvItemReference(Event *ev)
-{
-    m_lastitem      = NULL;
-    m_lastitemindex = -1;
 }
 
 void UIFakkLabel::LayoutStatbar(Event *ev)
@@ -363,7 +345,7 @@ void UIFakkLabel::LayoutStatbarShader(Event *ev)
 void UIFakkLabel::LayoutStatbarTileShader(Event *ev)
 {
     m_statbar_material = uWinMan.RegisterShader(ev->GetString(1));
-    AddFlag(WF_TILESHADER);
+    m_statbar_tile = true; // WF_TILESHADER, upstream removed with the widget's own tiling
 }
 
 void UIFakkLabel::LayoutStatbarShader_Flash(Event *ev)
@@ -401,8 +383,9 @@ void UIFakkLabel::LayoutStatbarRotatorSize(Event *ev)
 void UIFakkLabel::LayoutStatbarTileShader_Flash(Event *ev)
 {
     m_statbar_material_flash = uWinMan.RegisterShader(ev->GetString(1));
-    AddFlag(WF_TILESHADER);
+    m_statbar_tile = true; // WF_TILESHADER, upstream removed with the widget's own tiling
 }
+
 
 void UIFakkLabel::LayoutRenderModel(Event *ev)
 {
@@ -435,6 +418,16 @@ void UIFakkLabel::LayoutRenderModelScale(Event *ev)
 void UIFakkLabel::LayoutRenderModelAnim(Event *ev)
 {
     m_anim = ev->GetString(1);
+}
+
+void UIFakkLabel::LayoutRenderModelAspect(Event *ev)
+{
+    m_modelaspect = ev->GetBoolean(1);
+}
+
+void UIFakkLabel::LayoutRenderModelStudio(Event *ev)
+{
+    m_modelstudio = ev->GetBoolean(1);
 }
 
 void UIFakkLabel::DrawStatbar(float frac)
@@ -483,7 +476,7 @@ void UIFakkLabel::DrawStatbar(float frac)
     col[3] = alpha;
 
     if (m_statbar_material) {
-        if (m_flags & WF_TILESHADER) {
+        if (m_statbar_tile) {
             switch (m_statbar_or) {
             case L_STATBAR_HORIZONTAL:
                 {
@@ -783,11 +776,7 @@ void UIFakkLabel::DrawStatCircle(float frac)
     vTexCoords[0][0] = 0.5f;
     vTexCoords[0][1] = 0.5f;
 
-    if (ui_health_start->value && ui_health_end->value) {
-        m_angles[0] = ui_health_start->value;
-        m_angles[1] = ui_health_end->value;
-    }
-
+    // the ui_health_start and ui_health_end overrides went upstream (their cvars too, never set): the URC's angles
     fCurrAng = m_angles[0];
     fEndAng  = frac * (m_angles[1] - fCurrAng) + fCurrAng;
     if (m_angles[1] > fCurrAng) {
@@ -1389,7 +1378,9 @@ void UIFakkLabel::StatCircleTexCoord(float fAng, vec3_t vTexCoord)
     }
 }
 
-void UIFakkLabel::Draw(void)
+
+// Added in MoH Arena: a stock HUD label (a player stat, an item's name or a stat bar)
+void UIFakkLabel::DrawHudStat(void)
 {
     if (m_stat_alpha != -1) {
         float frac;
@@ -1400,35 +1391,13 @@ void UIFakkLabel::Draw(void)
         m_alpha = frac;
     }
 
-    if (m_stat == -1 && m_itemindex == -1 && m_inventoryrendermodelindex == -1 && m_stat_configstring == -1
-        && !m_rendermodel && m_statbar_or == L_STATBAR_NONE) {
-        if (!m_sDrawModelName.length()) {
-            UILabel::Draw();
-            return;
-        }
+    if (m_stat == -1 && m_itemindex == -1 && m_stat_configstring == -1 && m_statbar_or == L_STATBAR_NONE) {
+        UILabel::Draw();
+        return;
     }
 
     if (m_stat_configstring != -1) {
-        m_font->setColor(m_foreground_color);
-
-        if (m_bOutlinedText) {
-            m_font->PrintOutlinedJustified(
-                getClientFrame(),
-                m_iFontAlignmentHorizontal,
-                m_iFontAlignmentVertical,
-                Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(cl.snap.ps.stats[m_stat_configstring]))),
-                UBlack,
-                getVirtualScale()
-            );
-        } else {
-            m_font->PrintJustified(
-                getClientFrame(),
-                m_iFontAlignmentHorizontal,
-                m_iFontAlignmentVertical,
-                Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(cl.snap.ps.stats[m_stat_configstring]))),
-                getVirtualScale()
-            );
-        }
+        DrawHudText(Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(cl.snap.ps.stats[m_stat_configstring]))));
         return;
     }
 
@@ -1436,26 +1405,7 @@ void UIFakkLabel::Draw(void)
         int delta = cl.snap.ps.stats[m_stat];
 
         if (m_statbar_or == L_STATBAR_NONE) {
-            m_font->setColor(m_foreground_color);
-
-            if (m_bOutlinedText) {
-                m_font->PrintOutlinedJustified(
-                    getClientFrame(),
-                    m_iFontAlignmentHorizontal,
-                    m_iFontAlignmentVertical,
-                    va("%d", delta),
-                    UBlack,
-                    getVirtualScale()
-                );
-            } else {
-                m_font->PrintJustified(
-                    getClientFrame(),
-                    m_iFontAlignmentHorizontal,
-                    m_iFontAlignmentVertical,
-                    va("%d", delta),
-                    getVirtualScale()
-                );
-            }
+            DrawHudText(va("%d", delta));
             return;
         }
 
@@ -1507,18 +1457,6 @@ void UIFakkLabel::Draw(void)
         return;
     }
 
-    float     scale;
-    qhandle_t handle;
-    vec3_t    origin;
-    vec3_t    mins;
-    vec3_t    maxs;
-    vec3_t    angles;
-    vec3_t    offset;
-    vec3_t    rotateoffset;
-    vec4_t    color;
-    str       sAnimName;
-    float     height;
-
     if (m_itemindex != -1) {
         if (m_itemindex < 0) {
             return;
@@ -1530,141 +1468,85 @@ void UIFakkLabel::Draw(void)
             return;
         }
 
-        m_font->setColor(m_foreground_color);
-
-        if (m_bOutlinedText) {
-            m_font->PrintOutlinedJustified(
-                getClientFrame(),
-                m_iFontAlignmentHorizontal,
-                m_iFontAlignmentVertical,
-                Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[m_itemindex]))),
-                UBlack,
-                getVirtualScale()
-            );
-        } else {
-            m_font->PrintJustified(
-                getClientFrame(),
-                m_iFontAlignmentHorizontal,
-                m_iFontAlignmentVertical,
-                Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[m_itemindex]))),
-                getVirtualScale()
-            );
-        }
-
+        DrawHudText(Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[m_itemindex]))));
         return;
     }
 
-    if (m_inventoryrendermodelindex == -1 && !m_sDrawModelName.length() && !m_rendermodel) {
-        float frac = 0.0;
+    // a stat bar of the label's cvar
+    float frac = 0.0;
 
-        if (m_statbar_or == L_STATBAR_NONE) {
-            return;
-        }
+    if (m_cvarname.length()) {
+        frac = Cvar_VariableValue(m_cvarname) / (m_statbar_max - m_statbar_min);
+    }
 
-        if (m_cvarname.length()) {
-            frac = Cvar_VariableValue(m_cvarname) / (m_statbar_max - m_statbar_min);
-        }
+    if (frac > 1.0) {
+        frac = 1.0;
+    }
+    if (frac < 0.0) {
+        frac = 0.0;
+    }
 
-        if (frac > 1.0) {
-            frac = 1.0;
-        }
-        if (frac < 0.0) {
-            frac = 0.0;
-        }
+    DrawStatbar(frac);
+}
 
-        DrawStatbar(frac);
+// Added in MoH Arena: a stock HUD label's text, outlined when the label asks (outlinedtext)
+void UIFakkLabel::DrawHudText(const char *text)
+{
+    m_font->setColor(m_foreground_color);
+
+    if (m_bOutlinedText) {
+        m_font->PrintOutlinedJustified(
+            getClientFrame(), m_iFontAlignmentHorizontal, m_iFontAlignmentVertical, text, UBlack, getVirtualScale()
+        );
+    } else {
+        m_font->PrintJustified(
+            getClientFrame(), m_iFontAlignmentHorizontal, m_iFontAlignmentVertical, text, getVirtualScale()
+        );
+    }
+}
+
+void UIFakkLabel::Draw(void)
+{
+    qhandle_t handle;
+    vec3_t    origin;
+    vec4_t    color;
+    str       sAnimName;
+
+    if (!m_rendermodel) {
+        DrawHudStat();
         return;
     }
 
     VectorSet4(color, 255, 255, 255, 255);
 
-    if (m_rendermodel) {
-        if (!m_cvarname.length()) {
-            return;
-        }
+    if (!m_cvarname.length()) {
+        return;
+    }
 
-        handle = re.RegisterModel(Cvar_VariableString(m_cvarname));
-        if (!handle) {
-            return;
-        }
+    handle = re.RegisterModel(Cvar_VariableString(m_cvarname));
+    if (!handle) {
+        return;
+    }
 
-        VectorCopy(m_angles, angles);
-        VectorCopy(m_rotateoffset, rotateoffset);
-        VectorCopy(m_offset, offset);
-        scale     = m_scale;
-        sAnimName = m_anim;
+    sAnimName = m_anim;
 
-        // Added in 2.11
-        //  Tunak easter egg
-        if (Cvar_Get("tunak", "0", 0)->integer) {
-            // Added in 2.15
-            //  These animations start with 'zz' prefix
-            if (strstr(m_anim, "american")) {
-                sAnimName = "zzamericanspecialidle";
-            } else {
-                // Added in 2.15
-                sAnimName = "zzgermanspecialidle";
-            }
-        }
-    } else {
-        if (m_sDrawModelName.length()) {
-            if (!m_lastitem) {
-                m_lastitem = CL_GetInvItemByName(&client_inv, m_sDrawModelName);
-            }
+    // Added in 2.11
+    //  Tunak easter egg
+    if (Cvar_Get("tunak", "0", 0)->integer) {
+        // Added in 2.15
+        //  These animations start with 'zz' prefix
+        if (strstr(m_anim, "american")) {
+            sAnimName = "zzamericanspecialidle";
         } else {
-            if (m_inventoryrendermodelindex >= 0
-                && m_lastitemindex != cl.snap.ps.activeItems[m_inventoryrendermodelindex]) {
-                m_lastitem = CL_GetInvItemByName(
-                    &client_inv, CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[m_inventoryrendermodelindex])
-                );
-                m_lastitemindex = cl.snap.ps.activeItems[m_inventoryrendermodelindex];
-            }
-        }
-
-        if (!m_lastitem) {
-            return;
-        }
-
-        VectorCopy(m_lastitem->hudprops.rotateoffset, rotateoffset);
-        VectorCopy(m_lastitem->hudprops.offset, offset);
-        scale  = m_lastitem->hudprops.scale;
-        handle = re.RegisterModel(m_lastitem->hudprops.model);
-        VectorCopy(m_lastitem->hudprops.angledeltas, angles);
-
-        if (m_lastitem->hudprops.move == INV_MOVE_BOB) {
-            float frac = uid.time / 600.0;
-            angles[0] += sin(frac) * m_lastitem->hudprops.angledeltas[0];
-            angles[1] += sin(frac) * m_lastitem->hudprops.angledeltas[1];
-            angles[2] += sin(frac) * m_lastitem->hudprops.angledeltas[2];
-        } else if (m_lastitem->hudprops.model == INV_MOVE_SPIN) {
-            float frac = uid.time / 600.0;
-            angles[0] += frac * m_lastitem->hudprops.angledeltas[0];
-            angles[1] += frac * m_lastitem->hudprops.angledeltas[1];
-            angles[2] += frac * m_lastitem->hudprops.angledeltas[2];
+            // Added in 2.15
+            sAnimName = "zzgermanspecialidle";
         }
     }
 
-    if (m_rendermodel) {
-        VectorSet(mins, -16, -16, 0);
-        VectorSet(maxs, 16, 16, 96);
-    } else {
-        re.ModelBounds(handle, mins, maxs);
-    }
-
-    origin[1] = (mins[1] + maxs[1]) * 0.5;
-    origin[2] = (mins[2] + maxs[2]) * -0.5;
-
-    height = maxs[2] - mins[2];
-
-    if (height < maxs[1] - mins[1]) {
-        height = maxs[1] - mins[1];
-    }
-
-    if (height < maxs[0] - mins[0]) {
-        height = maxs[0] - mins[0];
-    }
-
-    origin[0] = height * scale * 0.5 / 0.268f;
+    // (a figure's box: 32 across, 96 high, from its feet)
+    origin[0] = 96.0f * m_scale * 0.5 / 0.268f;
+    origin[1] = 0;
+    origin[2] = -48;
 
     CL_Draw3DModel(
         m_screenframe.pos.x,
@@ -1673,11 +1555,13 @@ void UIFakkLabel::Draw(void)
         m_screenframe.size.height,
         handle,
         origin,
-        rotateoffset,
-        offset,
-        angles,
+        m_rotateoffset,
+        m_offset,
+        m_angles,
         color,
-        sAnimName
+        sAnimName,
+        m_modelaspect,
+        m_modelstudio
     );
 
     set2D();

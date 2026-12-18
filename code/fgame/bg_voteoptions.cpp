@@ -23,10 +23,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "bg_voteoptions.h"
 #include "../corepp/script.h"
 
-#if defined(CGAME_DLL)
-#    include "../cgame/cg_local.h"
-#endif
-
 #if defined(GAME_DLL)
 #    define VO_FS_FreeFile                  gi.FS_FreeFile
 #    define VO_FS_ReadFile(a, b)            gi.FS_ReadFile(a, b, true)
@@ -43,6 +39,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #    define VO_Cvar_Set(name, value)        cgi.Cvar_Set(name, value)
 #    define VO_Cvar_Get(name, value, flags) cgi.Cvar_Get(name, value, flags)
 #    define VO_LV_ConvertString(s)          cgi.LV_ConvertString(s)
+#elif defined(APP_MODULE)
+// Added: the client's (the Reloaded Esc menu's vote page, cl_uimain.cpp), the options the server sends read
+#    include "../qcommon/qcommon.h"
+#    define VO_FS_FreeFile                  FS_FreeFile
+#    define VO_FS_ReadFile(a, b)            FS_ReadFile(a, b)
 #else
 #    pragma error("VoteOptions can must be used with fgame or cgame")
 #endif
@@ -349,7 +350,7 @@ bool VoteOptions::GetVoteOptionSub(int index, int listIndex, str *outCommand) co
     }
 
     itemIndex = 1;
-    for (item = option->m_pListItem; itemIndex < listIndex && option != NULL; item = item->m_pNext) {
+    for (item = option->m_pListItem; itemIndex < listIndex && item != NULL; item = item->m_pNext) {
         itemIndex++;
     }
 
@@ -410,7 +411,7 @@ bool VoteOptions::GetVoteOptionSubName(int index, int listIndex, str *outName) c
     }
 
     itemIndex = 1;
-    for (item = option->m_pListItem; itemIndex < listIndex && option != NULL; item = item->m_pNext) {
+    for (item = option->m_pListItem; itemIndex < listIndex && item != NULL; item = item->m_pNext) {
         itemIndex++;
     }
 
@@ -466,33 +467,6 @@ void CG_VoteOptions_FinishReadFromServer(const char *string)
     g_sVoteString = "";
     g_voteOptions.SetupMainOptionsList();
 }
-
-#if defined(CGAME_DLL)
-/* Added in Omaha: mirror CL_UIR_UseModernHudPack without linking client. */
-static qboolean VO_UseModernHudPack(void)
-{
-	// Changed in MoH Arena: one answer for the whole cgame
-	return CG_UseModernHudPack();
-}
-
-static void VO_ModernSetVoteRow(int row, const char *label, const char *cmd, int type, int index)
-{
-	char nameBuf[64];
-	char typeBuf[16];
-	char indexBuf[16];
-
-	Com_sprintf(nameBuf, sizeof(nameBuf), "ui_om_vote_%d_label", row);
-	VO_Cvar_Set(nameBuf, label ? label : "");
-	Com_sprintf(nameBuf, sizeof(nameBuf), "ui_om_vote_%d_cmd", row);
-	VO_Cvar_Set(nameBuf, cmd ? cmd : "");
-	Com_sprintf(typeBuf, sizeof(typeBuf), "%d", type);
-	Com_sprintf(nameBuf, sizeof(nameBuf), "ui_om_vote_%d_type", row);
-	VO_Cvar_Set(nameBuf, typeBuf);
-	Com_sprintf(indexBuf, sizeof(indexBuf), "%d", index);
-	Com_sprintf(nameBuf, sizeof(nameBuf), "ui_om_vote_%d_index", row);
-	VO_Cvar_Set(nameBuf, indexBuf);
-}
-#endif
 
 void CG_PushCallVote_f(void)
 {
@@ -569,7 +543,6 @@ void CG_PushCallVoteSubClient_f(void)
     str              command;
     str              name;
     int              index;
-    int              i;
     voteoptiontype_t type;
 
     index = atoi(cgi.Argv(1));
@@ -583,64 +556,8 @@ void CG_PushCallVoteSubClient_f(void)
     }
 
     g_voteOptions.GetVoteOptionMainName(index, &name);
-#if defined(CGAME_DLL)
-	if (VO_UseModernHudPack()) {
-		int row = 0;
-		char cmdBuf[128];
-
-		VO_Cvar_Set("ui_om_vote_list_kind", "client");
-		VO_Cvar_Set("ui_votesubtitle", name.c_str());
-		for (i = 0; i < cgs.maxclients; i++) {
-			char labelBuf[128];
-
-			if (type == VOTE_OPTION_CLIENT_NOT_SELF && cg.snap && i == cg.snap->ps.clientNum) {
-				continue;
-			}
-			if (!strlen(cg.clientinfo[i].name)) {
-				continue;
-			}
-			Com_sprintf(cmdBuf, sizeof(cmdBuf), "callvote %i %i;ui_close menu dm_pause", index, i);
-			Com_sprintf(labelBuf, sizeof(labelBuf), "%i: %s", i, cg.clientinfo[i].name);
-			VO_ModernSetVoteRow(row, labelBuf, cmdBuf, (int)VOTE_NO_CHOICES, i);
-			row++;
-			if (row >= 64) {
-				break;
-			}
-		}
-		if (row < 64) {
-			VO_ModernSetVoteRow(row, VO_LV_ConvertString("[Cancel Vote]"), "ui_close menu dm_pause", -1, 0);
-			row++;
-		}
-		VO_Cvar_Set("ui_om_vote_count", va("%d", row));
-		VO_ExecuteCommand("forcemenu votesubclient\n");
-		return;
-	}
-#endif
     VO_ExecuteCommand("forcemenu votesubclient\n");
     VO_Cvar_Set("ui_votesubtitle", name.c_str());
-    VO_ExecuteCommand("globalwidgetcommand voteclientlist deleteallitems\n");
-
-    for (i = 0; i < cgs.maxclients; i++) {
-        if (type == VOTE_OPTION_CLIENT_NOT_SELF && cg.snap && i == cg.snap->ps.clientNum) {
-            continue;
-        }
-
-        if (!strlen(cg.clientinfo[i].name)) {
-            continue;
-        }
-
-        VO_ExecuteCommand(
-            va("globalwidgetcommand voteclientlist additem \"%i: %s\" \"callvote %i %i;popmenu 0\"\n",
-               i,
-               cg.clientinfo[i].name,
-               index,
-               i)
-        );
-    }
-
-    VO_ExecuteCommand(
-        va("globalwidgetcommand voteclientlist additem \"%s\" \"popmenu 0\"\n", VO_LV_ConvertString("[Cancel Vote]"))
-    );
 }
 
 void CG_PushVote_f(void)
@@ -674,154 +591,17 @@ void CG_CallEntryVote_f(void)
 
 void VoteOptions::SetupMainOptionsList(void)
 {
-    SingleVoteOption *option;
-    int               count;
-
-#if defined(CGAME_DLL)
-	if (VO_UseModernHudPack()) {
-		int row = 0;
-
-		if (!IsSetup()) {
-			VO_Cvar_Set("ui_om_vote_list_kind", "main");
-			VO_Cvar_Set("ui_om_vote_count", "1");
-			VO_ModernSetVoteRow(
-				0,
-				VO_LV_ConvertString("Retrieving voting options from server..."),
-				"",
-				-1,
-				0
-			);
-			VO_SendRemoteCommand("gvo\n");
-			VO_ExecuteCommand("forcemenu votemain\n");
-			return;
-		}
-
-		VO_Cvar_Set("ui_om_vote_list_kind", "main");
-		count = 1;
-		for (option = m_pHeadOption; option; option = option->m_pNext, count++) {
-			char cmdBuf[256];
-
-			cmdBuf[0] = '\0';
-			switch (option->m_optionType) {
-			case VOTE_NO_CHOICES:
-				Com_sprintf(cmdBuf, sizeof(cmdBuf), "callvote %i;ui_close menu dm_pause", count);
-				break;
-			case VOTE_OPTION_LIST:
-				Com_sprintf(cmdBuf, sizeof(cmdBuf), "pushcallvotesublist %i", count);
-				break;
-			case VOTE_OPTION_TEXT:
-				Com_sprintf(cmdBuf, sizeof(cmdBuf), "set ui_votetype %i;pushcallvotesubtext %i", count, count);
-				break;
-			case VOTE_OPTION_INTEGER:
-				Com_sprintf(cmdBuf, sizeof(cmdBuf), "set ui_votetype %i;pushcallvotesubinteger %i", count, count);
-				break;
-			case VOTE_OPTION_FLOAT:
-				Com_sprintf(cmdBuf, sizeof(cmdBuf), "set ui_votetype %i;pushcallvotesubfloat %i", count, count);
-				break;
-			case VOTE_OPTION_CLIENT:
-			case VOTE_OPTION_CLIENT_NOT_SELF:
-				Com_sprintf(cmdBuf, sizeof(cmdBuf), "set ui_votetype %i;pushcallvotesubclient %i", count, count);
-				break;
-			default:
-				break;
-			}
-			VO_ModernSetVoteRow(row, option->m_sOptionName.c_str(), cmdBuf, (int)option->m_optionType, count);
-			row++;
-			if (row >= 64) {
-				break;
-			}
-		}
-		if (row < 64) {
-			VO_ModernSetVoteRow(row, VO_LV_ConvertString("[Cancel Vote]"), "ui_close menu dm_pause", -1, 0);
-			row++;
-		}
-		VO_Cvar_Set("ui_om_vote_count", va("%d", row));
-		VO_ExecuteCommand("forcemenu votemain\n");
-		return;
-	}
-#endif
-
     VO_ExecuteCommand("forcemenu votemain\n");
-    VO_ExecuteCommand("globalwidgetcommand votelistmain deleteallitems\n");
 
     if (!IsSetup()) {
-        VO_ExecuteCommand(
-            va("globalwidgetcommand votelistmain additem \"%s\" \"popmenu 0\"\n",
-               VO_LV_ConvertString("Retrieving voting options from server..."))
-        );
         VO_SendRemoteCommand("gvo\n");
-        return;
     }
-
-    count = 1;
-
-    for (option = m_pHeadOption; option; option = option->m_pNext, count++) {
-        switch (option->m_optionType) {
-        case VOTE_NO_CHOICES:
-            VO_ExecuteCommand(
-                va("globalwidgetcommand votelistmain additem \"%s\" \"callvote %i;popmenu 0\"\n",
-                   option->m_sOptionName.c_str(),
-                   count)
-            );
-            break;
-        case VOTE_OPTION_LIST:
-            VO_ExecuteCommand(
-                va("globalwidgetcommand votelistmain additem \"%s\" \"popmenu 0;wait 100;pushcallvotesublist %i\"\n",
-                   option->m_sOptionName.c_str(),
-                   count)
-            );
-            break;
-        case VOTE_OPTION_TEXT:
-            VO_ExecuteCommand(
-                va("globalwidgetcommand votelistmain additem \"%s\" \"popmenu 0;wait 100;set ui_votetype "
-                   "%i;pushcallvotesubtext %i\"\n",
-                   option->m_sOptionName.c_str(),
-                   count,
-                   count)
-            );
-            break;
-        case VOTE_OPTION_INTEGER:
-            VO_ExecuteCommand(
-                va("globalwidgetcommand votelistmain additem \"%s\" \"popmenu 0;wait 100;set ui_votetype "
-                   "%i;pushcallvotesubinteger %i\"\n",
-                   option->m_sOptionName.c_str(),
-                   count,
-                   count)
-            );
-            break;
-        case VOTE_OPTION_FLOAT:
-            VO_ExecuteCommand(
-                va("globalwidgetcommand votelistmain additem \"%s\" \"popmenu 0;wait 100;set ui_votetype "
-                   "%i;pushcallvotesubfloat %i\"\n",
-                   option->m_sOptionName.c_str(),
-                   count,
-                   count)
-            );
-            break;
-        case VOTE_OPTION_CLIENT:
-        case VOTE_OPTION_CLIENT_NOT_SELF:
-            VO_ExecuteCommand(
-                va("globalwidgetcommand votelistmain additem \"%s\" \"popmenu 0;wait 100;set ui_votetype "
-                   "%i;pushcallvotesubclient %i\"\n",
-                   option->m_sOptionName.c_str(),
-                   count,
-                   count)
-            );
-            break;
-        }
-    }
-
-    VO_ExecuteCommand(
-        va("globalwidgetcommand votelistmain additem \"%s\" \"popmenu 0\"\n", VO_LV_ConvertString("[Cancel Vote]"))
-    );
 }
 
 void VoteOptions::SetupSubOptionsList(int index)
 {
-    SingleVoteOption   *option;
-    VoteOptionListItem *item;
-    int                 count;
-    int                 numItems;
+    SingleVoteOption *option;
+    int               count;
 
     if (index < 1) {
         return;
@@ -840,65 +620,10 @@ void VoteOptions::SetupSubOptionsList(int index)
         return;
     }
 
-#if defined(CGAME_DLL)
-	if (VO_UseModernHudPack()) {
-		int row = 0;
-
-		VO_Cvar_Set("ui_om_vote_list_kind", "sub");
-		VO_Cvar_Set("ui_votesubtitle", option->m_sOptionName.c_str());
-		if (IsSetup()) {
-			numItems = 1;
-			for (item = option->m_pListItem; item; item = item->m_pNext, numItems++) {
-				VO_ModernSetVoteRow(
-					row,
-					item->m_sItemName.c_str(),
-					va("callvote %i %i;ui_close menu dm_pause", index, numItems),
-					(int)VOTE_NO_CHOICES,
-					numItems
-				);
-				row++;
-				if (row >= 64) {
-					break;
-				}
-			}
-			if (row < 64) {
-				VO_ModernSetVoteRow(row, VO_LV_ConvertString("[Cancel Vote]"), "ui_close menu dm_pause", -1, 0);
-				row++;
-			}
-		} else {
-			VO_ModernSetVoteRow(0, "Retrieving voting options from server...", "", -1, 0);
-			row = 1;
-			VO_SendRemoteCommand("gvo\n");
-		}
-		VO_Cvar_Set("ui_om_vote_count", va("%d", row));
-		VO_ExecuteCommand("forcemenu votesublist\n");
-		return;
-	}
-#endif
-
     VO_ExecuteCommand("forcemenu votesublist\n");
     VO_Cvar_Set("ui_votesubtitle", option->m_sOptionName.c_str());
-    VO_ExecuteCommand("globalwidgetcommand votelistsub deleteallitems\n");
 
-    if (IsSetup()) {
-        numItems = 1;
-
-        for (item = option->m_pListItem; item; item = item->m_pNext, numItems++) {
-            VO_ExecuteCommand(
-                va("globalwidgetcommand votelistsub additem \"%s\" \"callvote %i %i;popmenu 0\"\n",
-                   item->m_sItemName.c_str(),
-                   index,
-                   numItems)
-            );
-        }
-
-        VO_ExecuteCommand(
-            va("globalwidgetcommand votelistsub additem \"%s\" \"popmenu 0\"\n", VO_LV_ConvertString("[Cancel Vote]"))
-        );
-    } else {
-        VO_ExecuteCommand(
-            "globalwidgetcommand votelistsub additem \"Retrieving voting options from server...\" \"popmenu 0\"\n"
-        );
+    if (!IsSetup()) {
         VO_SendRemoteCommand("gvo\n");
     }
 }

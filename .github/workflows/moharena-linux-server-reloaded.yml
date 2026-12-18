@@ -4,7 +4,7 @@
 #
 # The Linux x86-64 dedicated server (omohaaded and game.so) for the
 # OpenMoHAA servers of MoH Arena, built from the mohaa-reloaded branch:
-# main's server work plus MoHAA-Reloaded's movement (the stock strafe and
+# main's server work plus MoH Reloaded's movement (the stock strafe and
 # backpedal speeds, the top speed truncated as MOHAA 1.11 does it) and
 # g_splean (off by default). Server only: no client, no renderer and no
 # test programs. main's server build (moharena-linux-server.yml) stays for

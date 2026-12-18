@@ -22,16 +22,18 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #pragma once
 
+// Added back in MoH Arena (upstream removed the stock game-message box in 824f9fa7): with ui_legacy 1 (cl_ui.cpp
+// UI_LegacyBoxes) the game messages, in the stock font
+
 static constexpr unsigned int GMBOX_ITEM_FLAG_BOLD = 1u;
 
 class UIGMBox : public UIWidget
 {
     struct item_t {
-        str      string;
-        UColor   color;
-        UIFont  *font;
-        int      flags;
-        uint64_t stableId; /* Added in Omaha: foreach lifetime key */
+        str     string;
+        UColor  color;
+        UIFont *font;
+        int     flags;
     };
 
 protected:
@@ -72,10 +74,6 @@ public:
     void MoveInEvent(Event *ev);
     void DecayEvent(Event *ev);
     void Draw(void) override;
-    /* Added in Omaha: Phase 1 — modern HUD only publishes rows; skip Set2DWindow. */
-    void Display(const UIRect2D& drawframe, float parent_alpha) override;
     void setRealShow(bool b);
     void Clear(void);
-    /* Added in Omaha: applies ui_scale on the legacy HUD path. */
-    const vec2_t& getHighResScale() const override;
 };

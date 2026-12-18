@@ -65,7 +65,15 @@ enum {
     /* The bridge's cgame reads the serverinfo key "moharena_firstperson":
      * while it is "1", a spectator sees through the eyes of the player they
      * follow. */
-    MOHARENA_OPM_FEATURE_SPECTATOR_FIRST_PERSON = 0x4
+    MOHARENA_OPM_FEATURE_SPECTATOR_FIRST_PERSON = 0x4,
+    /* The client's own UI draws the crosshair and the sniper scopes, with
+     * settings of its own (MoH Reloaded's UI): the module leaves both to it. */
+    MOHARENA_OPM_FEATURE_OWN_CROSSHAIR = 0x8,
+    /* The renderer keeps solid surfaces whole however near they are
+     * (r_depthClamp, MoH Reloaded 1.0.0), so a wide view shows nothing
+     * through walls: the custom FOV may go past the 98-degree cap, up to the
+     * launcher's hfovMax. */
+    MOHARENA_OPM_FEATURE_DEPTH_CLAMP = 0x10
 };
 
 typedef struct MohArenaOpmClientStateV1 {

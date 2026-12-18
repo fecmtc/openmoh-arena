@@ -126,6 +126,9 @@ public:
     int inttime;
     int intframetime;
 
+    // Cached once per frame for FFA UpdateStats (STAT_HIGHEST_SCORE)
+    int highestScore;
+
     float time;
     float frametime;
 
@@ -177,7 +180,6 @@ public:
     // Mission state
     qboolean mission_failed;
     qboolean died_already;
-    qboolean near_exit;
 
     // Water variables
     Vector water_color;

@@ -26,6 +26,25 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 static snd_codec_t *codecs;
 
+// Open/close are main-thread operations. Unique reads opened directly via
+// FS_FOpenFileRead do not set the fileSize used by FS_Shutdown's sweep.
+// Track those handles even when the decoder runs inline (no async job).
+static snd_stream_t *fileStreams[MAX_FILE_HANDLES];
+
+static void S_CodecFSShutdown(void)
+{
+	int i;
+
+	S_AsyncStream_FSShutdown();
+	for (i = 1; i < MAX_FILE_HANDLES; ++i) {
+		if (fileStreams[i]) {
+			FS_FCloseFile(i);
+			fileStreams[i]->file = -1; // 0 belongs to memory-backed streams
+			fileStreams[i] = NULL;
+		}
+	}
+}
+
 /*
 =================
 S_CodecGetSound
@@ -123,6 +142,7 @@ S_CodecInit
 void S_CodecInit(void)
 {
 	codecs = NULL;
+	fs_shutdownHook = S_CodecFSShutdown;
 
 #ifdef USE_CODEC_OPUS
 	S_CodecRegister(&opus_codec);
@@ -138,16 +158,6 @@ void S_CodecInit(void)
 
 // Register wav codec last so that it is always tried first when a file extension was not found
 	S_CodecRegister(&wav_codec);
-}
-
-/*
-=================
-S_CodecShutdown
-=================
-*/
-void S_CodecShutdown(void)
-{
-	codecs = NULL;
 }
 
 /*
@@ -182,16 +192,6 @@ void *S_CodecLoad(const char *filename, snd_info_t *info)
 	return S_CodecGetSound(filename, info);
 }
 
-/*
-=================
-S_CodecOpenStream
-=================
-*/
-snd_stream_t *S_CodecOpenStream(const char *filename)
-{
-	return S_CodecLoad(filename, NULL);
-}
-
 void S_CodecCloseStream(snd_stream_t *stream)
 {
 	stream->codec->close(stream);
@@ -199,6 +199,9 @@ void S_CodecCloseStream(snd_stream_t *stream)
 
 int S_CodecReadStream(snd_stream_t *stream, int bytes, void *buffer)
 {
+	if (stream->file < 0) {
+		return -1;
+	}
 	return stream->codec->read(stream, bytes, buffer);
 }
 
@@ -235,6 +238,7 @@ snd_stream_t *S_CodecUtilOpen(const char *filename, snd_codec_t *codec)
 	// Copy over, return
 	stream->codec = codec;
 	stream->file = hnd;
+	fileStreams[hnd] = stream;
 	stream->length = length;
 	return stream;
 }
@@ -246,7 +250,10 @@ S_CodecUtilClose
 */
 void S_CodecUtilClose(snd_stream_t **stream)
 {
-	FS_FCloseFile((*stream)->file);
+	if ((*stream)->file > 0) {
+		fileStreams[(*stream)->file] = NULL;
+		FS_FCloseFile((*stream)->file);
+	}
 	Z_Free(*stream);
 	*stream = NULL;
 }

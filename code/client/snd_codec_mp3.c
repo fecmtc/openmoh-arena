@@ -53,8 +53,7 @@ snd_codec_t mp3_codec =
     NULL
 };
 
-// the dithering's random numbers (a Mersenne Twister): one sequence shared by the
-// file streams and loads, and one of its own in each memory stream
+// Each decoder owns its dither sequence. File streams can run concurrently.
 #define MP3_DITH_N 624
 typedef struct mp3_dither_s
 {
@@ -84,28 +83,8 @@ struct snd_codec_mp3_info
     int destlen;			// amount of already copied data.
     int destsize;			// amount of bytes we must decode.
 
-    mp3_dither_t* dither;		// the shared sequence, or own for a memory stream
-    mp3_dither_t own;
+    mp3_dither_t dither;
 };
-
-/*
-=================
-S_MP3_Alloc, S_MP3_Free
-
-The streams are decoded on the sound system's threads (snd_stream_async.cpp,
-snd_stream_thread.cpp): the memory a decode grows comes from the C library,
-not the zone.
-=================
-*/
-static void* S_MP3_Alloc(snd_stream_t* stream, size_t size)
-{
-    return calloc(1, size);
-}
-
-static void S_MP3_Free(snd_stream_t* stream, void* ptr)
-{
-    free(ptr);
-}
 
 /*************** MP3 utility functions ***************/
 
@@ -280,8 +259,6 @@ int S_MP3_Scanfile(snd_stream_t* stream)
 #define TEMPERING_SHIFT_T(y)  (y << 15)
 #define TEMPERING_SHIFT_L(y)  (y >> 18)
 
-static mp3_dither_t mp3_dither = { { 0 }, MP3_DITH_N + 1 };
-
 /* initializing the array with a NONZERO seed */
 static void sgenrand(mp3_dither_t* d, unsigned long seed)
 {
@@ -376,7 +353,7 @@ static signed int S_MP3_Scale(mp3_dither_t* d, mad_fixed_t sample)
     sample += (1L << (n_bits_to_loose - 1));
 
 #ifdef MP3_DITHERING
-    dither = triangular_dither_noise(d ? d : &mp3_dither, n_bits_to_loose + 1);
+    dither = triangular_dither_noise(d, n_bits_to_loose + 1);
     sample += dither;
 #endif
 
@@ -519,14 +496,14 @@ int S_MP3_Decode(snd_stream_t* stream)
     needcount = mp3info->destsize - mp3info->destlen;
 
     // Copy exactly as many samples as required.
-    samplecount = S_MP3_PCMCopy(mp3info->dither, mp3info->dest, pcm,
+    samplecount = S_MP3_PCMCopy(&mp3info->dither, mp3info->dest, pcm,
         mp3info->destlen, 0, needcount, &wrote);
     mp3info->destlen += wrote;
 
     if (samplecount < pcm->length)
     {
         // Not all samples got copied. Copy the rest into the pcm buffer.
-        samplecount = S_MP3_PCMCopy(mp3info->dither, mp3info->pcmbuf, pcm,
+        samplecount = S_MP3_PCMCopy(&mp3info->dither, mp3info->pcmbuf, pcm,
             mp3info->buflen,
             samplecount,
             mp3info->pcmbufsize - mp3info->buflen,
@@ -536,8 +513,10 @@ int S_MP3_Decode(snd_stream_t* stream)
 
         if (samplecount < pcm->length)
         {
-            // The pcm buffer was not large enough. Make it bigger.
-            byte* newbuf = S_MP3_Alloc(stream, cursize);
+            // The pcm buffer was not large enough. Make it bigger (from the C
+            // library, not the zone: the streams are decoded on the sound system's
+            // thread, snd_stream_async.cpp).
+            byte* newbuf = calloc(1, cursize);
 
             if (!newbuf)
             {
@@ -547,13 +526,13 @@ int S_MP3_Decode(snd_stream_t* stream)
             if (mp3info->pcmbuf)
             {
                 memcpy(newbuf, mp3info->pcmbuf, mp3info->buflen);
-                S_MP3_Free(stream, mp3info->pcmbuf);
+                free(mp3info->pcmbuf);
             }
 
             mp3info->pcmbuf = newbuf;
             mp3info->pcmbufsize = cursize;
 
-            samplecount = S_MP3_PCMCopy(mp3info->dither, mp3info->pcmbuf, pcm,
+            samplecount = S_MP3_PCMCopy(&mp3info->dither, mp3info->pcmbuf, pcm,
                 mp3info->buflen,
                 samplecount,
                 mp3info->pcmbufsize - mp3info->buflen,
@@ -587,8 +566,14 @@ snd_stream_t* S_MP3_CodecOpenStream(const char* filename)
 
     // Open the stream
     stream = S_CodecUtilOpen(filename, &mp3_codec);
-    if (!stream || stream->length <= 0)
+    if (!stream)
         return NULL;
+    if (stream->length <= 0)
+    {
+        // an empty file: closed (its handle and the stream given back)
+        S_CodecUtilClose(&stream);
+        return NULL;
+    }
 
     // We have to scan through the MP3 to determine the important mp3 info.
     if (S_MP3_Scanfile(stream) < 0)
@@ -607,6 +592,7 @@ snd_stream_t* S_MP3_CodecOpenStream(const char* filename)
     }
 
     stream->ptr = mp3info;
+    mp3info->dither.mti = MP3_DITH_N + 1;
 
     // initialize the libmad control structures.
     mad_stream_init(&mp3info->madstream);
@@ -644,7 +630,7 @@ void S_MP3_CodecCloseStream(snd_stream_t* stream)
         mp3info = stream->ptr;
 
         if (mp3info->pcmbuf)
-            S_MP3_Free(stream, mp3info->pcmbuf);
+            free(mp3info->pcmbuf);
 
         mad_synth_finish(&mp3info->madsynth);
         mad_frame_finish(&mp3info->madframe);
@@ -702,8 +688,7 @@ snd_stream_t* S_MP3_OpenMemoryStream(const byte* data, int length, const snd_inf
     }
 
     stream->ptr = mp3info;
-    mp3info->dither = &mp3info->own;
-    mp3info->own.mti = MP3_DITH_N + 1;
+    mp3info->dither.mti = MP3_DITH_N + 1;
     // never grown while decoding (no allocation on the thread)
     mp3info->pcmbuf = calloc(1, MP3_MAX_FRAME_PCM);
     mp3info->pcmbufsize = MP3_MAX_FRAME_PCM;

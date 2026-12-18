@@ -20,6 +20,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 
+// Added back (upstream removed it in b58a6cbc): the stock scoreboard's list, for ui_legacy 1 (cl_ui.cpp)
+
 #include "ui_local.h"
 #include "../qcommon/localization.h"
 

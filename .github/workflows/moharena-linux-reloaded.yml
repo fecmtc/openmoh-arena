@@ -3,7 +3,7 @@
 # Added in MoH Arena
 #
 # The Linux x64 client of the mohaa-reloaded branch, as a tarball:
-# MoHAA-Reloaded's Vulkan renderer linked into the game, SDL3 and OpenAL Soft
+# MoH Reloaded's Vulkan renderer linked into the game, SDL3 and OpenAL Soft
 # (loaded when the game runs, s_backend openal; found next to the game
 # through the $ORIGIN run path). The same toolchain as
 # shared-build-linux.yml: Ubuntu 22.04 for glibc 2.34, clang. No dedicated

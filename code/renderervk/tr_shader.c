@@ -3382,6 +3382,26 @@ static shader_t *FinishShader( void ) {
 
 /*
 ==================
+R_ShaderTextExists
+
+Added: whether a shader script defines name
+==================
+*/
+qboolean R_ShaderTextExists( const char *name ) {
+	char			strippedName[MAX_QPATH];
+	shadertext_t	*sh;
+
+	COM_StripExtension(name, strippedName, sizeof(strippedName));
+	for (sh = hashTable[generateHashValue(strippedName)]; sh; sh = sh->next) {
+		if (!Q_stricmp(sh->name, strippedName)) {
+			return sh->text != NULL;
+		}
+	}
+	return qfalse;
+}
+
+/*
+==================
 R_FindShaderByName
 
 Will always return a valid shader, but it might be the
@@ -4022,8 +4042,10 @@ void R_ShutdownShaders()
 	shadertext_t* shader, * next;
 	int hash;
 
+	currentShader = NULL;
 	if (s_shaderText) {
 		ri.Free(s_shaderText);
+		s_shaderText = NULL;
 	}
 
     for (hash = 0; hash < FILE_HASH_SIZE; hash++) {
@@ -4042,6 +4064,10 @@ void R_SetupShaders()
 
     ri.Printf(0, "Setting up Shaders\n");
     currentShader = NULL;
+    // the shaders before are freed (RE_BeginRegistration's hunk clear, the
+    // render thread idle): the boxes' white shader is made again at the next
+    // box (R_White2D), not drawn from freed memory
+    tr.white2D = NULL;
     for (hash = 0; hash < FILE_HASH_SIZE; ++hash)
     {
 		for (shader = hashTable[hash]; shader; shader = shader->next) {

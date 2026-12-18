@@ -85,6 +85,7 @@ cvar_t *sv_maplist;
 cvar_t *sv_nextmap;
 cvar_t *sv_runspeed;
 cvar_t *sv_walkspeedmult;
+cvar_t *sv_walkspeed;
 cvar_t *sv_dmspeedmult;
 cvar_t *sv_crouchspeedmult;
 
@@ -119,6 +120,7 @@ cvar_t *g_spiffyvelocity_z;
 cvar_t *g_playermodel;
 cvar_t *g_statefile;
 cvar_t *g_showbullettrace;
+cvar_t *sv_anyskin;
 cvar_t *s_debugmusic;
 cvar_t *g_showautoaim;
 cvar_t *g_debugtargets;
@@ -296,6 +298,7 @@ cvar_t *g_bot_manualmove;
 
 cvar_t *g_rankedserver;
 cvar_t *g_spectatefollow_firstperson;
+cvar_t *g_spectatefollow_stockbob;
 
 cvar_t *g_playeranim_legs_continous;
 
@@ -355,7 +358,8 @@ void CVAR_Init(void)
     flood_waitdelay = gi.Cvar_Get("flood_waitdelay", "10", 0);
 
     detail     = gi.Cvar_Get("detail", "1", CVAR_ARCHIVE);
-    com_blood  = gi.Cvar_Get("com_blood", "1", CVAR_ARCHIVE);
+    // Changed: off by default (it only spawns gore the retail data has none of; Options has no row for it)
+    com_blood  = gi.Cvar_Get("com_blood", "0", CVAR_ARCHIVE);
     whereami   = gi.Cvar_Get("whereami", "0", 0);
     bosshealth = gi.Cvar_Get("bosshealth", "0", 0);
 
@@ -399,6 +403,8 @@ void CVAR_Init(void)
     //  Runspeed is 250 in 1.11 and below
     sv_runspeed        = gi.Cvar_Get("sv_runspeed", "287", 0);
     sv_walkspeedmult   = gi.Cvar_Get("sv_walkspeedmult", "0.6", 0);
+    // AA 1.11's walk speed (Linux fgamededmohaa.so 0x240029)
+    sv_walkspeed       = gi.Cvar_Get("sv_walkspeed", "150", 0);
     sv_dmspeedmult     = gi.Cvar_Get("sv_dmspeedmult", "1.1", 0);
     sv_crouchspeedmult = gi.Cvar_Get("sv_crouchspeedmult", "0.6", 0);
 
@@ -435,6 +441,10 @@ void CVAR_Init(void)
     g_showplayerstate = gi.Cvar_Get("g_showplayerstate", "0", 0);
     g_showplayeranim  = gi.Cvar_Get("g_showplayeranim", "0", 0);
     g_showbullettrace = gi.Cvar_Get("g_showbullettrace", "0", 0);
+    // Sent in the serverinfo: 1 lets Reloaded's Force Models use any skin the
+    // player has, not only those the server loaded (its cg_modelanim.c); read
+    // by clients at connect, nothing here uses it
+    sv_anyskin        = gi.Cvar_Get("sv_anyskin", "0", CVAR_SERVERINFO);
     g_showawareness   = gi.Cvar_Get("g_showawareness", "0", CVAR_CHEAT);
     g_entinfo         = gi.Cvar_Get("g_entinfo", "0", CVAR_CHEAT);
     g_showlookat      = gi.Cvar_Get("g_showlookat", "0", CVAR_CHEAT);
@@ -701,9 +711,11 @@ void CVAR_Init(void)
 
     g_rankedserver               = gi.Cvar_Get("g_rankedserver", "0", 0);
     g_spectatefollow_firstperson = gi.Cvar_Get("g_spectatefollow_firstperson", "0", 0);
+    g_spectatefollow_stockbob    = gi.Cvar_Get("g_spectatefollow_stockbob", "0", 0);
 
     g_playeranim_legs_continous = gi.Cvar_Get("g_playeranim_legs_continous", "1", 0);
-    g_playerStacking            = gi.Cvar_Get("g_playerStacking", "0", 0);
+    // Changed in Reloaded: on by default (players may stand on each other's heads)
+    g_playerStacking            = gi.Cvar_Get("g_playerStacking", "1", 0);
 
     if (maxclients->integer + sv_maxbots->integer > MAX_CLIENTS) {
         unsigned int lowered;
@@ -727,7 +739,8 @@ void CVAR_Init(void)
 
     g_navigation_legacy = gi.Cvar_Get("g_navigation_legacy", "0", CVAR_LATCH);
 
-    g_door_reopen_blocked = gi.Cvar_Get("g_door_reopen_blocked", "1", 0);
+    // Changed in Reloaded: off by default (a blocked door goes back as in the original game)
+    g_door_reopen_blocked = gi.Cvar_Get("g_door_reopen_blocked", "0", 0);
 
     g_splean = gi.Cvar_Get("g_splean", "0", CVAR_ARCHIVE);
 

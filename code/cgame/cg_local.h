@@ -108,6 +108,9 @@ extern "C" {
 
         // exact interpolated position of entity on this frame
         vec3_t lerpOrigin;
+        // Added: the stock position, before remote prediction moved where another
+        // player is drawn (CG_RP_UpdateEntity); collision uses this one
+        vec3_t netLerpOrigin;
         vec3_t lerpAngles;
 
         sfxHandle_t tikiLoopSound;
@@ -132,6 +135,11 @@ extern "C" {
         qboolean bFootOnGround_Right;
         qboolean bFootOnGround_Left;
         int      iNextLandTime;
+
+        // Added: when the entity last came into the snapshots (CG_ResetEntity), the server
+        // time of the snapshot before, which didn't have it: an animation it was already
+        // in by then began out of our sight (CG_ModelAnim)
+        int unseenBefore;
     } centity_t;
 
     //======================================================================
@@ -170,11 +178,6 @@ extern "C" {
         int  team;
         char name[64];
     } clientInfo_t;
-
-    typedef struct cobjective_s {
-        char text[MAX_STRING_CHARS];
-        int  flags;
-    } cobjective_t;
 
 #define MAX_RAIN_SHADERS 16
 
@@ -235,10 +238,10 @@ extern "C" {
 
         // there are only one or two snapshot_t that are relevent at a time
         int         latestSnapshotNum;  // the number of snapshots the client system has received
-        int         latestSnapshotTime; // the time from latestSnapshotNum, so we don't need to read the snapshot yet
         snapshot_t *snap;               // cg.snap->serverTime <= cg.time
         snapshot_t *nextSnap;           // cg.nextSnap->serverTime > cg.time, or NULL
         snapshot_t  activeSnapshots[2];
+        const snapshot_t *readSnapshot; // this pass's last client read, if reusable by remote prediction
 
         float
             frameInterpolation; // (float)( cg.time - cg.frame->serverTime ) / (cg.nextFrame->serverTime - cg.frame->serverTime)
@@ -361,19 +364,8 @@ extern "C" {
         vec3_t   sky_axis[3]; // rotation vectors
         float    skyboxSpeed;
 
-        // weapon viewkick recoil
-        float viewkick[2];
-        float viewkickRecenter;
-        float viewkickMinDecay;
-        float viewkickMaxDecay;
-
-        // objectives
-        cobjective_t Objectives[20];
-        float        ObjectivesAlphaTime;
-        float        ObjectivesBaseAlpha;
-        float        ObjectivesDesiredAlpha;
-        float        ObjectivesCurrentAlpha;
-        int          ObjectivesCurrentIndex;
+        // objectives (TAB held: shown)
+        float ObjectivesDesiredAlpha;
 
         // the last shadow trace of each entity
         shadowTrace_t shadowTraces[MAX_GENTITIES];
@@ -385,35 +377,20 @@ extern "C" {
 		clientInfo_t clientinfo[MAX_CLIENTS];
 		radarClient_t radars[MAX_CLIENTS];
 		qhandle_t radarShaders[2];
-
-		/* Added in Omaha: client-side first-person chase spectate state. */
-		struct {
-			qboolean active;
-			int      clientNum;
-			float    leanAngle;
-			qboolean inZoom;
-			int      zoomFov;
-		} spectateFp;
     } cg_t;
 
     typedef struct {
         qhandle_t     backTileShader;
+        // Added in MoH Arena: the pictures of the custom sniper scopes (MoHArena_DrawScope, cg_drawtools.cpp)
         qhandle_t     lagometerShader;
-        qhandle_t     shadowMarkShader;
-        qhandle_t     footShadowMarkShader;
-        qhandle_t     wakeMarkShader;
-        qhandle_t     pausedShader;
-        qhandle_t     levelExitShader;
         qhandle_t     zoomOverlayShader;
         qhandle_t     kar98TopOverlayShader;
         qhandle_t     kar98BottomOverlayShader;
-        qhandle_t     binocularsOverlayShader;
+        qhandle_t     shadowMarkShader;
+        qhandle_t     footShadowMarkShader;
+        qhandle_t     wakeMarkShader;
         fontheader_t *hudDrawFont;
-        fontheader_t *attackerFont;
-        fontheader_t *objectiveFont;
-        qhandle_t     objectivesBackShader;
-        qhandle_t     checkedBoxShader;
-        qhandle_t     uncheckedBoxShader;
+        fontheader_t *attackerFont; // Added back in MoH Arena: the stock HUD's text (ui_legacy 1)
     } media_t;
 
     // The client game static (cgs) structure hold everything
@@ -446,6 +423,7 @@ extern "C" {
         int        cinematic;
         int        mapChecksum;
         qboolean   useMapChecksum;
+        qboolean   anySkin; // sv_anyskin: force models may use any skin, not only the server's
         char       mapname[MAX_QPATH];
 
         //
@@ -521,14 +499,19 @@ extern "C" {
     extern cvar_t *cg_hitmessages;
     extern cvar_t *cg_acidtrip;
     extern cvar_t *cg_hud;
-    extern cvar_t *cg_hud_push_cache; /* Added in Omaha: Phase 4.5 */
     extern cvar_t *cg_huddraw_force;
     extern cvar_t *cg_drawsvlag;
-    extern cvar_t *cg_crosshair;
-    extern cvar_t *cg_crosshair_friend;
     extern cvar_t *ui_crosshair;
-    extern cvar_t *ui_legacy;
-    extern cvar_t *ui_om_hud;
+    extern cvar_t *cg_crosshair_length;
+    extern cvar_t *cg_crosshair_gap;
+    extern cvar_t *cg_crosshair_thickness;
+    extern cvar_t *cg_crosshair_color;
+    extern cvar_t *cg_crosshair_alpha;
+    extern cvar_t *cg_crosshair_outline;
+    extern cvar_t *cg_crosshair_outline_color;
+    extern cvar_t *cg_crosshair_outline_alpha;
+    extern cvar_t *cg_crosshair_dot;
+    extern cvar_t *cg_crosshair_t;
     extern cvar_t *vm_offset_max;
     extern cvar_t *vm_offset_speed;
     extern cvar_t *vm_sway_front;
@@ -552,21 +535,20 @@ extern "C" {
     extern cvar_t *vm_offset_vel_up;
     extern cvar_t *vm_offset_upvel;
     extern cvar_t *vm_lean_lower;
+    extern cvar_t *cg_viewmodel_movedrop;
+    extern cvar_t *cg_righthand;
     extern cvar_t *voiceChat;
     extern cvar_t *cg_shadowscount;
     extern cvar_t *cg_shadowdebug;
-    extern cvar_t *ui_timemessage;
 
     //
     // Added in OPM
     //
     extern cvar_t *cg_fov;
-    extern cvar_t *cg_zoomSensitivity;
     extern cvar_t *cg_cheats;
     extern cvar_t *cg_precache;
     extern cvar_t *cg_tauntsounds;
     extern cvar_t *cg_csAppend;
-    extern cvar_t *cg_spectate_firstperson;
 
     //
     // cg_main.c
@@ -591,6 +573,9 @@ extern "C" {
     void CG_ServerModelLoaded(const char* name, qhandle_t handle);
     void CG_ServerModelUnloaded(qhandle_t handle);
     void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime);
+    // Added in Reloaded: the player aimed at's tag: who, each frame before the entities; drawn
+    void CG_TeamTagFrame(void);
+    void CG_DrawTeamTag(void);
     void CG_AttachEntity(
         refEntity_t *entity, refEntity_t *parent, dtiki_t *tiki, int tagnum, qboolean use_angles, vec3_t attach_offset
     );
@@ -610,6 +595,9 @@ extern "C" {
     void     CG_RestartCommandManager();
     void     CG_CleanUpTempModels();
     qboolean CG_ProcessEntityCommands(int frame, int anim, int entnum, refEntity_t *ent, centity_t *cent);
+    // Added: only the commands whose effect lasts (emitters, loop sounds...), not the
+    // one-time sounds and effects
+    qboolean CG_ProcessEntityLastingCommands(int frame, int anim, int entnum, refEntity_t *ent, centity_t *cent);
     void     CG_ClientCommands(refEntity_t *ent, centity_t *cent, int slot);
     float    RandomizeRange(float start, float end);
 
@@ -670,71 +658,49 @@ extern "C" {
     int  CG_GetVMAnimPrefixIndex();
     void CG_ViewModelAnimation(refEntity_t *pModel);
     void CG_CalcViewModelMovement(float fViewBobPhase, float fViewBobAmp, vec_t *vVelocity, vec_t *vMovement);
-    // Added in MoH Arena: the same for a player who is not this client's own (a first-person spectator)
-    void CG_CalcViewModelMovementFor(
-        float    fViewBobPhase,
-        float    fViewBobAmp,
-        vec_t   *vVelocity,
-        vec_t   *vMovement,
-        qboolean bWalking,
-        qboolean bCrouching,
-        float    fLeanAngle
-    );
-
-    //
-    // cg_spectate_fp.c
-    //
-    void        CG_SpectateFP_RegisterCvars(void);
-    void        CG_SpectateFP_Toggle_f(void); // Added in MoH Arena
-    void        CG_SpectateFP_Update(void);
-    void        CG_SpectateFP_ParseServerinfo(const char *info); // Added in MoH Arena
-    qboolean    CG_SpectateFP_Wanted(void);
-    qboolean    CG_SpectateFP_Active(void);
-    int         CG_SpectateFP_FollowClient(void);
-    qboolean    CG_SpectateFP_InZoom(void);
-    int         CG_SpectateFP_ZoomFov(void);
-    int         CG_SpectateFP_ZoomType(void); // Added in MoH Arena
-    float       CG_SpectateFP_LeanAngle(void);
-    qboolean    CG_SpectateFP_CalcEye(vec3_t outOrigin, vec3_t outAngles);
-    // Added in MoH Arena: the followed player's weapon and hands
-    qboolean    CG_SpectateFP_DrawArms(void);
-    qboolean    CG_SpectateFP_ArmsReady(void);
-    int         CG_SpectateFP_ArmsWeaponClass(void);
-    const char *CG_SpectateFP_ArmsWeaponName(void);
-    int         CG_SpectateFP_ArmsAnim(void);
-    int         CG_SpectateFP_ArmsAnimCount(void);
-    qboolean    CG_SpectateFP_ArmsChanged(int clientNum, qboolean arms);
-    void        CG_SpectateFP_ArmsPose(centity_t *cent);
-    void        CG_SpectateFP_ArmsModel(centity_t *cent, refEntity_t *model);
+    void CG_ViewModelSettings(void);
+    float CG_ViewModelMoveDrop(void);
+    void CG_MirrorViewModel(refEntity_t *pREnt);
 
     //
     // cg_drawtools.c
     //
     void CG_AdjustFrom640(float *x, float *y, float *w, float *h);
     void CG_TileClear(void);
-    void CG_DrawOverlayTopBottom(qhandle_t handleTop, qhandle_t handleBottom, float fAlpha);
-    void CG_DrawOverlayMiddle(qhandle_t handle, float fAlpha);
-    void CG_DrawOverlayFullScreen(qhandle_t handle, float fAlpha);
     void CG_DrawZoomOverlay();
+    qboolean CG_LegacyUI(void); // Added in MoH Arena
     void CG_HudDrawShader(int iInfo);
     void CG_HudDrawFont(int iInfo);
     void CG_RefreshHudDrawElements();
     void CG_HudDrawElements();
     void CG_InitializeObjectives();
-    void CG_DrawObjectives();
+    void CG_UpdateCrosshair(void);
+    void CG_CrosshairMiddle(float *x, float *y);
     void CG_Draw2D(void);
-    void CG_SyncModernHudCvars(void);
-    void CG_HudSetCached(const char *name, const char *value);
-    void CG_HudPushCacheReset(void);
-    // Added in MoH Arena: qtrue when the game was started with the modern UI (ui_legacy 0)
-    qboolean CG_ModernUI(void);
-    qboolean CG_UseModernHudPack(void);
+
+    //
+    // cg_hitmarker.c (Added; Project: Omaha's)
+    //
+    void     CG_Hitmarker_RegisterCvars(void);
+    void     CG_Hitmarker_RegisterSound(void);
+    qboolean CG_Hitmarker_Hit(void);
+    void     CG_Hitmarker_Draw(void);
+
+    //
+    // cg_followeyes.c (Added in Reloaded)
+    //
+    extern cvar_t *cg_spectatefirstperson;
+    void           CG_FollowEyes_Init(void);
+    void           CG_FollowEyes_ParseServerinfo(const char *info); // Added in MoH Arena
+    void           CG_FollowEyes_Snapshot(snapshot_t *snap);
+    void           CG_FollowEyes_Shot(const vec3_t start, const vec3_t end);
+    void           CG_FollowEyes_Blast(const vec3_t origin);
+    const playerState_t *CG_FollowEyes_PlayerState(void);
+    float                CG_FollowEyes_VMAnimStart(int changed, qboolean *newView);
 
     //
     // cg_draw.c
     //
-    void CG_AddLagometerFrameInfo(void);
-    void CG_AddLagometerSnapshotInfo(snapshot_t *snap);
     void CG_CenterPrint(const char *str, int y, int charWidth);
     void CG_DrawHead(float x, float y, float w, float h, int clientNum, vec3_t headAngles);
     void CG_DrawActive(stereoFrame_t stereoView);
@@ -883,7 +849,7 @@ extern "C" {
     void     CG_PushMenuTeamSelect_f(void);
     void     CG_PushMenuWeaponSelect_f(void);
     void     CG_UseWeaponClass_f(void);
-    void     CG_UsePrimaryWeapon_f(void); /* Added in Omaha */
+    void     CG_UsePrimaryWeapon_f(void);
     void     CG_NextWeapon_f(void);
     void     CG_PrevWeapon_f(void);
     void     CG_UseLastWeapon_f(void);
@@ -1005,10 +971,6 @@ qboolean CG_LightStyleColor(int style, int realtime, vec4_t color, qboolean clam
     void CG_PrepScoreBoardInfo();
     void CG_ParseScores();
     void CG_InitScoresAPI(clientGameExport_t *cge);
-    /* Added in Omaha: silent team-score refresh for modern HUD Allied/Axis strip. */
-    void CG_RequestHudTeamScoresSilent(void);
-    /* Added in MoH Arena: asks for one score reply after an event, see cg_scoreboard.cpp. */
-    void CG_HudTeamScoresWanted(void);
 
     //
     // cg_specialfx.cpp
@@ -1026,9 +988,6 @@ qboolean CG_LightStyleColor(int style, int realtime, vec4_t color, qboolean clam
     //
     // cg_ui.cpp
     void CG_MessageMode_f(void);
-    void CG_MessageMode_All_f(void);
-    void CG_MessageMode_Team_f(void);
-    void CG_MessageMode_Private_f(void);
     void CG_MessageSingleAll_f(void);
     void CG_MessageSingleTeam_f(void);
     void CG_MessageSingleClient_f(void);
@@ -1040,6 +999,7 @@ qboolean CG_LightStyleColor(int style, int realtime, vec4_t color, qboolean clam
     void CG_InstaMessageGroupE_f(void);
     void CG_HudPrint_f(void);
 
+    int      CG_InstaMessageGroups(void);
     qboolean CG_CheckCaptureKey(int key, qboolean down, unsigned int time);
 
     //

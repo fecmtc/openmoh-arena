@@ -16,11 +16,15 @@ on:
       environment:
         required: true
         type: string
+      # a version tag (v1.0.1) for a release build, cmake/version.cmake's PRODUCT_RELEASE_TAG; empty for the others
+      release-tag:
+        required: false
+        type: string
+        default: ''
         
 env:
   # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
   BUILD_TYPE: RelWithDebInfo
-  RELEASE_STAGE: ${{ vars.RELEASE_STAGE || 'unstable' }}
 
 jobs:
   build:
@@ -156,7 +160,7 @@ jobs:
         -DBUILD_RENDERER_VULKAN=ON \
         -DVulkanHeaders_DIR='${{github.workspace}}/thirdparties/Vulkan-Headers/install/share/cmake/VulkanHeaders' \
         -DGIT_REVISION_BUILD_NUMBER=${{ github.run_number }} \
-        -DPRODUCT_VERSION_STAGE='${{ env.RELEASE_STAGE }}'" >> $GITHUB_ENV
+        ${{ inputs.release-tag != '' && format('-DPRODUCT_RELEASE_TAG={0}', inputs.release-tag) || '' }}" >> $GITHUB_ENV
 
     - name: Configure CMake
       working-directory: ${{github.workspace}}

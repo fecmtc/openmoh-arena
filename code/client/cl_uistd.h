@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #pragma once
 
+// Added in MoH Arena: the stock HUD's stat bars (ui_legacy 1)
 typedef enum {
     L_STATBAR_NONE,
     L_STATBAR_HORIZONTAL,
@@ -37,34 +38,33 @@ typedef enum {
     L_STATBAR_HEADING_SPINNER
 } statbar_orientation_t;
 
-extern Event EV_ClearInvItemReference;
-
 class UIFakkLabel : public UILabel
 {
 protected:
-    SafePtr<inventory_item_t> m_lastitem;
-    int                       m_lastitemindex;
-    int                       m_stat;
-    int                       m_stat_alpha;
-    int                       m_stat_configstring;
-    int                       m_maxstat;
-    int                       m_itemindex;
-    int                       m_inventoryrendermodelindex;
-    str                       m_sDrawModelName;
-    qboolean                  m_rendermodel;
-    statbar_orientation_t     m_statbar_or;
-    float                     m_statbar_min;
-    float                     m_statbar_max;
-    float                     m_lastfrac;
-    float                     m_flashtime;
-    vec3_t                    m_offset;
-    vec3_t                    m_rotateoffset;
-    vec3_t                    m_angles;
-    float                     m_scale;
-    str                       m_anim;
-    UIReggedMaterial         *m_statbar_material;
-    UIReggedMaterial         *m_statbar_material_flash;
-    UIReggedMaterial         *m_statbar_material_marker;
+    // Added in MoH Arena: the stock HUD's stat labels and bars
+    int                   m_stat;
+    int                   m_stat_alpha;
+    int                   m_stat_configstring;
+    int                   m_maxstat;
+    int                   m_itemindex;
+    statbar_orientation_t m_statbar_or;
+    float                 m_statbar_min;
+    float                 m_statbar_max;
+    float                 m_lastfrac;
+    float                 m_flashtime;
+    bool                  m_statbar_tile; // statbar_tileshader's: the picture tiled, not stretched
+    UIReggedMaterial     *m_statbar_material;
+    UIReggedMaterial     *m_statbar_material_flash;
+    UIReggedMaterial     *m_statbar_material_marker;
+
+    qboolean m_rendermodel;
+    vec3_t   m_offset;
+    vec3_t   m_rotateoffset;
+    vec3_t   m_angles;
+    float    m_scale;
+    str      m_anim;
+    bool     m_modelaspect; // Added: the model's view as wide as the label (modelaspect)
+    bool     m_modelstudio; // Added: lit by a studio's light, not the map's (modelstudio)
 
 public:
     CLASS_PROTOTYPE(UIFakkLabel);
@@ -76,9 +76,6 @@ public:
     void LayoutPlayerStatConfigstring(Event *ev);
     void LayoutMaxPlayerStat(Event *ev);
     void LayoutItemIndex(Event *ev);
-    void InventoryRenderModelIndex(Event *ev);
-    void LayoutModelName(Event *ev);
-    void ClearInvItemReference(Event *ev);
     void LayoutStatbar(Event *ev);
     void LayoutStatbarShader(Event *ev);
     void LayoutStatbarTileShader(Event *ev);
@@ -94,6 +91,8 @@ public:
     void LayoutRenderModelAngles(Event *ev);
     void LayoutRenderModelScale(Event *ev);
     void LayoutRenderModelAnim(Event *ev);
+    void LayoutRenderModelAspect(Event *ev); // Added
+    void LayoutRenderModelStudio(Event *ev); // Added
 
     void DrawStatbar(float frac);
     void DrawStatCircle(float frac);
@@ -102,6 +101,14 @@ public:
     void DrawStatCompass(float frac);
     void DrawStatSpinner(float frac);
     void StatCircleTexCoord(float fAng, vec3_t vTexCoord);
+    void DrawHudStat(void);              // Added in MoH Arena
+    void DrawHudText(const char *text); // Added in MoH Arena
 
     void Draw(void) override;
+    // Added: kept by the draw cache when drawn as a UILabel (no stat, item or model)
+    bool CacheDraw(void) override
+    {
+        return m_stat_alpha == -1 && m_stat == -1 && m_itemindex == -1 && m_stat_configstring == -1
+            && !m_rendermodel && m_statbar_or == L_STATBAR_NONE;
+    }
 };

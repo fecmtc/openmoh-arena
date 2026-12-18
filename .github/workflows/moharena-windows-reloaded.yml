@@ -3,7 +3,7 @@
 # Added in MoH Arena
 #
 # The Windows x64 build of the mohaa-reloaded branch, with the MoH Arena
-# native bridge: MoHAA-Reloaded's Vulkan renderer linked into the exe (so
+# native bridge: MoH Reloaded's Vulkan renderer linked into the exe (so
 # the hash the launcher checks covers it), SDL3 and OpenAL Soft (loaded when
 # the game runs, s_backend openal). The same toolchain as
 # moharena-windows.yml and shared-build-windows.yml. No modern UI (it is

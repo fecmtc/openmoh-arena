@@ -21,9 +21,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 // Added in MoH Arena: the modern UI's entry points for a build without it
-// (MOHARENA_MODERN_UI off, cmake/client.cmake). ui_legacy is always 1 then
-// (MoHArena_InitUIMode), so the original UI does everything: these say "legacy"
-// where asked, and otherwise do nothing.
+// (MOHARENA_MODERN_UI off, cmake/client.cmake). The modern UI is never on then
+// (MoHArena_InitUIMode; ui_legacy picks the Reloaded UI or the stock HUD, MoHArena_LegacyUI),
+// so the Reloaded UI does everything: these say "legacy" where asked, and otherwise do nothing.
 
 #include "client.h"
 #include "cl_uirender.h"

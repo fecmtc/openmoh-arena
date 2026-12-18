@@ -29,7 +29,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "cg_local.h"
 #include "cg_radar.h"
+#include "cg_remotepredict.h"
+#include "cg_viewkick.h"
 #include "../corepp/tiki.h"
+
+// Added: the server time of the snapshot before the one being moved to, for
+// centity_t's unseenBefore
+static int cg_prevSnapTime;
 
 /*
 ==================
@@ -42,6 +48,8 @@ static void CG_ResetEntity(centity_t *cent)
     int      i;
 
     VectorCopy(cent->currentState.origin, cent->lerpOrigin);
+    // Added: the collision position too, read before this frame's entities are placed
+    VectorCopy(cent->currentState.origin, cent->netLerpOrigin);
 
     VectorCopy(cent->currentState.angles, cent->lerpAngles);
 
@@ -97,6 +105,8 @@ static void CG_ResetEntity(centity_t *cent)
     cent->usageIndexLast      = 0;
     cent->bFootOnGround_Left  = qtrue;
     cent->bFootOnGround_Right = qtrue;
+    // Added
+    cent->unseenBefore = cg_prevSnapTime;
 
     if (cent->currentState.eType == ET_PLAYER) {
         CG_ResetPlayerEntity(cent);
@@ -146,6 +156,8 @@ void CG_SetInitialSnapshot(snapshot_t *snap)
     entityState_t *state;
 
     cg.snap = snap;
+    // Added: the animations under way in the first snapshot began before we came
+    cg_prevSnapTime = snap->serverTime;
 
     // sort out solid entities
     CG_BuildSolidList();
@@ -191,6 +203,11 @@ static void CG_TransitionSnapshot(qboolean differentServer)
     // execute any server string commands before transitioning entities
     CG_ExecuteNewServerCommands(cg.nextSnap->serverCommandSequence, differentServer);
 
+    // A server-count change can rewind time without reloading cgame.
+    if ((cg.snap->snapFlags ^ cg.nextSnap->snapFlags) & SNAPFLAG_SERVERCOUNT) {
+        CG_RP_ServerRestart();
+    }
+
     // clear the currentValid flag for all entities in the existing snapshot
     for (i = 0; i < cg.snap->numEntities; i++) {
         cent               = &cg_entities[cg.snap->entities[i].number];
@@ -200,6 +217,8 @@ static void CG_TransitionSnapshot(qboolean differentServer)
     // move nextSnap to snap and do the transitions
     oldFrame = cg.snap;
     cg.snap  = cg.nextSnap;
+    // Added
+    cg_prevSnapTime = oldFrame->serverTime;
 
     // FAKK: Commented out to make our stuff work
     // cg_entities[ cg.snap->ps.clientNum ].interpolate = qfalse;
@@ -275,6 +294,7 @@ static void CG_SetNextSnap(snapshot_t *snap)
     entityState_t *es;
     centity_t     *cent;
 
+    CG_ViewKick_Transition(cg.snap);
     cg.nextSnap = snap;
 
     cg_entities[cg.snap->ps.clientNum].interpolate = qtrue;
@@ -335,7 +355,7 @@ static void CG_SetNextSnap(snapshot_t *snap)
 ========================
 CG_ReadNextSnapshot
 
-This is the only place new snapshots are requested
+This requests snapshots for interpolation. Remote prediction can read ahead.
 This may increment cgs.processedSnapshotNum multiple
 times if the client system fails to return a
 valid snapshot.
@@ -365,10 +385,15 @@ static snapshot_t *CG_ReadNextSnapshot(void)
         // try to read the snapshot from the client system
         cgs.processedSnapshotNum++;
         r = cgi.GetSnapshot(cgs.processedSnapshotNum, dest);
+        // FollowEyes can rewrite a spectator's player state. Ordinary snapshots
+        // keep the prediction inputs intact (usageIndex and walking are unused).
+        cg.readSnapshot = r && !(dest->ps.pm_flags & PMF_SPECTATING) ? dest : NULL;
 
         // if it succeeded, return
         if (r) {
-            CG_AddLagometerSnapshotInfo(dest);
+            // Added in Reloaded
+            //  a followed player watched through their eyes on any server (cg_spectatefirstperson)
+            CG_FollowEyes_Snapshot(dest);
             return dest;
         }
 
@@ -376,9 +401,6 @@ static snapshot_t *CG_ReadNextSnapshot(void)
         // never arrived, or  is so old that its entities
         // have been shoved off the end of the circular
         // buffer in the client system.
-
-        // record as a dropped packet
-        CG_AddLagometerSnapshotInfo(NULL);
 
         // If there are additional snapshots, continue trying to
         // read them.
@@ -410,11 +432,13 @@ of an interpolating one)
 void CG_ProcessSnapshots(void)
 {
     snapshot_t *snap;
-    int         n;
+    int         n, serverTime;
     qboolean    differentServer;
 
+    cg.readSnapshot = NULL;
+
     // see what the latest snapshot the client system has is
-    cgi.GetCurrentSnapshotNumber(&n, &cg.latestSnapshotTime);
+    cgi.GetCurrentSnapshotNumber(&n, &serverTime);
     if (n != cg.latestSnapshotNum) {
         if (n < cg.latestSnapshotNum) {
             // this should never happen

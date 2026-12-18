@@ -25,296 +25,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "cg_local.h"
 
-static qboolean CG_Scoreboard_UseModern(void)
-{
-    return CG_UseModernHudPack();
-}
-
-/*
- * Added in Omaha: publish Allied/Axis team totals for the modern HUD score strip.
- * scoreField is the mode's real score (round wins or team kills); atoi skips a
- * trailing " Wins" suffix used on round-mode headers.
- */
-static void CG_Hud_SetTeamScoreCvar(int team, const char *scoreField)
-{
-    char buf[32];
-
-    if (!scoreField) {
-        scoreField = "0";
-    }
-    Com_sprintf(buf, sizeof(buf), "%d", atoi(scoreField));
-    if (team == TEAM_ALLIES) {
-        CG_HudSetCached("ui_om_hud_allied_score", buf);
-    } else if (team == TEAM_AXIS) {
-        CG_HudSetCached("ui_om_hud_axis_score", buf);
-    }
-}
-
-/*
- * Added in MoH Arena: something happened that changes what the HUD shows from a
- * score reply, so the next call of CG_RequestHudTeamScoresSilent asks for one.
- */
-static qboolean cg_hudTeamScoresWanted = qtrue;
-
-void CG_HudTeamScoresWanted(void)
-{
-    cg_hudTeamScoresWanted = qtrue;
-}
-
-/*
- * Added in MoH Arena: whether the HUD may ask for the scores on a timer, as it
- * did before. That is harmless on a server whose info says sv_floodProtect is 0,
- * and it is wanted with ui_om_hud_score_poll 1, which is meant for a client that
- * only watches, such as a match camera.
- */
-static qboolean CG_HudTeamScoresOnTimer(void)
-{
-    static cvar_t *poll = NULL;
-    const char    *flood;
-
-    if (!poll) {
-        poll = cgi.Cvar_Get("ui_om_hud_score_poll", "0", 0);
-    }
-    if (poll && poll->integer) {
-        return qtrue;
-    }
-    flood = Info_ValueForKey(CG_ConfigString(CS_SERVERINFO), "sv_floodProtect");
-    return flood[0] && !atoi(flood);
-}
-
-/*
- * Added in Omaha: request scores without opening the scoreboard. Reuses the retail
- * 2s throttle on cg.scoresRequestTime so TAB and the HUD strip share one budget.
- *
- * Changed in MoH Arena: no request on a timer on a server with flood protection.
- * With sv_floodProtect the server drops every command that a client sends within
- * one second of its command before. A request every two seconds therefore cost
- * the player about every second command of their own: the reload key did
- * nothing, a chat line never arrived. The HUD now asks once when something
- * happened that changes what it shows from a reply: the first frame on a map, a
- * server restart (a new round), the player's own death, and the player joining a
- * team. Between two replies the client marks the dead from the death messages
- * (UIR_Scoreboard_MarkDeadByName), and the total of the player's own team comes
- * with every snapshot.
- */
-void CG_RequestHudTeamScoresSilent(void)
-{
-    static qboolean wasPlaying = qfalse;
-    static int      lastTeam   = TEAM_NONE;
-
-    if (cgs.gametype <= GT_FFA) {
-        return;
-    }
-
-    if (cg.snap) {
-        const playerState_t *ps      = &cg.snap->ps;
-        const qboolean       playing = !(ps->pm_flags & PMF_SPECTATING) && ps->stats[STAT_HEALTH] > 0;
-
-        if (wasPlaying && !playing) {
-            // the player died
-            cg_hudTeamScoresWanted = qtrue;
-        }
-        if (playing && ps->stats[STAT_TEAM] != lastTeam) {
-            // the player joined a team
-            lastTeam               = ps->stats[STAT_TEAM];
-            cg_hudTeamScoresWanted = qtrue;
-        }
-        wasPlaying = playing;
-    }
-    if (!cg.scoresRequestTime) {
-        // nothing was asked for on this map yet
-        cg_hudTeamScoresWanted = qtrue;
-    }
-
-    if (cg.scoresRequestTime && cg.scoresRequestTime + 2000 >= cg.time) {
-        return;
-    }
-    if (!cg_hudTeamScoresWanted && !CG_HudTeamScoresOnTimer()) {
-        return;
-    }
-    cg_hudTeamScoresWanted = qfalse;
-    cg.scoresRequestTime   = cg.time;
-    cgi.SendClientCommand("score");
-}
-
-static void CG_Scoreboard_FormatKd(const char *killsStr, const char *deathsStr, char *out, int outSize)
-{
-    int kills;
-    int deaths;
-
-    if (!out || outSize <= 0) {
-        return;
-    }
-    kills  = killsStr ? atoi(killsStr) : 0;
-    deaths = deathsStr ? atoi(deathsStr) : 0;
-    if (deaths < 1) {
-        deaths = 1;
-    }
-    Com_sprintf(out, outSize, "%.2f", (float)kills / (float)deaths);
-}
-
-static void CG_Scoreboard_ColorToHex(const float *rgba, char *out, int outSize)
-{
-    int r, g, b, a;
-
-    if (!out || outSize < 10 || !rgba) {
-        if (out && outSize > 0) {
-            out[0] = 0;
-        }
-        return;
-    }
-    r = (int)(rgba[0] * 255.0f + 0.5f);
-    g = (int)(rgba[1] * 255.0f + 0.5f);
-    b = (int)(rgba[2] * 255.0f + 0.5f);
-    a = (int)(rgba[3] * 255.0f + 0.5f);
-    Com_sprintf(out, outSize, "#%02X%02X%02X%02X", r, g, b, a);
-}
-
-/*
- * Added in Omaha: modern scoreboard row fill from parse backColor only.
- * Team chrome (Allies/Axis banners) is colored in XML, not per-player fills.
- */
-static void CG_Scoreboard_ModernRowFill(char *out, int outSize, int clientTeam, const float *backColor)
-{
-    (void)clientTeam;
-    CG_Scoreboard_ColorToHex(backColor, out, outSize);
-}
-
-
-static void CG_Scoreboard_BeginModernParse(void)
-{
-    uir_scoreboard_meta_t meta;
-    int                   i;
-
-    if (!CG_Scoreboard_UseModern() || !cgi.UIR_Scoreboard_Clear) {
-        return;
-    }
-
-    memset(&meta, 0, sizeof(meta));
-    meta.gametype  = cgs.gametype;
-    meta.teamMode  = cgs.gametype > GT_FFA ? qtrue : qfalse;
-    meta.roundMode = cgs.gametype >= GT_TEAM_ROUNDS ? qtrue : qfalse;
-    Q_strncpyz(meta.deathsColLabel, cgs.gametype > GT_TEAM ? "Total" : "Deaths", sizeof(meta.deathsColLabel));
-
-    if (cgs.gametype == GT_TOW) {
-        for (i = 0; i < 5; i++) {
-            cvar_t *cv;
-            cv = cgi.Cvar_Find(va("tow_allied_obj%i", i + 1));
-            meta.towAlliedObj[i] = cv ? cv->integer : 0;
-            cv = cgi.Cvar_Find(va("tow_axis_obj%i", i + 1));
-            meta.towAxisObj[i] = cv ? cv->integer : 0;
-        }
-    }
-    if (cgs.gametype == GT_LIBERATION) {
-        cvar_t *cv;
-        cv = cgi.Cvar_Find("scoreboard_toggle1");
-        meta.libToggle1 = cv ? cv->integer : 0;
-        cv = cgi.Cvar_Find("scoreboard_toggle2");
-        meta.libToggle2 = cv ? cv->integer : 0;
-    }
-
-    cgi.UIR_Scoreboard_Clear();
-    cgi.UIR_Scoreboard_SetMeta(&meta);
-}
-
-static void CG_Scoreboard_EndModernParse(int entryCount)
-{
-    (void)entryCount;
-    if (!CG_Scoreboard_UseModern() || !cgi.UIR_Scoreboard_NotifyChanged) {
-        return;
-    }
-    cgi.UIR_Scoreboard_NotifyChanged();
-}
-
-static void CG_Scoreboard_AddModernRow(
-    int         clientNum,
-    int         clientTeam,
-    qboolean    isHeader,
-    qboolean    isSpectator,
-    qboolean    isDead,
-    const char *slot,
-    const char *name,
-    const char *kills,
-    const char *deaths,
-    const char *time,
-    const char *ping,
-    const float *textColor,
-    const float *backColor
-)
-{
-    uir_scoreboard_row_t row;
-
-    if (!CG_Scoreboard_UseModern() || !cgi.UIR_Scoreboard_AddRow) {
-        return;
-    }
-
-    if (clientNum == -2) {
-        return;
-    }
-    if (isSpectator && isHeader) {
-        return;
-    }
-
-    memset(&row, 0, sizeof(row));
-    row.clientNum = clientNum;
-    row.isHeader  = isHeader;
-    row.isSpectator = isSpectator && !isHeader;
-    /* Added in Omaha: expose dead flag for modern XML (not retail textColor). */
-    row.isDead = isDead && !isHeader && !row.isSpectator;
-
-    if (isHeader || clientNum < 0) {
-        row.kind = UIR_SCORE_ROW_HEADER;
-    } else {
-        row.kind = UIR_SCORE_ROW_PLAYER;
-    }
-
-    if (slot) {
-        Q_strncpyz(row.slot, slot, sizeof(row.slot));
-    }
-    // Added in MoH Arena: the Allied Assault scoreboard has no number column,
-    //  so its rows come without one. The modern scoreboard shows the player's
-    //  number in every game.
-    if (!row.slot[0] && row.kind == UIR_SCORE_ROW_PLAYER) {
-        Com_sprintf(row.slot, sizeof(row.slot), "%i", clientNum);
-    }
-    if (name) {
-        Q_strncpyz(row.name, name, sizeof(row.name));
-    } else if (isHeader && slot && slot[0]) {
-        Q_strncpyz(row.name, slot, sizeof(row.name));
-    }
-    if (kills) {
-        Q_strncpyz(row.kills, kills, sizeof(row.kills));
-    }
-    if (deaths) {
-        Q_strncpyz(row.deaths, deaths, sizeof(row.deaths));
-    }
-    if (time) {
-        Q_strncpyz(row.time, time, sizeof(row.time));
-    }
-    if (ping) {
-        Q_strncpyz(row.ping, ping, sizeof(row.ping));
-    }
-
-    if (row.kind == UIR_SCORE_ROW_PLAYER) {
-        CG_Scoreboard_FormatKd(row.kills, row.deaths, row.kd, sizeof(row.kd));
-    }
-
-    if (clientTeam == TEAM_ALLIES) {
-        Q_strncpyz(row.team, "allies", sizeof(row.team));
-    } else if (clientTeam == TEAM_AXIS) {
-        Q_strncpyz(row.team, "axis", sizeof(row.team));
-    } else if (row.isSpectator || clientTeam == TEAM_SPECTATOR) {
-        Q_strncpyz(row.team, "spectator", sizeof(row.team));
-    } else {
-        Q_strncpyz(row.team, "none", sizeof(row.team));
-    }
-
-    CG_Scoreboard_ColorToHex(textColor, row.textColor, sizeof(row.textColor));
-    CG_Scoreboard_ModernRowFill(row.rowFill, sizeof(row.rowFill), clientTeam, backColor);
-
-    cgi.UIR_Scoreboard_AddRow(&row);
-}
-
 void CG_GetScoreBoardColor(float *fR, float *fG, float *fB, float *fA)
 {
     *fR = 0.0f;
@@ -453,6 +163,28 @@ const char *CG_GetColumnName_ver_6(int iColumnNum, int *iColumnWidth)
     return pszReturnString;
 }
 
+// Added: the scoreboard as the Competitive HUD wants it (cg_hudstyle 1, the
+// client's cl_uicomp.cpp): ui_hud_sb "<Allies' score> <Axis' score> <a 0 or
+// 1 a client: dead>"
+static int  cg_sbScore[2];
+static char cg_sbDead[MAX_CLIENTS + 1];
+
+static void CG_HudScoreEntry(int clientNum, int team, qboolean dead, const char *score)
+{
+    if (clientNum == -1 && (team == TEAM_ALLIES || team == TEAM_AXIS)) {
+        cg_sbScore[team == TEAM_AXIS] = atoi(score);
+    } else if (clientNum >= 0 && clientNum < MAX_CLIENTS) {
+        cg_sbDead[clientNum] = dead ? '1' : '0';
+    }
+}
+
+// Added: a client's name for the scores, "" for a number no client has (the
+// numbers are the server's)
+static const char *CG_ScoreName(int clientNum)
+{
+    return clientNum >= 0 && clientNum < MAX_CLIENTS ? cg.clientinfo[clientNum].name : "";
+}
+
 void CG_ParseScores_ver_15()
 {
     int      i;
@@ -568,15 +300,8 @@ void CG_ParseScores_ver_15()
         cgi.Cvar_Set("scoreboard_toggle2", va("%i", (int)atof(cgi.Argv(iCurrentEntry++))));
     }
 
-    CG_Scoreboard_BeginModernParse();
-
-    {
-        qboolean inSpectatorSection = qfalse;
-
-        for (i = 0; i < iEntryCount; ++i) {
-            qboolean isSpectator = qfalse;
-            bIsHeader = qfalse;
-            bIsDead   = qfalse;
+    for (i = 0; i < iEntryCount; ++i) {
+        bIsHeader = qfalse;
         if (cgs.gametype > GT_FFA) {
             iClientNum  = atoi(cgi.Argv(iCurrentEntry + iDatumCount * i));
             iClientTeam = atoi(cgi.Argv(1 + iCurrentEntry + iDatumCount * i));
@@ -630,23 +355,18 @@ void CG_ParseScores_ver_15()
                 szString3[0] = 0;
             } else {
                 Q_strncpyz(szString2, va("%i", iClientNum), sizeof(szString2));
-                Q_strncpyz(szString3, cg.clientinfo[iClientNum].name, sizeof(szString3));
+                Q_strncpyz(szString3, CG_ScoreName(iClientNum), sizeof(szString3));
             }
 
             Q_strncpyz(szString4, cgi.Argv(2 + iCurrentEntry + iDatumCount * i), sizeof(szString4));
             Q_strncpyz(szString5, cgi.Argv(3 + iCurrentEntry + iDatumCount * i), sizeof(szString5));
             Q_strncpyz(szString6, cgi.Argv(4 + iCurrentEntry + iDatumCount * i), sizeof(szString6));
             Q_strncpyz(szString7, cgi.Argv(5 + iCurrentEntry + iDatumCount * i), sizeof(szString7));
-
-            // Changed in MoH Arena: the team scores of the modern HUD are written in the modern UI only
-            /* Added in Omaha: cache real team score (m_teamwins) before " Wins" suffix. */
-            if (CG_ModernUI() && bIsHeader && (iClientTeam == TEAM_ALLIES || iClientTeam == TEAM_AXIS)) {
-                CG_Hud_SetTeamScoreCvar(iClientTeam, szString4);
-            }
+            CG_HudScoreEntry(iClientNum, iClientTeam, bIsDead, szString4);
 
             if (cgs.gametype >= GT_TEAM_ROUNDS && iClientNum == -1
                 && (iClientTeam == TEAM_ALLIES || iClientTeam == TEAM_AXIS)) {
-                strcat(szString4, va(" %s", cgi.LV_ConvertString("Wins")));
+                Q_strcat(szString4, sizeof(szString4), va(" %s", cgi.LV_ConvertString("Wins")));
                 szString5[0] = 0;
             }
 
@@ -672,17 +392,11 @@ void CG_ParseScores_ver_15()
             if (bIsDead) {
                 pItemTextColor = vDeadTextColorDead;
             }
-
-            if (iClientNum == -1 && iClientTeam == TEAM_SPECTATOR) {
-                inSpectatorSection = qtrue;
-            }
-            isSpectator = inSpectatorSection && iClientNum >= 0;
         } else {
-            iClientTeam = TEAM_FREEFORALL;
             iClientNum = atoi(cgi.Argv(iCurrentEntry + iDatumCount * i));
             if (iClientNum >= 0) {
                 Q_strncpyz(szString2, va("%i", iClientNum), sizeof(szString2));
-                Q_strncpyz(szString3, cg.clientinfo[iClientNum].name, sizeof(szString3));
+                Q_strncpyz(szString3, CG_ScoreName(iClientNum), sizeof(szString3));
                 Q_strncpyz(szString4, cgi.Argv(1 + iCurrentEntry + iDatumCount * i), sizeof(szString4));
                 Q_strncpyz(szString5, cgi.Argv(2 + iCurrentEntry + iDatumCount * i), sizeof(szString5));
                 Q_strncpyz(szString6, cgi.Argv(3 + iCurrentEntry + iDatumCount * i), sizeof(szString6));
@@ -692,11 +406,9 @@ void CG_ParseScores_ver_15()
                 if (iClientNum == -3) {
                     Q_strncpyz(szString2, cgi.LV_ConvertString("Players"), sizeof(szString2));
                     bIsHeader = qtrue;
-                    inSpectatorSection = qfalse;
                 } else if (iClientNum == -2) {
                     Q_strncpyz(szString2, cgi.LV_ConvertString("Spectators"), sizeof(szString2));
                     bIsHeader = qtrue;
-                    inSpectatorSection = qtrue;
                 } else {
                     // unknown
                     szString3[0] = 0;
@@ -714,8 +426,6 @@ void CG_ParseScores_ver_15()
                 pItemTextColor = vNoTeamTextColor;
                 pItemBackColor = vNoTeamBackColor;
             }
-
-            isSpectator = inSpectatorSection && iClientNum >= 0;
         }
 
         cgi.UI_SetScoreBoardItem(
@@ -732,27 +442,9 @@ void CG_ParseScores_ver_15()
             pItemBackColor,
             bIsHeader
         );
-
-        CG_Scoreboard_AddModernRow(
-            iClientNum,
-            iClientTeam,
-            bIsHeader,
-            isSpectator,
-            bIsDead,
-            szString2,
-            szString3,
-            szString4,
-            szString5,
-            szString6,
-            szString7,
-            pItemTextColor,
-            pItemBackColor
-        );
-        }
     }
 
     cgi.UI_DeleteScoreBoardItems(iEntryCount);
-    CG_Scoreboard_EndModernParse(iEntryCount);
 }
 
 void CG_ParseScores_ver_6()
@@ -851,15 +543,8 @@ void CG_ParseScores_ver_6()
         iEntryCount = MAX_CLIENTS;
     }
 
-    CG_Scoreboard_BeginModernParse();
-
-    {
-        qboolean inSpectatorSection = qfalse;
-
-        for (i = 0; i < iEntryCount; ++i) {
-            qboolean isSpectator = qfalse;
-            bIsHeader = qfalse;
-            bIsDead   = qfalse;
+    for (i = 0; i < iEntryCount; ++i) {
+        bIsHeader = qfalse;
         if (cgs.gametype > GT_FFA) {
             iClientNum  = atoi(cgi.Argv(iCurrentEntry + iDatumCount * i));
             iClientTeam = atoi(cgi.Argv(1 + iCurrentEntry + iDatumCount * i));
@@ -894,26 +579,15 @@ void CG_ParseScores_ver_6()
                 // spectating
                 szString2[0] = 0;
             } else {
-                Q_strncpyz(szString2, cg.clientinfo[iClientNum].name, sizeof(szString2));
+                Q_strncpyz(szString2, CG_ScoreName(iClientNum), sizeof(szString2));
             }
 
             Q_strncpyz(szString3, cgi.Argv(2 + iCurrentEntry + iDatumCount * i), sizeof(szString3));
             Q_strncpyz(szString4, cgi.Argv(3 + iCurrentEntry + iDatumCount * i), sizeof(szString4));
             Q_strncpyz(szString5, cgi.Argv(4 + iCurrentEntry + iDatumCount * i), sizeof(szString5));
             Q_strncpyz(szString6, cgi.Argv(5 + iCurrentEntry + iDatumCount * i), sizeof(szString6));
-
-            /*
-             * Added in Omaha: ver6 round headers put m_teamwins in deaths (szString4);
-             * TDM headers put team kills in kills (szString3).
-             */
-            // Changed in MoH Arena: the team scores of the modern HUD are written in the modern UI only
-            if (CG_ModernUI() && bIsHeader && (iClientTeam == TEAM_ALLIES || iClientTeam == TEAM_AXIS)) {
-                if (cgs.gametype >= GT_TEAM_ROUNDS) {
-                    CG_Hud_SetTeamScoreCvar(iClientTeam, szString4);
-                } else {
-                    CG_Hud_SetTeamScoreCvar(iClientTeam, szString3);
-                }
-            }
+            // (a round mode's team line has the wins in a row, then the wins: fgame's BuildTeamInfo_ver6)
+            CG_HudScoreEntry(iClientNum, iClientTeam, bIsDead, iClientNum == -1 && cgs.gametype >= GT_TEAM_ROUNDS ? szString4 : szString3);
 
             if (iClientNum == cg.snap->ps.clientNum) {
                 pItemTextColor = vThisClientTextColor;
@@ -937,16 +611,10 @@ void CG_ParseScores_ver_6()
             if (bIsDead) {
                 pItemTextColor = vDeadTextColorDead;
             }
-
-            if (iClientNum == -1 && iClientTeam == TEAM_SPECTATOR) {
-                inSpectatorSection = qtrue;
-            }
-            isSpectator = inSpectatorSection && iClientNum >= 0;
         } else {
-            iClientTeam = TEAM_FREEFORALL;
             iClientNum = atoi(cgi.Argv(iCurrentEntry + iDatumCount * i));
             if (iClientNum >= 0) {
-                Q_strncpyz(szString2, cg.clientinfo[iClientNum].name, sizeof(szString2));
+                Q_strncpyz(szString2, CG_ScoreName(iClientNum), sizeof(szString2));
                 Q_strncpyz(szString3, cgi.Argv(1 + iCurrentEntry + iDatumCount * i), sizeof(szString3));
                 Q_strncpyz(szString4, cgi.Argv(2 + iCurrentEntry + iDatumCount * i), sizeof(szString4));
                 Q_strncpyz(szString5, cgi.Argv(3 + iCurrentEntry + iDatumCount * i), sizeof(szString5));
@@ -955,11 +623,9 @@ void CG_ParseScores_ver_6()
                 if (iClientNum == -3) {
                     Q_strncpyz(szString2, cgi.LV_ConvertString("Players"), sizeof(szString2));
                     bIsHeader = qtrue;
-                    inSpectatorSection = qfalse;
                 } else if (iClientNum == -2) {
                     Q_strncpyz(szString2, cgi.LV_ConvertString("Spectators"), sizeof(szString2));
                     bIsHeader = qtrue;
-                    inSpectatorSection = qtrue;
                 } else {
                     // unknown
                     szString2[0] = 0;
@@ -977,8 +643,6 @@ void CG_ParseScores_ver_6()
                 pItemTextColor = vNoTeamTextColor;
                 pItemBackColor = vNoTeamBackColor;
             }
-
-            isSpectator = inSpectatorSection && iClientNum >= 0;
         }
 
         cgi.UI_SetScoreBoardItem(
@@ -995,36 +659,22 @@ void CG_ParseScores_ver_6()
             pItemBackColor,
             bIsHeader
         );
-
-        CG_Scoreboard_AddModernRow(
-            iClientNum,
-            iClientTeam,
-            bIsHeader,
-            isSpectator,
-            bIsDead,
-            "",
-            szString2,
-            szString3,
-            szString4,
-            szString5,
-            szString6,
-            pItemTextColor,
-            pItemBackColor
-        );
-        }
     }
 
     cgi.UI_DeleteScoreBoardItems(iEntryCount);
-    CG_Scoreboard_EndModernParse(iEntryCount);
 }
 
 void CG_ParseScores()
 {
+    cg_sbScore[0] = cg_sbScore[1] = -1;
+    memset(cg_sbDead, '0', MAX_CLIENTS);
+    cg_sbDead[MAX_CLIENTS] = 0;
     if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
         CG_ParseScores_ver_15();
     } else {
         CG_ParseScores_ver_6();
     }
+    cgi.Cvar_Set("ui_hud_sb", va("%d %d %s", cg_sbScore[0], cg_sbScore[1], cg_sbDead));
 }
 
 void CG_InitScoresAPI(clientGameExport_t *cge)

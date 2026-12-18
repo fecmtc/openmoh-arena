@@ -165,7 +165,7 @@ vec3_t	bytedirs[NUMVERTEXNORMALS] =
 //==============================================================
 
 int		Q_rand( int *seed ) {
-	*seed = (69069 * *seed + 1);
+	*seed = (int)(69069u * *seed + 1u);
 	return *seed;
 }
 
@@ -175,41 +175,6 @@ float	Q_random( int *seed ) {
 
 float	Q_crandom( int *seed ) {
 	return 2.0 * ( Q_random( seed ) - 0.5 );
-}
-
-
-/*
-grandom
-
-This function produces a random number with a gaussian
-distribution.  This also also known as a normal or bell
-curve distribution; it has a mean value of zero and a
-standard deviation of one.
-*/
-float grandom( void ) {
-	double			v1;
-	double			v2;
-	double			s;
-	float				x1;
-	static float		x2 = 0;
-	static int		toggle = 0;
-
-	if( toggle ) {
-		toggle = 0;
-		return x2;
-	}
-
-	do {
-		v1 = -1.0 + 2.0 * random();
-		v2 = -1.0 + 2.0 * random();
-		s = v1 * v1 + v2 * v2;
-	} while( s >= 1.0 || s == 0 );
-
-	s = sqrtf( -2.0 * log( s ) / s );
-	x1 = v1 * s;
-	x2 = v2 * s;
-	toggle = 1;
-	return x1;
 }
 
 

@@ -919,8 +919,11 @@ const char *G_ClientConnect(int clientNum, qboolean firstTime, qboolean differen
     if ((strcmp(ip, "localhost") != 0)) {
         // check for a password
         value = Info_ValueForKey(userinfo, "password");
-        if (strcmp(sv_privatePassword->string, value) != 0 && *password->string
-            && strcmp(password->string, value) != 0) {
+        // Fixed in Reloaded
+        //  sv_privatePassword only counts when it's set: empty (the default),
+        //  it matched a client sending no password, so anyone got past "password"
+        if (*password->string && strcmp(password->string, value) != 0
+            && (!*sv_privatePassword->string || strcmp(sv_privatePassword->string, value) != 0)) {
             return "Invalid password";
         }
     }
@@ -1091,11 +1094,15 @@ void G_ClientDisconnect(gentity_t *ent)
         ((Player *)ent->entity)->Disconnect();
 
         if (g_iInThinks) {
+            // Dropped in the middle of the frame's entity walk, for example by
+            // "Server command overflow" while an obituary is sent. Removal waits
+            // until the walk ends, and until then this edict stays active and
+            // linked, so it must keep its entity. ~Entity clears ent->entity.
             ent->entity->PostEvent(EV_Remove, 0);
         } else {
             delete ent->entity;
+            ent->entity = NULL;
         }
-        ent->entity = NULL;
 
         G_InitClientPersistant(ent->client);
     }

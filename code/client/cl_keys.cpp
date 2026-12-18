@@ -19,10 +19,10 @@ along with Quake III Arena source code; if not, write to the Free Software
 Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
+#include <string>
 #include "client.h"
+#include "../qcommon/cmd_split.h"
 #include "cl_ui.h"
-#include "cl_uirender.h"
-#include "cl_uimenu_dispatcher.h"
 #include "../uilib/ui_public.h"
 #include "cl_moharena.h" // Added in MoH Arena
 
@@ -40,17 +40,17 @@ qboolean chat_team;
 
 int chat_playerNum;
 
-qboolean key_overstrikeMode;
 
 int    anykeydown;
 qkey_t keys[MAX_KEYS];
+int    key_serial; // Added: changes with every binding set (the Reloaded menu's KEYS draw again)
 qkey_t altkeys[MAX_KEYS];
 qkey_t ctrlkeys[MAX_KEYS];
 
 qboolean menubound[MAX_KEYS];
 
-qboolean alt_down;
-qboolean ctrl_down;
+// Owned by the physical key until its release, even across a rebind.
+static std::string heldBinding[MAX_KEYS];
 
 typedef struct {
     const char *name;
@@ -358,30 +358,6 @@ void Message_Key(int key)
 
 //============================================================================
 
-qboolean Key_GetOverstrikeMode(void)
-{
-    return key_overstrikeMode;
-}
-
-void Key_SetOverstrikeMode(qboolean state)
-{
-    key_overstrikeMode = state;
-}
-
-/*
-===================
-Key_IsDown
-===================
-*/
-qboolean Key_IsDown(int keynum)
-{
-    if (keynum < 0 || keynum >= MAX_KEYS) {
-        return qfalse;
-    }
-
-    return keys[keynum].down;
-}
-
 /*
 ===================
 Key_StringToKeynum
@@ -528,76 +504,25 @@ const char *Key_KeynumToBindString(int keynum)
     return "Unknown Key";
 }
 
-/*
-===================
-Key_SetBinding
-===================
-*/
+static void Key_SetTableBinding(qkey_t *table, int keynum, const char *binding)
+{
+    if (keynum < 0 || keynum >= MAX_KEYS) {
+        return;
+    }
+
+    if (table[keynum].binding) {
+        Z_Free(table[keynum].binding);
+    }
+    table[keynum].binding = CopyString(binding);
+    if (table == keys) {
+        key_serial++; // The KEYS menu reads the ordinary bindings.
+    }
+    cvar_modifiedFlags |= CVAR_ARCHIVE;
+}
+
 void Key_SetBinding(int keynum, const char *binding)
 {
-    if (keynum < 0 || keynum >= MAX_KEYS) {
-        return;
-    }
-
-    // free old bindings
-    if (keys[keynum].binding) {
-        Z_Free(keys[keynum].binding);
-    }
-
-    // allocate memory for new binding
-    keys[keynum].binding = CopyString(binding);
-
-    // consider this like modifying an archived cvar, so the
-    // file write will be triggered at the next oportunity
-    cvar_modifiedFlags |= CVAR_ARCHIVE;
-}
-
-/*
-===================
-Key_SetAltBinding
-===================
-*/
-void Key_SetAltBinding(int keynum, const char *binding)
-{
-    if (keynum < 0 || keynum >= MAX_KEYS) {
-        return;
-    }
-
-    // free old bindings
-    if (altkeys[keynum].binding) {
-        Z_Free(altkeys[keynum].binding);
-    }
-
-    // allocate memory for new binding
-    altkeys[keynum].binding = CopyString(binding);
-
-    // consider this like modifying an archived cvar, so the
-    // file write will be triggered at the next oportunity
-    cvar_modifiedFlags |= CVAR_ARCHIVE;
-}
-
-/*
-===================
-Key_SetCtrlBinding
-===================
-*/
-void Key_SetCtrlBinding(int keynum, const char *binding)
-{
-    if (keynum < 0 || keynum >= MAX_KEYS) {
-        return;
-    }
-
-    // free old bindings
-    if (ctrlkeys[keynum].binding) {
-        Z_Free(ctrlkeys[keynum].binding);
-    }
-
-    // allocate memory for new binding
-    ctrlkeys[keynum].binding = CopyString(binding);
-
-    // consider this like modifying an archived cvar, so the
-    // file write will be triggered at the next oportunity
-    cvar_modifiedFlags |= CVAR_ARCHIVE;
+    Key_SetTableBinding(keys, keynum, binding);
 }
 
 /*
@@ -681,74 +606,23 @@ void Key_GetKeysForCommand(const char *command, int *key1, int *key2)
     }
 }
 
-/*
-===================
-Key_Unbind_f
-===================
-*/
-void Key_Unbind_f(void)
+static void Key_UnbindCommand(const char *name, qkey_t *table)
 {
-    int b;
-
     if (Cmd_Argc() != 2) {
-        Com_Printf("unbind <key> : remove commands from a key\n");
+        Com_Printf("%s <key> : remove commands from a key\n", name);
         return;
     }
-
-    b = Key_StringToKeynum(Cmd_Argv(1));
-    if (b == -1) {
+    const int key = Key_StringToKeynum(Cmd_Argv(1));
+    if (key == -1) {
         Com_Printf("\"%s\" isn't a valid key\n", Cmd_Argv(1));
         return;
     }
-
-    Key_SetBinding(b, "");
+    Key_SetTableBinding(table, key, "");
 }
 
-/*
-===================
-Key_Unaltbind_f
-===================
-*/
-void Key_Unaltbind_f(void)
-{
-    int b;
-
-    if (Cmd_Argc() != 2) {
-        Com_Printf("unaltbind <key> : remove commands from a key\n");
-        return;
-    }
-
-    b = Key_StringToKeynum(Cmd_Argv(1));
-    if (b == -1) {
-        Com_Printf("\"%s\" isn't a valid key\n", Cmd_Argv(1));
-        return;
-    }
-
-    Key_SetAltBinding(b, "");
-}
-
-/*
-===================
-Key_Unctrlbind_f
-===================
-*/
-void Key_Unctrlbind_f(void)
-{
-    int b;
-
-    if (Cmd_Argc() != 2) {
-        Com_Printf("unctrlbind <key> : remove commands from a key\n");
-        return;
-    }
-
-    b = Key_StringToKeynum(Cmd_Argv(1));
-    if (b == -1) {
-        Com_Printf("\"%s\" isn't a valid key\n", Cmd_Argv(1));
-        return;
-    }
-
-    Key_SetCtrlBinding(b, "");
-}
+static void Key_Unbind_f(void)     { Key_UnbindCommand("unbind", keys); }
+static void Key_Unaltbind_f(void)  { Key_UnbindCommand("unaltbind", altkeys); }
+static void Key_Unctrlbind_f(void) { Key_UnbindCommand("unctrlbind", ctrlkeys); }
 
 /*
 ===================
@@ -757,214 +631,138 @@ Key_Unbindall_f
 */
 void Key_Unbindall_f(void)
 {
+    // Existing configs reset only ordinary keys. A full save explicitly
+    // clears all three tables so removed modifier binds stay removed.
+    const bool all = Cmd_Argc() == 2 && !Q_stricmp(Cmd_Argv(1), "all");
     int i;
 
     for (i = 0; i < MAX_KEYS; i++) {
         if (keys[i].binding) {
             Key_SetBinding(i, "");
         }
+        if (all && altkeys[i].binding) {
+            Key_SetTableBinding(altkeys, i, "");
+        }
+        if (all && ctrlkeys[i].binding) {
+            Key_SetTableBinding(ctrlkeys, i, "");
+        }
     }
 }
 
-/*
-===================
-Key_Bind_f
-===================
-*/
-void Key_Bind_f(void)
+// Use an explicit option for scripts the normal config syntax cannot
+// represent. Legacy bind arguments (including backslashes) stay literal.
+static void Key_BindCommand(const char *name, qkey_t *table)
 {
-    int  i, c, b;
-    char cmd[1024];
-
-    c = Cmd_Argc();
-
-    if (c < 2) {
-        Com_Printf("bind <key> [command] : attach a command to a key\n");
+    const int argc = Cmd_Argc();
+    const bool escaped = argc == 4 && !Q_stricmp(Cmd_Argv(1), "-escaped");
+    if (argc < 2) {
+        Com_Printf("%s <key> [command] : attach a command to a key\n", name);
         return;
     }
-    b = Key_StringToKeynum(Cmd_Argv(1));
-    if (b == -1) {
-        Com_Printf("\"%s\" isn't a valid key\n", Cmd_Argv(1));
+    const char *key = Cmd_Argv(escaped ? 2 : 1);
+    const int b = Key_StringToKeynum(key);
+    if (b < 0 || b >= MAX_KEYS) {
+        Com_Printf("\"%s\" isn't a valid key\n", key);
         return;
     }
-
-    if (c == 2) {
-        if (keys[b].binding) {
-            Com_Printf("\"%s\" = \"%s\"\n", Cmd_Argv(1), keys[b].binding);
+    if (argc == 2) {
+        if (table[b].binding) {
+            Com_Printf("\"%s\" = \"%s\"\n", key, table[b].binding);
         } else {
-            Com_Printf("\"%s\" is not bound\n", Cmd_Argv(1));
+            Com_Printf("\"%s\" is not bound\n", key);
         }
-        return;
-    }
-
-    // copy the rest of the command line
-    cmd[0] = 0; // start out with a null string
-    for (i = 2; i < c; i++) {
-        strcat(cmd, Cmd_Argv(i));
-        if (i != (c - 1)) {
-            strcat(cmd, " ");
+    } else if (!escaped) {
+        Key_SetTableBinding(table, b, Cmd_ArgsFrom(2));
+    } else {
+        std::string text;
+        for (const char *p = Cmd_Argv(3); *p; ++p) {
+            if (*p == '\\') {
+                switch (p[1]) {
+                case '\\': text += '\\'; ++p; continue;
+                case 'q':  text += '"';  ++p; continue;
+                case 'n':  text += '\n'; ++p; continue;
+                case 'r':  text += '\r'; ++p; continue;
+                }
+            }
+            text += *p;
         }
+        Key_SetTableBinding(table, b, text.c_str());
     }
-
-    Key_SetBinding(b, cmd);
 }
 
-/*
-===================
-Key_AltBind_f
-===================
-*/
-void Key_AltBind_f(void)
+static void Key_Bind_f(void)     { Key_BindCommand("bind", keys); }
+static void Key_AltBind_f(void)  { Key_BindCommand("altbind", altkeys); }
+static void Key_CtrlBind_f(void) { Key_BindCommand("ctrlbind", ctrlkeys); }
+
+static void Key_WriteBinding(fileHandle_t f, const char *name, int key, const char *text)
 {
-    int  i, c, b;
-    char cmd[1024];
-
-    c = Cmd_Argc();
-
-    if (c < 2) {
-        Com_Printf("altbind <key> [command] : attach a command to a key\n");
+    if (!text || !*text) {
         return;
     }
-    b = Key_StringToKeynum(Cmd_Argv(1));
-    if (b == -1) {
-        Com_Printf("\"%s\" isn't a valid key\n", Cmd_Argv(1));
-        return;
-    }
-
-    if (c == 2) {
-        if (altkeys[b].binding) {
-            Com_Printf("\"%s\" = \"%s\"\n", Cmd_Argv(1), altkeys[b].binding);
-        } else {
-            Com_Printf("\"%s\" is not bound\n", Cmd_Argv(1));
+    const char *keyName = Key_KeynumToString(key);
+    std::string line = name;
+    const bool escaped = strpbrk(text, "\"\r\n") != nullptr;
+    line += escaped ? " -escaped " : " ";
+    line += keyName;
+    line += " \"";
+    if (escaped) {
+        for (const char *p = text; *p; ++p) {
+            switch (*p) {
+            case '\\': line += "\\\\"; break;
+            case '"':  line += "\\q"; break;
+            case '\n': line += "\\n"; break;
+            case '\r': line += "\\r"; break;
+            default:   line += *p; break;
+            }
         }
+    } else {
+        line += text;
+    }
+    line += "\"\n";
+    // A truncated FS_Printf line could swallow the next binding.
+    if (line.size() >= MAXPRINTMSG) {
+        Com_Printf("Skipping overlong %s for %s\n", name, keyName);
         return;
     }
-
-    // copy the rest of the command line
-    cmd[0] = 0; // start out with a null string
-    for (i = 2; i < c; i++) {
-        strcat(cmd, Cmd_Argv(i));
-        if (i != (c - 1)) {
-            strcat(cmd, " ");
+    if (escaped) {
+        // A legacy reader ignores -escaped. It can still pair a single
+        // quoted button by its bare name. Never strip quotes from
+        // arguments or split a script to manufacture a partial binding.
+        const size_t n = text[0] == '"' && text[1] == '+'
+            ? strspn(text + 2, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") : 0;
+        if (n && n < MAX_QPATH && text[n + 2] == '"' && !text[n + 3]) {
+            FS_Printf(f, "%s %s \"%.*s\"\n", name, keyName, (int)n + 1, text + 1);
+        } else if (strcmp(name, "bind")) {
+            // Old unbindall clears only plain keys. Don't leave an
+            // unrelated Alt/Ctrl action in place of an unreadable bind.
+            FS_Printf(f, "un%s %s\n", name, keyName);
         }
     }
-
-    Key_SetAltBinding(b, cmd);
+    FS_Printf(f, "%s", line.c_str());
 }
 
-/*
-===================
-Key_AltBind_f
-===================
-*/
-void Key_CtrlBind_f(void)
-{
-    int  i, c, b;
-    char cmd[1024];
-
-    c = Cmd_Argc();
-
-    if (c < 2) {
-        Com_Printf("ctrlbind <key> [command] : attach a command to a key\n");
-        return;
-    }
-    b = Key_StringToKeynum(Cmd_Argv(1));
-    if (b == -1) {
-        Com_Printf("\"%s\" isn't a valid key\n", Cmd_Argv(1));
-        return;
-    }
-
-    if (c == 2) {
-        if (ctrlkeys[b].binding) {
-            Com_Printf("\"%s\" = \"%s\"\n", Cmd_Argv(1), ctrlkeys[b].binding);
-        } else {
-            Com_Printf("\"%s\" is not bound\n", Cmd_Argv(1));
-        }
-        return;
-    }
-
-    // copy the rest of the command line
-    cmd[0] = 0; // start out with a null string
-    for (i = 2; i < c; i++) {
-        strcat(cmd, Cmd_Argv(i));
-        if (i != (c - 1)) {
-            strcat(cmd, " ");
-        }
-    }
-
-    Key_SetCtrlBinding(b, cmd);
-}
-
-/*
-============
-Key_WriteBindings
-
-Writes lines containing "bind key value"
-============
-*/
 void Key_WriteBindings(fileHandle_t f)
 {
-    int i;
-
-    FS_Printf(f, "unbindall\n");
-
-    for (i = 0; i < MAX_KEYS; i++) {
-        if (keys[i].binding && keys[i].binding[0]) {
-            FS_Printf(f, "bind %s \"%s\"\n", Key_KeynumToString(i), keys[i].binding);
-        }
+    FS_Printf(f, "unbindall all\n");
+    for (int i = 0; i < MAX_KEYS; i++) {
+        Key_WriteBinding(f, "bind", i, keys[i].binding);
+        Key_WriteBinding(f, "altbind", i, altkeys[i].binding);
+        Key_WriteBinding(f, "ctrlbind", i, ctrlkeys[i].binding);
     }
 }
 
-/*
-============
-Key_Bindlist_f
-
-============
-*/
-void Key_Bindlist_f(void)
+static void Key_ListBindings(const qkey_t *table)
 {
-    int i;
-
-    for (i = 0; i < MAX_KEYS; i++) {
-        if (keys[i].binding && keys[i].binding[0]) {
-            Com_Printf("%s \"%s\"\n", Key_KeynumToString(i), keys[i].binding);
+    for (int i = 0; i < MAX_KEYS; i++) {
+        if (table[i].binding && table[i].binding[0]) {
+            Com_Printf("%s \"%s\"\n", Key_KeynumToString(i), table[i].binding);
         }
     }
 }
 
-/*
-============
-Key_AltBindlist_f
-
-============
-*/
-void Key_AltBindlist_f(void)
-{
-    int i;
-
-    for (i = 0; i < MAX_KEYS; i++) {
-        if (altkeys[i].binding && altkeys[i].binding[0]) {
-            Com_Printf("%s \"%s\"\n", Key_KeynumToString(i), altkeys[i].binding);
-        }
-    }
-}
-
-/*
-============
-Key_CtrlBindlist_f
-
-============
-*/
-void Key_CtrlBindlist_f(void)
-{
-    int i;
-
-    for (i = 0; i < MAX_KEYS; i++) {
-        if (ctrlkeys[i].binding && ctrlkeys[i].binding[0]) {
-            Com_Printf("%s \"%s\"\n", Key_KeynumToString(i), ctrlkeys[i].binding);
-        }
-    }
-}
+static void Key_Bindlist_f(void)     { Key_ListBindings(keys); }
+static void Key_AltBindlist_f(void)  { Key_ListBindings(altkeys); }
+static void Key_CtrlBindlist_f(void) { Key_ListBindings(ctrlkeys); }
 
 /*
 ============
@@ -999,7 +797,7 @@ void CL_InitKeyCommands(void)
     Cmd_AddCommand("unbindall", Key_Unbindall_f);
     Cmd_AddCommand("bindlist", Key_Bindlist_f);
     Cmd_AddCommand("altbindlist", Key_AltBindlist_f);
-    Cmd_AddCommand("ctrlbindlist", Key_AltBindlist_f);
+    Cmd_AddCommand("ctrlbindlist", Key_CtrlBindlist_f);
 
     memset(menubound, 0, sizeof(menubound));
 
@@ -1008,48 +806,92 @@ void CL_InitKeyCommands(void)
     }
 }
 
-/*
-===================
-CL_AddKeyUpCommands
-===================
-*/
-void CL_AddKeyUpCommands(int key, char *kb, unsigned time)
+static const char *Key_ButtonBinding(int key)
 {
-    int      i;
-    char     button[1024], *buttonPtr;
-    char     cmd[1024];
-    qboolean keyevent;
+    if (cl_altbindings->integer && (keys[K_ALT].down || keys[K_INS].down)
+        && key != K_ALT && key != K_INS && altkeys[key].binding && *altkeys[key].binding) {
+        return altkeys[key].binding;
+    }
+    if (cl_ctrlbindings->integer && (keys[K_CTRL].down || keys[K_DEL].down)
+        && key != K_CTRL && key != K_DEL && ctrlkeys[key].binding && *ctrlkeys[key].binding) {
+        return ctrlkeys[key].binding;
+    }
+    return keys[key].binding;
+}
 
-    if (!kb) {
+// Cmd_TokenizeString also accepts a quoted command name as the first token.
+static bool Key_IsButton(const char *text)
+{
+    return *text == '+' || (*text == '"' && text[1] == '+');
+}
+
+// Keep comments out of the key/time arguments, but retain the closing
+// slash when requeuing an ordinary statement containing a block comment.
+static const char *Key_NextStatement(const char *&cursor, const char *end, int& length)
+{
+    while (cursor < end && (*cursor == ';' || (unsigned char)*cursor <= ' ')) {
+        ++cursor;
+    }
+    if (cursor == end) {
+        return nullptr;
+    }
+    const char *text = cursor;
+    cmdScan_t scan = {};
+    cursor += Cmd_StatementLength(text, (int)(end - text), &scan);
+    length = Key_IsButton(text) ? scan.comment : (int)(cursor - text) + (*cursor == '/');
+    if (cursor < end) {
+        ++cursor;
+    }
+    return text;
+}
+
+// Leave ordinary bindings on the raw command path, including repeats.
+static bool Key_HasButtons(const char *text)
+{
+    if (Key_IsButton(text)) {
+        return true;
+    }
+    if (!strchr(text, '+')) {
+        return false;
+    }
+    const char *end = text + strlen(text);
+    int length;
+    while (const char *part = Key_NextStatement(text, end, length)) {
+        if (Key_IsButton(part)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Pair each button with its physical key and time. Ordinary statements
+// run on the press only, even if the key is rebound before release.
+static void Key_Buttons(int key, qboolean down, unsigned time)
+{
+    std::string& binding = heldBinding[key];
+    if (binding.empty()) {
         return;
     }
-    keyevent  = qfalse;
-    buttonPtr = button;
-    for (i = 0;; i++) {
-        if (kb[i] == ';' || !kb[i]) {
-            *buttonPtr = '\0';
-            if (button[0] == '+') {
-                // button commands add keynum and time as parms so that multiple
-                // sources can be discriminated and subframe corrected
-                Com_sprintf(cmd, sizeof(cmd), "-%s %i %i\n", button + 1, key, time);
-                Cbuf_AddText(cmd);
-                keyevent = qtrue;
-            } else {
-                if (keyevent) {
-                    // down-only command
-                    Cbuf_AddText(button);
-                    Cbuf_AddText("\n");
-                }
-            }
-            buttonPtr = button;
-            while ((kb[i] <= ' ' || kb[i] == ';') && kb[i] != 0) {
-                i++;
-            }
+    char suffix[48];
+    Com_sprintf(suffix, sizeof(suffix), " %d %u\n", key, time);
+    const char *cursor = binding.c_str();
+    const char *end = cursor + binding.size();
+    std::string line;
+    int length;
+    while (const char *text = Key_NextStatement(cursor, end, length)) {
+        const bool button = Key_IsButton(text);
+        if (!down && !button) {
+            continue;
         }
-        *buttonPtr++ = kb[i];
-        if (!kb[i]) {
-            break;
+        line.assign(text, length);
+        if (!down) {
+            line[*text == '"' ? 1 : 0] = '-';
         }
+        line += button ? suffix : "\n";
+        Cbuf_AddText(line.c_str());
+    }
+    if (!down) {
+        binding.clear();
     }
 }
 
@@ -1064,31 +906,24 @@ Called by the system for both key up and key down events
 */
 void CL_KeyEvent(int key, qboolean down, unsigned time)
 {
-    char *kb;
-    char  cmd[1024];
-
-    // update auto-repeat status and BUTTON_ANY status
-    keys[key].down = down;
-
+    if (key < 0 || key >= MAX_KEYS) {
+        return;
+    }
     if (down) {
-        keys[key].repeats++;
-        if (keys[key].repeats == 1) {
+        if (!keys[key].down) {
             anykeydown++;
         }
+        keys[key].down = qtrue;
+        keys[key].repeats++;
     } else {
-        keys[key].repeats = 0;
-        anykeydown--;
-        if (anykeydown < 0) {
-            anykeydown = 0;
+        if (keys[key].down && anykeydown > 0) {
+            anykeydown--;
         }
-    }
-
-    if ((key == K_ALT || key == K_INS) && cl_altbindings->integer) {
-        alt_down = down;
-    }
-
-    if ((key == K_CTRL || key == K_DEL) && cl_ctrlbindings->integer) {
-        ctrl_down = down;
+        keys[key].down = qfalse;
+        keys[key].repeats = 0;
+        // Capture can change while the button is held. Pair its release
+        // before a menu, scoreboard or cgame can consume the event.
+        Key_Buttons(key, qfalse, time);
     }
 
     // Added in MoH Arena
@@ -1097,45 +932,19 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
         return;
     }
 
-    if (down && !CL_FinishedIntro()) {
-        UI_StartStageKeyEvent();
-        return;
-    }
-
     if (clc.state > CA_DISCONNECTED && cge && !Key_GetCatcher() && cge->CG_CheckCaptureKey(key, down, time)
-        && key != K_ESCAPE) {
-        if (key != K_CONSOLE && (!keys[K_SHIFT].down || key != K_ESCAPE)) {
-            return;
-        }
-    }
-
-    if (key == K_CONSOLE || (keys[K_SHIFT].down && key == K_ESCAPE)) {
-        if (!down) {
-            return;
-        }
-
-        // Changed in MoH Arena: the modern UI always has the console
-        if (UI_ConsoleAllowed()) {
-            UI_ToggleConsole();
-        } else if (clc.state == CA_ACTIVE) {
-            if (cg_gametype->integer) {
-                UI_ToggleDMConsole(300);
-            }
-        }
+        && key != K_ESCAPE && key != K_CONSOLE) {
         return;
     }
 
-    if (down) {
-        if (alt_down && key != K_ALT && key != K_INS) {
-            altkeys[key].down = down;
+    // Changed: the console key alone opens the console, always, as stock (MOHAA.exe 0x4365d7). Not Shift+Esc
+    // (ioquake3's: stock binds Shift to +speed, so walking and Esc gave the console), no ui_console to turn it off
+    // (the chat it opened instead has F6), and once a press (held, its repeats opened and closed the console)
+    if (key == K_CONSOLE) {
+        if (down && keys[key].repeats == 1) {
+            UI_ToggleConsole();
         }
-        if (down && ctrl_down && key != K_CTRL) {
-            ctrlkeys[key].down = down;
-        }
-    }
-
-    if (key != K_DEL) {
-        ctrlkeys[key].down = down;
+        return;
     }
 
     if (key == K_ENTER) {
@@ -1148,6 +957,11 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
         }
     }
 
+    // Added: a right click while the scoreboard shows: its cursor (cl_ui.cpp)
+    if (UI_ScoreboardKey(key, down, time)) {
+        return;
+    }
+
     if (key >= K_MOUSE1 && key <= K_MOUSE5) {
         if (down) {
             cl.mouseButtons |= (1 << (key - K_MOUSE1));
@@ -1155,75 +969,22 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
             cl.mouseButtons &= ~(1 << (key - K_MOUSE1));
         }
 
-        // Changed in MoH Arena: Omaha's test is for the modern UI only
-        if (MoHArena_ModernUI()) {
-            if (in_guimouse || (CL_UIMenu_HasPointerMenuOpen() && clc.state == CA_ACTIVE)) {
-                /*
-                 * Fixed in Omaha: while capturing a keybind, mouse buttons must reach
-                 * the design capture path (legacy UIBindButton binds MOUSE1..5).
-                 */
-                if (!CL_UIR_IsCapturingKeybind()) {
-                    return;
-                }
-            }
-        } else if (in_guimouse) {
+        if (in_guimouse) {
             return;
         }
-    }
-
-    /*
-     * Fixed in Omaha: spectator / intermission scoreboard shows a pointer but does
-     * not ShouldOwnInput. Route MWHEEL into the design wheel delta so overflow=
-     * scroll lists move; otherwise weapnext/weapprev bindings steal the wheel.
-     * Also route while hold-TAB scoreboard is open without a pointer so lists
-     * stay scrollable in-play.
-     */
-    // Changed in MoH Arena: only with the modern UI
-    if (MoHArena_ModernUI() && (key == K_MWHEELUP || key == K_MWHEELDOWN) && down && clc.state == CA_ACTIVE
-        && (CL_UIMenu_HasPointerMenuOpen() || CL_UIMenu_IsOpen(CL_UIR_ScoreboardMenuId()))
-        && !CL_UIR_ShouldOwnInput() && !CL_UIR_LegacyModalOwnsInput() && !UI_ConsoleIsVisible()) {
-        CL_UIR_KeyEvent(key, qtrue, time);
-        return;
     }
 
     // keys can still be used for bound actions
-    if (down && (key <= K_BACKSPACE || key == K_MOUSE4) && (clc.demoplaying || clc.state == CA_CINEMATIC)
-        && Key_GetCatcher() == 0) {
+    if (down && (key <= K_BACKSPACE || key == K_MOUSE4) && clc.demoplaying && Key_GetCatcher() == 0) {
         Cvar_Set("nextdemo", "");
         key = K_ESCAPE;
-    }
-
-    /*
-     * Added in Omaha: design keybind capture beats menubound F-keys and Escape
-     * menu routing. Engine emergency shortcuts (console, Alt+Enter) already
-     * returned above.
-     */
-    // Changed in MoH Arena: only with the modern UI
-    if (MoHArena_ModernUI() && CL_UIR_IsCapturingKeybind() && !CL_UIR_LegacyModalOwnsInput()) {
-        if (CL_UIR_KeyEvent(key, down, time)) {
-            return;
-        }
     }
 
     // escape is always handled special
     if (key == K_ESCAPE) {
         if (down) {
-            /* Prefer design keybind / chrome Escape via UI_KeyEvent path when
-             * modern main is capturing; avoid opening legacy menus over it. */
-            // Changed in MoH Arena: only with the modern UI
-            if (MoHArena_ModernUI() && CL_UIR_ShouldOwnInput()) {
-                if (CL_UIR_KeyEvent(key, qtrue, time)) {
-                    return;
-                }
-            }
-
             qboolean wasup = UI_MenuUp();
             UI_DeactiveFloatingWindows();
-
-            if (clc.state == CA_CINEMATIC) {
-                SCR_StopCinematic();
-                return;
-            }
 
             if (cls.realFrametime - last_escape_time <= 1000) {
                 UI_MenuEscape("main");
@@ -1244,82 +1005,25 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
                 UI_MenuEscape("main");
             }
             return;
-        } else {
-            /* Changed in Omaha: deliver Escape key-up to modern for modifier clear. */
-            // Changed in MoH Arena: only with the modern UI
-            if (MoHArena_ModernUI() && CL_UIR_IsModernMainActive() && !CL_UIR_LegacyModalOwnsInput()) {
-                CL_UIR_KeyEvent(key, qfalse, time);
-            }
         }
     } else if (down) {
-        /*
-         * Changed in Omaha: when modern owns input (or capturing), include menubound
-         * keys so F-keys reach design before bound-command dispatch.
-         * Fixed in Omaha: do not swallow menubound binds (e.g. F12 screenshotJPEG)
-         * after UI handling — only non-menubound keys stay UI-exclusive.
-         */
-        // Changed in MoH Arena: never set with the original UI, so the keys go the original way
-        const qboolean modernOwns =
-            MoHArena_ModernUI() && (CL_UIR_ShouldOwnInput() || CL_UIR_IsCapturingKeybind());
-        qboolean       dispatchBind = qfalse;
-
-        if ((Key_GetCatcher() & KEYCATCH_UI && (!menubound[key] || modernOwns)) || UI_BindActive()
-            || modernOwns) {
-            UI_KeyEvent(key, qtrue, time);
-            if (modernOwns && CL_UIR_IsCapturingKeybind()) {
-                return;
-            }
-            if (modernOwns && !menubound[key]) {
-                return;
-            }
-            if (modernOwns && menubound[key]) {
-                dispatchBind = qtrue;
-            }
+        if ((Key_GetCatcher() & KEYCATCH_UI && !menubound[key]) || UI_BindActive()) {
+            UI_KeyEvent(key, time);
         } else if (cls.loading & KEYCATCH_MESSAGE) {
             Message_Key(key);
         } else if (clc.state != CA_DISCONNECTED || menubound[key]) {
-            dispatchBind = qtrue;
-        }
-
-        if (dispatchBind) {
-            // send the bound action
-            kb = altkeys[key].binding;
-            if (!kb || !altkeys[key].down) {
-                kb = ctrlkeys[key].binding;
-                if (!kb || !ctrlkeys[key].down) {
-                    kb = keys[key].binding;
-                }
+            const char *kb = Key_ButtonBinding(key);
+            if (!heldBinding[key].empty()) {
+                return; // repeats must not replace the release
             }
-            if (!kb) {
-                if (key >= 200) {
+            if (!kb || !*kb) {
+                if (key >= 200 && !kb) {
                     Com_Printf("%s is unbound, use controls menu to set.\n", Key_KeynumToString(key));
                 }
-            } else if (kb[0] == '+') {
-                int  i;
-                char button[1024], *buttonPtr;
-                buttonPtr = button;
-                for (i = 0;; i++) {
-                    if (kb[i] == ';' || !kb[i]) {
-                        *buttonPtr = '\0';
-                        if (button[0] == '+') {
-                            // button commands add keynum and time as parms so that multiple
-                            // sources can be discriminated and subframe corrected
-                            Com_sprintf(cmd, sizeof(cmd), "%s %i %i\n", button, key, time);
-                            Cbuf_AddText(cmd);
-                        } else {
-                            // down-only command
-                            Cbuf_AddText(button);
-                            Cbuf_AddText("\n");
-                        }
-                        buttonPtr = button;
-                        while ((kb[i] <= ' ' || kb[i] == ';') && kb[i] != 0) {
-                            i++;
-                        }
-                    }
-                    *buttonPtr++ = kb[i];
-                    if (!kb[i]) {
-                        break;
-                    }
+            } else if (Key_HasButtons(kb)) {
+                if (keys[key].repeats == 1) {
+                    heldBinding[key] = kb;
+                    Key_Buttons(key, qtrue, time);
                 }
             } else {
                 // down-only command
@@ -1327,53 +1031,6 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
                 Cbuf_AddText("\n");
             }
         }
-        return;
-    } else {
-        /* Changed in Omaha: route key-up whenever modern UI owns input (Shift clear, HUD chat). */
-        // Changed in MoH Arena: only with the modern UI
-        if (MoHArena_ModernUI() && CL_UIR_ShouldOwnInput() && !CL_UIR_LegacyModalOwnsInput()) {
-            CL_UIR_KeyEvent(key, qfalse, time);
-        }
-    }
-
-    if (altkeys[key].down) {
-        kb                = altkeys[key].binding;
-        altkeys[key].down = false;
-        CL_AddKeyUpCommands(key, kb, time);
-    }
-    if (ctrlkeys[key].down) {
-        kb                 = ctrlkeys[key].binding;
-        ctrlkeys[key].down = false;
-        CL_AddKeyUpCommands(key, kb, time);
-    }
-
-    CL_AddKeyUpCommands(key, keys[key].binding, time);
-}
-
-/*
-===================
-CL_Key_ForceCommand
-===================
-*/
-void CL_Key_ForceCommand(int key, unsigned int time)
-{
-    const char *kb;
-    char        cmd[1024];
-
-    if (clc.state == CA_DISCONNECTED) {
-        return;
-    }
-
-    kb = keys[key].binding;
-    if (kb) {
-        if (*kb == '+') {
-            Com_sprintf(cmd, sizeof(cmd), "%s %i %i\n", kb, key, time);
-        } else {
-            Cbuf_AddText(keys[key].binding);
-            Cbuf_AddText("\n");
-        }
-    } else if (key > K_JOY12) {
-        Com_Printf("%s is unbound, use controls menu to set.\n", Key_KeynumToString(key));
     }
 }
 

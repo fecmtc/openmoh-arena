@@ -57,10 +57,6 @@ static void VK_ProbeReport( void );
 #include <time.h>
 #endif
 
-#if defined( _MSC_VER )
-#include <intrin.h>	// _BitScanForward64 (VK_LowestBit)
-#endif
-
 #define VK_VERTEX_BUFFER_SIZE	( 4 * 1024 * 1024 )		// per frame, grows when needed
 #define VK_STAGING_BUFFER_SIZE	( 32 * 1024 * 1024 )	// per frame
 
@@ -397,7 +393,7 @@ void VK_DeferDestroyRange( int block, VkDeviceSize offset, VkDeviceSize size ) {
 	VK_DeferDestroyEntry( VK_DESTROY_MEMORY_RANGE, block, offset, size );
 }
 
-static void VK_ProcessDestroyList( vkFrame_t *frame ) {
+static void VK_ProcessDestroyList( vkFrame_t *frame, qboolean shutdown ) {
 	int i;
 
 	for ( i = 0; i < frame->numDestroy; i++ ) {
@@ -423,7 +419,10 @@ static void VK_ProcessDestroyList( vkFrame_t *frame ) {
 			{
 				VkDescriptorSet set = (VkDescriptorSet)d->handle;
 
-				VK_CHECK( qvkFreeDescriptorSets( vk.device, (VkDescriptorPool)d->pool, 1, &set ) );
+				// At shutdown the whole pool goes next, including its sets.
+				if ( !shutdown ) {
+					VK_CHECK( qvkFreeDescriptorSets( vk.device, (VkDescriptorPool)d->pool, 1, &set ) );
+				}
 			}
 			break;
 		case VK_DESTROY_FRAMEBUFFER:
@@ -545,6 +544,18 @@ static void VK_BeginMainCommandBuffer( void ) {
 	// nothing is bound in a new command buffer
 	Com_Memset( &vkb, 0, sizeof( vkb ) );
 	vk_dirty = VK_DIRTY_ALL;
+	// and the one before is done: of the bindless sets, only the current one
+	// is the new one's (VK_TextureArrayMark)
+	vk.frame->textureArrayCount = 1;
+	vk.frame->textureArrayBound = qfalse;
+}
+
+// what is bound in the main command buffer is no longer known (compute
+// recorded in it outside of this file: vk_image.c's VK_UploadTextureGPU):
+// the draws that follow bind everything again
+void VK_ForgetBindings( void ) {
+	Com_Memset( &vkb, 0, sizeof( vkb ) );
+	vk_dirty = VK_DIRTY_ALL;
 }
 
 static void VK_UpdateDepthTarget( void );
@@ -557,6 +568,10 @@ void VK_BeginFrameIfNeeded( void ) {
 		return;
 	}
 
+	// this frame's grade (r_contrast, r_vibrance) and whether it goes through
+	// the output pass for it, before its target is chosen
+	VK_OutputBeginFrame();
+
 	frame = &vk.frames[vk.frameIndex];
 
 	// the last frame that used this slot must be done, and with the submit
@@ -567,7 +582,7 @@ void VK_BeginFrameIfNeeded( void ) {
 	start = VK_Microseconds();
 	VK_CHECK( qvkWaitForFences( vk.device, 1, &frame->fence, VK_TRUE, UINT64_MAX ) );
 	vk.stats.waitUs += VK_Microseconds() - start;
-	VK_ProcessDestroyList( frame );
+	VK_ProcessDestroyList( frame, qfalse );
 	// bindless textures: this frame's set gets the slots that changed since
 	// it was last written (the frame is done, so the set is free)
 	if ( vk.bindless ) {
@@ -655,6 +670,7 @@ static VkResult VK_AcquireNextImage( uint64_t *us ) {
 	*us += VK_Microseconds() - start;
 	if ( result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR ) {
 		vk.heldImage = qtrue;
+		vk.acquireWaitPending = qtrue;
 		vk.heldSemaphore = s;
 		vk.acquireWaitSerial[s] = 0;
 		vk.nextAcquireSemaphore = ( s + 1 ) % VK_ACQUIRE_SEMAPHORES;
@@ -672,28 +688,35 @@ static VkResult VK_AcquireNextImage( uint64_t *us ) {
 VK_ReleaseHeldImage
 
 Before the swapchain goes away with an image acquired but not presented:
-a submission without commands waits for the image's semaphore, which
-would otherwise stay signaled, and with swapchain_maintenance1 the image
-goes back to the swapchain (which may then free it before it is destroyed)
+wait once for its acquire semaphore unless a mid-frame flush already
+consumed it. With swapchain_maintenance1 the image goes back to the
+swapchain (which may then free it before it is destroyed).
+Only called with an image, after draining and reclaiming the worker's.
+Leave ownership with the caller on failure: a failed submit can be
+retried, an accepted semaphore wait must never be submitted twice.
 ===============
 */
-void VK_ReleaseHeldImage( void ) {
+VkResult VK_ReleaseHeldImage( void ) {
 	VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo submit;
+	VkResult result;
 
-	// the one the submit thread acquired for the next frame (drained)
-	VK_ReclaimSubmitThreadImage();
-	if ( !vk.heldImage ) {
-		return;
+	if ( vk.acquireWaitPending ) {
+		Com_Memset( &submit, 0, sizeof( submit ) );
+		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submit.waitSemaphoreCount = 1;
+		submit.pWaitSemaphores = &vk.acquireSemaphores[vk.heldSemaphore];
+		submit.pWaitDstStageMask = &waitStage;
+		result = qvkQueueSubmit( vk.queue, 1, &submit, VK_NULL_HANDLE );
+		if ( result != VK_SUCCESS ) {
+			return result;
+		}
+		vk.acquireWaitPending = qfalse;
 	}
-
-	Com_Memset( &submit, 0, sizeof( submit ) );
-	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	submit.waitSemaphoreCount = 1;
-	submit.pWaitSemaphores = &vk.acquireSemaphores[vk.heldSemaphore];
-	submit.pWaitDstStageMask = &waitStage;
-	VK_CHECK( qvkQueueSubmit( vk.queue, 1, &submit, VK_NULL_HANDLE ) );
-	VK_CHECK( qvkQueueWaitIdle( vk.queue ) );
+	result = qvkQueueWaitIdle( vk.queue );
+	if ( result != VK_SUCCESS ) {
+		return result;
+	}
 
 	if ( qvkReleaseSwapchainImagesEXT ) {
 		VkReleaseSwapchainImagesInfoEXT info;
@@ -703,12 +726,13 @@ void VK_ReleaseHeldImage( void ) {
 		info.swapchain = vk.swapchain;
 		info.imageIndexCount = 1;
 		info.pImageIndices = &vk.heldIndex;
-		// an error (surface lost) changes nothing: the swapchain goes
-		qvkReleaseSwapchainImagesEXT( vk.device, &info );
+		// The chain is going away even if the optional early release
+		// fails. Only device loss changes what can be done next.
+		result = qvkReleaseSwapchainImagesEXT( vk.device, &info );
 	}
 
 	vk.heldImage = qfalse;
-	vk.acquireWaitPending = qfalse;
+	return result == VK_ERROR_DEVICE_LOST ? result : VK_SUCCESS;
 }
 
 /*
@@ -723,6 +747,11 @@ static void VK_WaitForHeldImage( VkSubmitInfo *submit, VkPipelineStageFlags *wai
 	submit->waitSemaphoreCount = 1;
 	submit->pWaitSemaphores = &vk.acquireSemaphores[vk.heldSemaphore];
 	submit->pWaitDstStageMask = waitStage;
+}
+
+// Only a successful submit consumes this binary semaphore.
+static void VK_HeldImageWaitSubmitted( void ) {
+	vk.acquireWaitPending = qfalse;
 	vk.acquireWaitSerial[vk.heldSemaphore] = vk.frame->serial;
 }
 
@@ -789,6 +818,7 @@ static void VK_SelectTarget( void ) {
 			return;
 		}
 		vk.heldImage = qtrue;
+		vk.acquireWaitPending = qtrue;
 	} else {
 		// usually acquired right after the previous present
 		result = VK_AcquireNextImage( &vk.stats.acquireUs );
@@ -805,7 +835,6 @@ static void VK_SelectTarget( void ) {
 	vk.targetIndex = index;
 	vk.targetImage = vk.swapchainImages[index];
 	vk.targetFramebuffer = vk.swapchainFramebuffers[index];
-	vk.acquireWaitPending = qtrue;
 
 	// the previous contents don't matter, as with a GL back buffer
 	VK_ImageBarrier( frame->mainCmd, vk.targetImage, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -904,23 +933,31 @@ static uint32_t VK_EndFrameCommands( VkCommandBuffer *cmds, qboolean endOfFrame 
 // one vkQueueSubmit of count batches, timed and counted; the fence, if any,
 // reset first. With the submit thread the queue is locked: the thread may be
 // presenting (the render thread submits its frames itself, vk_submit.c)
-static void VK_QueueSubmit( uint32_t count, const VkSubmitInfo *submits, VkFence fence ) {
-	VkResult result;
+static void VK_QueueSubmit( uint32_t count, const VkSubmitInfo *submits, VkFence fence, uint64_t aoSignal ) {
+	VkResult result = VK_SUCCESS;
 	uint64_t start;
 
 	if ( fence ) {
-		VK_CHECK( qvkResetFences( vk.device, 1, &fence ) );
-		vk.lastSubmitFence = fence;
+		result = qvkResetFences( vk.device, 1, &fence );
 	}
 	start = VK_Microseconds();
-	if ( vk.submitThread ) {
-		VK_LockSubmitQueue();
+	if ( result == VK_SUCCESS ) {
+		if ( vk.submitThread ) {
+			VK_LockSubmitQueue();
+		}
+		result = qvkQueueSubmit( vk.queue, count, submits, fence );
+		if ( vk.submitThread ) {
+			VK_UnlockSubmitQueue();
+		}
 	}
-	result = qvkQueueSubmit( vk.queue, count, submits, fence );
-	if ( vk.submitThread ) {
-		VK_UnlockSubmitQueue();
+	if ( result != VK_SUCCESS ) {
+		// The compute queue can already be waiting for this frame.
+		vkt.aoGfxSignalPending = aoSignal;
+		VK_CHECK( result );
 	}
-	VK_CHECK( result );
+	if ( fence ) {
+		vk.lastSubmitFence = fence;
+	}
 	vk.stats.submitUs += VK_Microseconds() - start;
 	vk.stats.submits++;
 }
@@ -949,10 +986,9 @@ static void VK_SubmitFrameCommands( VkFence fence, VkSemaphore signal, qboolean 
 	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit.commandBufferCount = numCmds;
 	submit.pCommandBuffers = cmds;
-	if ( vk.acquireWaitPending ) {
+	if ( vk.target == VK_TARGET_SWAPCHAIN && vk.acquireWaitPending ) {
 		// the image layout transition of VK_SelectTarget waits at the same stage
 		VK_WaitForHeldImage( &submit, &waitStage, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT );
-		vk.acquireWaitPending = qfalse;
 	}
 	if ( signal ) {
 		submit.signalSemaphoreCount = 1;
@@ -961,7 +997,10 @@ static void VK_SubmitFrameCommands( VkFence fence, VkSemaphore signal, qboolean 
 	// the compute queue's ambient occlusion (r_aoAsync, vk_temporal.c)
 	VK_TemporalTakeAoSubmitInfo( &aoSignal, &aoWait );
 	VK_TemporalAoChainSubmit( &aoChain, &submit, aoSignal, aoWait );
-	VK_QueueSubmit( 1, &submit, fence );
+	VK_QueueSubmit( 1, &submit, fence, aoSignal );
+	if ( vk.target == VK_TARGET_SWAPCHAIN && vk.acquireWaitPending ) {
+		VK_HeldImageWaitSubmitted();
+	}
 
 	// draws recorded from now on are in a new segment (see vk_image.c)
 	vk.segment++;
@@ -998,7 +1037,7 @@ void VK_FlushAndWait( void ) {
 	// the GPU is idle: everything waiting for destruction can go, and the
 	// buffers of the frame can be reused
 	for ( i = 0; i < VK_MAX_FRAMES; i++ ) {
-		VK_ProcessDestroyList( &vk.frames[i] );
+		VK_ProcessDestroyList( &vk.frames[i], qfalse );
 	}
 	vk.frame->vertexOffset = 0;
 	vk.frame->stagingOffset = 0;
@@ -1266,7 +1305,8 @@ VkPipelineStageFlags VK_PresentCopyStage( void ) {
 	if ( vko.enabled ) {
 		return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	}
-	// the HDR look: the blit, or the output pass while calibrating
+	// SDR: the blit, or the output pass (the HDR look's calibration, the
+	// grade)
 	return vko.sdrPass ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
 }
 
@@ -1300,14 +1340,15 @@ static int VK_SubmitPresentCopy( vkFrame_t *frame, const VkCommandBuffer *cmds, 
 	if ( !vk.swapchain || vk.swapchainOutOfDate || width != vk.swapchainDrawableWidth || height != vk.swapchainDrawableHeight ) {
 		VK_CreateSwapchain();
 	}
-	if ( !vk.swapchain ) {
+	if ( !vk.swapchain || vk.swapchainOutOfDate ) {
 		return -1;
 	}
 
 	result = VK_AcquireNextImage( &vk.stats.acquireUs );
 	if ( result == VK_ERROR_OUT_OF_DATE_KHR ) {
+		vk.swapchainOutOfDate = qtrue;
 		VK_CreateSwapchain();
-		if ( !vk.swapchain ) {
+		if ( !vk.swapchain || vk.swapchainOutOfDate ) {
 			return -1;
 		}
 		result = VK_AcquireNextImage( &vk.stats.acquireUs );
@@ -1321,8 +1362,9 @@ static int VK_SubmitPresentCopy( vkFrame_t *frame, const VkCommandBuffer *cmds, 
 
 	cmd = frame->presentCmd;
 	if ( VK_OutputPassAvailable() ) {
-		// the swapchain may have been made again above
-		VK_OutputFillPush( &frame->outputPush );
+		// the swapchain may have been made again above (the frame's grade
+		// stays: the next frame may be drawn already)
+		VK_OutputFillTarget( &frame->outputPush );
 	}
 	VK_CHECK( VK_RecordPresentCopy( frame, cmd, vk.swapchainImages[imageIndex] ) );
 
@@ -1340,7 +1382,8 @@ static int VK_SubmitPresentCopy( vkFrame_t *frame, const VkCommandBuffer *cmds, 
 	// the frame's batch, as in VK_SubmitFrameCommands
 	VK_TemporalTakeAoSubmitInfo( &aoSignal, &aoWait );
 	VK_TemporalAoChainSubmit( &aoChain, &submits[0], aoSignal, aoWait );
-	VK_QueueSubmit( 2, submits, frame->fence );
+	VK_QueueSubmit( 2, submits, frame->fence, aoSignal );
+	VK_HeldImageWaitSubmitted();
 	return (int)imageIndex;
 }
 
@@ -1473,7 +1516,7 @@ static void VK_DestroyFrames( void ) {
 	for ( i = 0; i < VK_MAX_FRAMES; i++ ) {
 		vkFrame_t *frame = &vk.frames[i];
 
-		VK_ProcessDestroyList( frame );
+		VK_ProcessDestroyList( frame, qtrue );
 		if ( frame->destroyList ) {
 			VK_Free( frame->destroyList );
 		}
@@ -2121,8 +2164,9 @@ void VK_CreateSwapchainTargets( void ) {
 		VK_OutputCreateTargets();
 		return;
 	}
-	// the HDR look: the output pass for the calibration screens, the other
-	// frames drawn into the swapchain images as without it
+	// SDR: the output pass for the HDR look's calibration screens and the
+	// graded frames, the other frames drawn into the swapchain images
+	// as without it
 	if ( vko.sdrPass ) {
 		VK_OutputCreateTargets();
 	}
@@ -2308,7 +2352,7 @@ static void VK_Info_f( void ) {
 
 #define VK_DELTA( field ) ( (unsigned long long)( s->field - r->field ) )
 	ri.Printf( PRINT_ALL, "vkinfo: frames=%llu renderPasses=%llu submits=%llu flushes=%llu draws=%llu staticDraws=%llu effectsDraws=%llu terrainDraws=%llu terrainSlots=%llu skinDraws=%llu pipelineBinds=%llu"
-		" descriptorBinds=%llu vertexBytes=%llu stagingBytes=%llu mainUploads=%llu textures=%llu pipelines=%llu allocations=%llu depthTargets=%llu"
+		" descriptorBinds=%llu textureArrayCopies=%llu vertexBytes=%llu stagingBytes=%llu mainUploads=%llu textures=%llu pipelines=%llu allocations=%llu depthTargets=%llu"
 		" swapchains=%llu vertexGrowth=%llu prebuiltPipelines=%llu skinUploads=%llu skinBytes=%llu"
 		" waitUs=%llu flushUs=%llu submitUs=%llu acquireUs=%llu acquireAheadUs=%llu frameToPresentUs=%llu presentUs=%llu pipelineUs=%llu prebuiltUs=%llu allocationUs=%llu textureUs=%llu"
 		" gpuFrames=%llu gpuMainUs=%llu gpuPresentUs=%llu gpuFrameUs=%llu"
@@ -2317,7 +2361,7 @@ static void VK_Info_f( void ) {
 		" vertexBinds=%llu indexBinds=%llu pushConstants=%llu dynamicStates=%llu\n",
 		VK_DELTA( frames ), VK_DELTA( renderPasses ), VK_DELTA( submits ), VK_DELTA( flushes ), VK_DELTA( draws ),
 		VK_DELTA( staticDraws ), VK_DELTA( effectsDraws ), (unsigned long long)( vk_terrain.draws - vk_terrain.reportedDraws ),
-		(unsigned long long)( vk_terrain.slots - vk_terrain.reportedSlots ), VK_DELTA( skinDraws ), VK_DELTA( pipelineBinds ), VK_DELTA( descriptorBinds ), VK_DELTA( vertexBytes ), VK_DELTA( stagingBytes ), VK_DELTA( mainUploads ),
+		(unsigned long long)( vk_terrain.slots - vk_terrain.reportedSlots ), VK_DELTA( skinDraws ), VK_DELTA( pipelineBinds ), VK_DELTA( descriptorBinds ), VK_DELTA( textureArrayCopies ), VK_DELTA( vertexBytes ), VK_DELTA( stagingBytes ), VK_DELTA( mainUploads ),
 		VK_DELTA( textures ), VK_DELTA( pipelines ), VK_DELTA( allocations ), VK_DELTA( depthTargets ), VK_DELTA( swapchains ), VK_DELTA( vertexGrowth ),
 		VK_DELTA( prebuiltPipelines ), VK_DELTA( skinUploads ), VK_DELTA( skinBytes ),
 		VK_DELTA( waitUs ), VK_DELTA( flushUs ), VK_DELTA( submitUs ),
@@ -2404,6 +2448,7 @@ void vk_initialize( void ) {
 	}
 	VK_CreateFrames();
 	VK_PreparePresentFence();
+	vk_update_window();
 	VK_CreateSwapchain();
 	VK_CreateRenderTargets();
 	VK_InitPipelines();
@@ -2417,9 +2462,54 @@ void vk_initialize( void ) {
 		VK_TemporalBeginFrame( vk.frame, vk_skin.buffer.buffer );
 	}
 	VK_InitTextures();
+	VK_RadarInit();
+	VK_FrameBlurInit();
 	VK_ReportCapabilities();
 
 	ri.Cmd_AddCommand( "vkinfo", VK_Info_f );
+}
+
+// No engine errors here: shutdown may itself be handling a fatal error.
+// Retry once for a slow present or a transient allocation failure. Neither
+// proves completion. A lost device needs destruction, never another wait.
+static VkResult VK_DrainForShutdown( void ) {
+	VkResult result;
+	int attempt;
+
+	for ( attempt = 0; attempt < 2; attempt++ ) {
+		// A compute submission can be waiting on the abandoned frame.
+		result = VK_TemporalAbortAoCompute();
+		if ( result == VK_SUCCESS ) {
+			result = qvkDeviceWaitIdle( vk.device );
+		}
+		result = VK_ShutdownSwapchains( result );
+		if ( result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST ) {
+			break;
+		}
+		ri.Printf( PRINT_WARNING, "Vulkan: shutdown drain failed (%s)\n", VK_ResultString( result ) );
+	}
+	return result;
+}
+
+// Full shutdown, after the last list. Join before waiting on the GPU:
+// a failed last job can have reset its frame fence without submitting it.
+// Only completed frames may be passed to the readback writer.
+void vk_prepare_shutdown( void ) {
+	if ( !vk.device || vk.shuttingDown ) {
+		return;
+	}
+	vk.shuttingDown = qtrue;
+	VK_StopSubmitThread();
+	vk.submitThread = qfalse;
+	vk.shutdownResult = vk.failure == VK_ERROR_DEVICE_LOST
+		? VK_ShutdownSwapchains( vk.failure ) : VK_DrainForShutdown();
+	if ( vk.shutdownResult == VK_SUCCESS && !vk_failed() ) {
+		VK_ReadbacksDone( vk.frame ? vk.frame->serial - 1 : vk.frameSerial );
+	}
+}
+
+qboolean vk_shutdown_pending( void ) {
+	return vk.shuttingDown && vk.shutdownResult != VK_SUCCESS && vk.shutdownResult != VK_ERROR_DEVICE_LOST;
 }
 
 void vk_shutdown( void ) {
@@ -2428,25 +2518,21 @@ void vk_shutdown( void ) {
 	ri.Cmd_RemoveCommand( "vkinfo" );
 
 	if ( vk.device ) {
-		// every frame queued submitted, then the queue and the swapchain are
-		// this thread's
-		VK_StopSubmitThread();
-		vk.submitThread = qfalse;
-		// a frame being recorded won't be: its compute submission would
-		// wait forever (r_aoAsync)
-		VK_TemporalAbortAoCompute();
-		qvkDeviceWaitIdle( vk.device );
-		// first: the held image's acquire semaphore is waited for, and the
-		// swapchains and their present semaphores go once their presents
-		// are done
-		VK_DestroySwapchain();
-		VK_DestroyRetiredSwapchains( qtrue );
-		VK_DestroyPresentFences();
+		vk_prepare_shutdown();
+		if ( vk.shutdownResult == VK_ERROR_DEVICE_LOST ) {
+			ri.Printf( PRINT_WARNING, "Vulkan: device lost at shutdown\n" );
+		} else if ( vk_shutdown_pending() ) {
+			ri.Printf( PRINT_ALL, "Vulkan: leaving busy device resources for process exit\n" );
+			return;
+		}
 
 		VK_ShutdownTextures();
+		VK_RadarShutdown();
 		for ( i = 0; i < VK_MAX_FRAMES; i++ ) {
-			VK_ProcessDestroyList( &vk.frames[i] );
+			VK_ProcessDestroyList( &vk.frames[i], qtrue );
 		}
+		VK_RadarShutdownObjects();
+		VK_FrameBlurShutdown();
 		VK_ShutdownTextureObjects();
 		VK_DestroyBuffer( &vk_static.buffer );
 		Com_Memset( &vk_static, 0, sizeof( vk_static ) );
@@ -2497,7 +2583,7 @@ static void VK_QueueThreadFrame( vkFrame_t *frame ) {
 	}
 	// a frame that drew nothing presents nothing: the window keeps the last
 	// frame; there is no swapchain while the window has no area (minimized)
-	VK_QueueSubmitJob( frame, cmds, numCmds, image >= 0 || ( vk.swapchain && vk.target == VK_TARGET_OFFSCREEN ), image, acquired );
+	VK_QueueSubmitJob( frame, cmds, numCmds, image >= 0 || ( vk.swapchain && !vk.swapchainOutOfDate && vk.target == VK_TARGET_OFFSCREEN ), image, acquired );
 
 	// draws recorded from now on are in a new segment (see vk_image.c)
 	vk.segment++;
@@ -2523,7 +2609,7 @@ static void VK_SubmitUnpresented( vkFrame_t *frame, const VkCommandBuffer *cmds,
 	submit.pCommandBuffers = cmds;
 	VK_TemporalTakeAoSubmitInfo( &aoSignal, &aoWait );
 	VK_TemporalAoChainSubmit( &aoChain, &submit, aoSignal, aoWait );
-	VK_QueueSubmit( 1, &submit, frame->fence );
+	VK_QueueSubmit( 1, &submit, frame->fence, aoSignal );
 }
 
 /*
@@ -2645,7 +2731,7 @@ void vk_end_frame( void ) {
 	if ( vk.presentFences && !vk.submitThread ) {
 		VK_PreparePresentFence();
 		if ( vk.numRetiredSwapchains ) {
-			VK_DestroyRetiredSwapchains( qfalse );
+			VK_DestroyRetiredSwapchains();
 		}
 	}
 
@@ -2698,7 +2784,10 @@ waited
 ===============
 */
 void vk_prepare_input_wait( void ) {
-	vk.inputWaitFence = vk.device ? vk.frames[( vk.frameIndex + 1 ) % VK_MAX_FRAMES].fence : VK_NULL_HANDLE;
+	int slot = ( vk.frameIndex + 1 ) % VK_MAX_FRAMES;
+
+	vk.inputWaitFence = vk.device && ( !vk.submitThread || VK_InputFenceReady( slot ) )
+		? vk.frames[slot].fence : VK_NULL_HANDLE;
 }
 
 int vk_input_wait( void ) {
@@ -2742,6 +2831,9 @@ qboolean vk_present_waits( void ) {
 
 void vk_finish( void ) {
 	R_FrontEndSync();
+	if ( vk.shuttingDown ) {
+		return;
+	}
 	// like glFinish for what has been submitted; the commands of the frame
 	// being recorded are submitted at vk_end_frame
 	VK_DrainSubmitThread();
@@ -3229,9 +3321,11 @@ static void VK_TemporalPushConstants( vkTemporalPush_t *tp ) {
 			// a surface that doesn't move: the camera's motion only
 			VK_MultiplyMatrix( vkt.cameraDelta, mv, prevModelview );
 		}
-		// the view's last projection, but for the orthographic ones drawn
-		// in it (flares)
-		VK_MultiplyMVP( vks.projection[11] == -1.0f ? vkt.prevProjection : vks.projection, prevModelview, NULL, tp->prevMvp );
+		// the view's last projection (or the draws' own, the first-person
+		// weapon's: vk_set_prev_projection), but for the orthographic ones
+		// drawn in it (flares)
+		VK_MultiplyMVP( vks.projection[11] != -1.0f ? vks.projection
+			: vkt.prevProjectionSet ? vkt.drawPrevProjection : vkt.prevProjection, prevModelview, NULL, tp->prevMvp );
 	}
 
 	for ( i = 0; i < 4; i++ ) {
@@ -3651,8 +3745,7 @@ static uint32_t VK_UploadGeometry( VkCommandBuffer cmd, const drawGeometry_t *ge
 	byte *data;
 	int i;
 
-	// the passes of a multi-pass shader: same positions, usually the same
-	// indexes (not for the dlight pass)
+	// the passes of a multi-pass shader: same positions and indexes
 	sameXyz = geometry->version && vk_lastGeometry.epoch == vk_vertexEpoch && vk_lastGeometry.version == geometry->version
 		&& vk_lastGeometry.xyz == geometry->xyz && vk_lastGeometry.xyzStride == geometry->xyzStride
 		&& vk_lastGeometry.numVertexes == numVertexes;
@@ -3731,8 +3824,6 @@ static uint32_t VK_UploadGeometry( VkCommandBuffer cmd, const drawGeometry_t *ge
 		vk_lastGeometry.buffer = buffers[0];
 		vk_lastGeometry.xyzOffset = offsets[0];
 		if ( !sameIndexes ) {
-			// the indexes of this draw; the dlight pass's hit indexes
-			// replace the batch's, which the following passes don't use
 			vk_lastGeometry.indexes = indexes;
 			vk_lastGeometry.numIndexes = numIndexes;
 			vk_lastGeometry.indexOffset = indexOffset;
@@ -3908,6 +3999,13 @@ void vk_draw( primType_t prim, const drawGeometry_t *geometry, int numIndexes, c
 		return;
 	}
 
+	// r_speeds 7
+	backEnd.pc.c_draws++;
+	if ( backEnd.in2D ) {
+		backEnd.pc.c_draws2D++;
+		backEnd.pc.c_vertexes2D += geometry->numVertexes;
+	}
+
 	VK_BeginRenderPass();
 	cmd = vk.frame->mainCmd;
 
@@ -3946,6 +4044,8 @@ void vk_draw( primType_t prim, const drawGeometry_t *geometry, int numIndexes, c
 			qvkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkt.active ? vkt.pipelineLayout : vk.pipelineLayout, 0, 1,
 				&vk.frame->textureArraySet, 0, NULL );
 			vkb.sets[0] = vk.frame->textureArraySet;
+			// (from now on a changed slot goes in a copy: vk_image.c)
+			vk.frame->textureArrayBound = qtrue;
 			vk.stats.descriptorBinds++;
 		}
 		slots = VK_TextureArraySlots( textures[0], textures[1] );
@@ -4285,32 +4385,6 @@ void vk_set_terrain_pool( int numSlots ) {
 
 /*
 ===============
-VK_LowestBit
-
-Index of the lowest set bit of a non-zero value
-===============
-*/
-static ID_INLINE int VK_LowestBit( uint64_t bits ) {
-#if defined( __GNUC__ ) || defined( __clang__ )
-	return __builtin_ctzll( bits );
-#elif defined( _MSC_VER ) && ( defined( _M_X64 ) || defined( _M_ARM64 ) )
-	unsigned long i;
-
-	_BitScanForward64( &i, bits );
-	return (int)i;
-#else
-	int i = 0;
-
-	while ( !( bits & 1 ) ) {
-		bits >>= 1;
-		i++;
-	}
-	return i;
-#endif
-}
-
-/*
-===============
 VK_WriteTerrainSlots
 
 count slots from first into a copy of the terrain pool, each stream in
@@ -4368,22 +4442,19 @@ const float *vk_terrain_shadow_slots( void ) {
 
 /*
 ===============
-vk_sync_terrain_pool_smp
+vk_terrain_shadow_changes
 
-r_smp, the render thread: vk_sync_terrain_pool from the scene's snapshot
-of the changed slots (the shadow keeps every slot for the other copies'
-pending slots)
+r_smp, the render thread, at each scene whether it draws terrain or not
+(RB_DrawSurfs): the scene's snapshot of the changed slots into the shadow,
+and into every copy's pending slots
 ===============
 */
-qboolean vk_sync_terrain_pool_smp( const terrainSlotChange_t *changes, int count, qboolean all ) {
-	uint64_t *pending;
-	byte *data;
-	int f, w, i, written = 0;
+void vk_terrain_shadow_changes( const terrainSlotChange_t *changes, int count, qboolean all ) {
+	int f, i;
 
 	if ( !vk.device || !vk_terrain.numSlots || !vk_terrain.shadow ) {
-		return qfalse;
+		return;
 	}
-	VK_BeginFrameIfNeeded();
 	if ( all ) {
 		for ( f = 0; f < VK_MAX_FRAMES; f++ ) {
 			Com_Memset( vk_terrain.pending[f], 0xFF, sizeof( uint64_t ) * vk_terrain.words );
@@ -4405,6 +4476,25 @@ qboolean vk_sync_terrain_pool_smp( const terrainSlotChange_t *changes, int count
 			vk_terrain.anyPending[f] = qtrue;
 		}
 	}
+}
+
+/*
+===============
+vk_sync_terrain_pool_smp
+
+r_smp, the render thread: vk_sync_terrain_pool from the shadow, which keeps
+every slot for the copies' pending slots (vk_terrain_shadow_changes)
+===============
+*/
+qboolean vk_sync_terrain_pool_smp( void ) {
+	uint64_t *pending;
+	byte *data;
+	int f, w, written = 0;
+
+	if ( !vk.device || !vk_terrain.numSlots || !vk_terrain.shadow ) {
+		return qfalse;
+	}
+	VK_BeginFrameIfNeeded();
 	f = vk.frameIndex;
 	if ( !vk_terrain.anyPending[f] ) {
 		return qtrue;
@@ -5639,6 +5729,17 @@ qboolean vk_begin_scene( const vkSceneView_t *view ) {
 		if ( vkt.sceneSerial == vk.frameSerial ) {
 			return qfalse;
 		}
+		// nothing reads the scene (VK_TemporalSceneWanted): this frame's views
+		// are drawn as without the path, at its cost; the images readers left
+		// are freed first
+		if ( !VK_TemporalSceneWanted() ) {
+			vkt.sceneSerial = vk.frameSerial;
+			if ( vkt.groups ) {
+				VK_EndRenderPass();
+				VK_TemporalUpdateFeatures();
+			}
+			return qfalse;
+		}
 		VK_EndRenderPass();
 		// the other images hold the last scene's
 		vkt.current ^= 1;
@@ -5714,6 +5815,7 @@ qboolean vk_begin_scene( const vkSceneView_t *view ) {
 	}
 	vkt.prevModelviewSet = qfalse;
 	vkt.objectMotion = qfalse;
+	vkt.prevProjectionSet = qfalse;
 	vk_dirty |= VK_DIRTY_MVP;
 	return qtrue;
 }
@@ -5750,6 +5852,51 @@ void vk_end_scene( void ) {
 
 	// the composite's pipeline, layout and dynamic state replaced the
 	// bindings of the draws
+	Com_Memset( &vkb, 0, sizeof( vkb ) );
+	vk_dirty = VK_DIRTY_ALL;
+}
+
+/*
+===============
+vk_frame_blur
+
+The frame as drawn so far, blurred into image (the Reloaded menus'
+backdrop, "*frameblur": RB_StretchPic, the first time a frame draws it):
+the render pass ends (with multisampling its color resolved into the
+target), vk_blur.c records the blur from the target, and the next render
+pass loads what was drawn
+===============
+*/
+void vk_frame_blur( image_t *image ) {
+	vkTexture_t *dst;
+	VkCommandBuffer cmd;
+
+	if ( !vk_frame_blur_supported() ) {
+		return;
+	}
+	VK_BeginFrameIfNeeded();
+	dst = VK_GetTexture( image->texnum );
+	// (nothing drawn yet: no target to blur)
+	if ( !dst || dst->compressed || vk.blurSerial == vk.frameSerial || vk.target == VK_TARGET_NONE ) {
+		return;
+	}
+	vk.blurSerial = vk.frameSerial;
+	vk_end_scene();
+	VK_EndRenderPass();
+	cmd = vk.frame->mainCmd;
+
+	VK_ImageBarrier( cmd, vk.targetImage, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT );
+	VK_FrameBlurRecord( cmd, vk.targetImage, dst );
+	VK_ImageBarrier( cmd, vk.targetImage, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT );
+
+	VK_BeginRenderPass();
+	// (the draws that follow bind everything again)
 	Com_Memset( &vkb, 0, sizeof( vkb ) );
 	vk_dirty = VK_DIRTY_ALL;
 }
@@ -5798,6 +5945,25 @@ void vk_set_reactive( qboolean reactive ) {
 	// only while the anti-aliasing reads it: without it the effects are
 	// drawn as before
 	vks.reactive = reactive && vkt.active && vkt.reactiveOn;
+}
+
+void vk_set_prev_projection( const float *matrix ) {
+	if ( !vkt.active ) {
+		return;
+	}
+	if ( !matrix ) {
+		if ( vkt.prevProjectionSet ) {
+			vkt.prevProjectionSet = qfalse;
+			vk_dirty |= VK_DIRTY_MVP;
+		}
+		return;
+	}
+	if ( vkt.prevProjectionSet && !memcmp( vkt.drawPrevProjection, matrix, sizeof( vkt.drawPrevProjection ) ) ) {
+		return;
+	}
+	Com_Memcpy( vkt.drawPrevProjection, matrix, sizeof( vkt.drawPrevProjection ) );
+	vkt.prevProjectionSet = qtrue;
+	vk_dirty |= VK_DIRTY_MVP;
 }
 
 void vk_set_prev_modelview( const float *matrix ) {

@@ -52,7 +52,7 @@ R_ToggleSmpFrame
 ====================
 */
 void R_InitNextFrame( void ) {
-	// r_smp: the render thread reads the other backEndData
+	// The previous list is done at handoff or after the skipped frame's sync.
 	if ( glConfig.smpActive ) {
 		tr.smpFrame ^= 1;
 		backEndData = backEndDataArray[tr.smpFrame];
@@ -61,7 +61,7 @@ void R_InitNextFrame( void ) {
 	backEndData->numTerrainChanges = 0;
 	backEndData->firstTerrainChange = 0;
 	backEndData->terrainChangesAll = qfalse;
-	backEndData->syncAfterIssue = qfalse;
+	backEndData->screenshotQueued = qfalse;
 	backEndData->numStaticSurfaces = 0;
 	backEndData->numTerrainSurfs = 0;
 	backEndData->numTerrainIndexes = 0;
@@ -183,8 +183,16 @@ void R_AddTerrainMarkSurfaces(void) {
     {
         terMark = &tr.refdef.terMarks[j];
 
-        shader = R_GetShaderByHandle(terMark->surfaceType);
-        terMark->surfaceType = SF_MARK_FRAG;
+        if (terMark->iIndex > 0) {
+            // its heights now, not in RB_SurfaceMarkFragment: with r_smp the
+            // next frame's tessellation changes the terrain meanwhile
+            if (!R_TerrainHeightForPoly(&tr.world->terraPatches[terMark->iIndex - 1], terMark->verts, terMark->numVerts)) {
+                continue;
+            }
+            terMark->iIndex = 0; // the verts are final
+        }
+
+        shader = R_GetShaderByHandle(terMark->hShader);
         R_AddDrawSurf(&terMark->surfaceType, shader, 0);
     }
 }
@@ -207,7 +215,8 @@ void RE_AddTerrainMarkToScene(int iTerrainIndex, qhandle_t hShader, int numVerts
     }
 
     terMark = &backEndData->terMarks[r_numtermarks];
-    terMark->surfaceType = hShader;
+    terMark->surfaceType = SF_MARK_FRAG;
+    terMark->hShader = hShader;
     terMark->iIndex = iTerrainIndex;
     terMark->numVerts = numVerts;
     terMark->verts = &backEndData->polyVerts[r_numpolyverts];
@@ -257,6 +266,7 @@ void RE_AddRefEntityToScene( const refEntity_t *ent, int parentEntityNumber) {
 	backEndData->entities[r_numentities].e = *ent;
 	backEndData->entities[r_numentities].bLightGridCalculated = qfalse;
 	backEndData->entities[r_numentities].sphereCalculated = qfalse;
+	backEndData->entities[r_numentities].sphereLit = qfalse;
 	backEndData->entities[r_numentities].skinSerial = 0;
 
 	if (parentEntityNumber != ENTITYNUM_NONE)
@@ -540,6 +550,8 @@ void RE_RenderScene( const refdef_t *fd ) {
 	tr.refdef.height = fd->height;
 	tr.refdef.fov_x = fd->fov_x;
 	tr.refdef.fov_y = fd->fov_y;
+	tr.refdef.viewmodel_fov_x = fd->viewmodel_fov_x;
+	tr.refdef.viewmodel_fov_y = fd->viewmodel_fov_y;
 
 	VectorCopy( fd->vieworg, tr.refdef.vieworg );
 	VectorCopy( fd->viewaxis[0], tr.refdef.viewaxis[0] );
@@ -586,6 +598,8 @@ void RE_RenderScene( const refdef_t *fd ) {
 	tr.refdef.drawSurfs = backEndData->drawSurfs;
 	tr.refdef.skelBones = backEndData->skelBones;
 	tr.refdef.skelMorphs = backEndData->skelMorphs;
+	// how its entities are lit by sphere (with the view and its flags)
+	R_SphereSetupScene( &tr.refdef );
 
     tr.refdef.numSpriteSurfs = r_firstSceneSpriteSurf;
     tr.refdef.spriteSurfs = backEndData->spriteSurfs;

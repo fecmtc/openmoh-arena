@@ -1,7 +1,7 @@
 //! Updates: whether the project's release has a newer build of the game than the one the launcher found, and that
 //! build's files put in place of the game's. CI replaces the release's downloads with each change to the `vulkan`
 //! branch (.github/workflows/branches-build.yml) and writes their commit into its notes, so a build is told by its
-//! commit: the game's own is in its version ("0.83.0-unstable+61.c2f07c2", cmake/version.cmake), and GitHub says
+//! commit: the game's own is in its version ("1.0.0-unstable+61.c2f07c2", cmake/version.cmake), and GitHub says
 //! whether the release's comes after it.
 
 use crate::platform;
@@ -11,25 +11,38 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// The repository whose latest release has the downloads
-pub const REPO: &str = "fortemoh/MoHAA-Reloaded";
+pub const REPO: &str = "fortemoh/MoH-Reloaded";
 
-/// This system's download on the release (its name's start and end): there are x86-64 builds only
+/// This system's download on the release (its name's start and end, a version between them): there are x86-64
+/// builds only
 const ASSET: Option<(&str, &str)> = if cfg!(not(target_arch = "x86_64")) {
     None
 } else if cfg!(windows) {
-    Some(("openmohaa-vulkan-", "-windows-x64.zip"))
+    Some(("mohreloaded-", "-windows.zip"))
 } else if cfg!(target_os = "linux") {
-    Some(("openmohaa-vulkan-", "-linux-amd64.tar.gz"))
+    Some(("mohreloaded-", "-linux.tar.gz"))
 } else {
     None
 };
 
-/// Where an update downloads and unpacks, in the game's folder (the same disk, so the files move into place by being
-/// renamed); the files it replaced wait there too. Removed when the update is done, and what's left at the next check.
-pub const WORK_DIR: &str = ".mohlauncher-update";
+/// The game's download, `prefix`, a version ("1.0.0") and `suffix`: not the dedicated server's
+/// (mohreloaded-server-1.0.0-linux.tar.gz), which starts and ends the same
+fn is_game_download(name: &str, prefix: &str, suffix: &str) -> bool {
+    name.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix)).is_some_and(|version| {
+        let parts: Vec<&str> = version.split('.').collect();
+        parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+// Keep the lock file in place. Closing the handle releases the lock, even on a crash.
+// Older launchers remove all of .mohlauncher-update, including any saved originals there.
+// Leave that tree alone and keep recovery separate from disposable downloads.
+const LOCK: &str = ".mohlauncher-update.lock";
+const WORK_DIR: &str = ".mohlauncher-stage";
+const RECOVERY: &str = "mohlauncher-recovery";
 
 /// The error of an update stopped by Cancel
 pub const CANCELLED: &str = "cancelled";
@@ -37,13 +50,15 @@ pub const CANCELLED: &str = "cancelled";
 /// A newer build than the game's
 #[derive(Clone, Debug)]
 pub struct Update {
+    /// The installed build against which this offer was checked
+    pub installed: String,
     /// The release's commit, in full
     pub commit: String,
     /// The download: its name, address, size and SHA-256 (lowercase hex)
     pub asset: String,
     pub url: String,
     pub size: u64,
-    pub sha256: Option<String>,
+    pub sha256: String,
 }
 
 /// How far an update has got
@@ -88,9 +103,9 @@ impl Flags {
     }
 }
 
-/// The commit in a build's version, as the game's program holds it: "0.83.0-unstable+61.c2f07c2" is major, minor and
-/// patch, the stage, then the CI run and the commit abbreviated (q_version.h's PRODUCT_VERSION_FULL). A build made
-/// without git's information has none.
+/// The commit in a build's version, as the game's program holds it: "1.0.0-unstable+61.c2f07c2" is major, minor and
+/// patch, the stage, then the CI run and the commit abbreviated (q_version.h's PRODUCT_VERSION_FULL); a release
+/// build has no stage ("1.0.0+61.c2f07c2"). A build made without git's information has none.
 pub fn build_commit(binary: &[u8]) -> Option<String> {
     let hex = |c: &u8| c.is_ascii_digit() || (b'a'..=b'f').contains(c);
     for plus in (0..binary.len()).filter(|&i| binary[i] == b'+') {
@@ -111,7 +126,7 @@ pub fn build_commit(binary: &[u8]) -> Option<String> {
     None
 }
 
-/// "0.83.0" or "0.83.0-unstable" at the end
+/// "1.0.0" or "1.0.0-unstable" at the end
 fn ends_with_version(text: &[u8]) -> bool {
     let mut end = text.len();
     let stage = text.iter().rev().take_while(|c| c.is_ascii_alphabetic()).count();
@@ -154,12 +169,25 @@ pub fn notes_sha256(notes: &str, name: &str) -> Option<String> {
     let cell = format!("| `{name}` | `");
     notes.lines().find_map(|line| {
         let rest = &line[line.find(&cell)? + cell.len()..];
-        let hex: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
-        (hex.len() == 64).then(|| hex.to_ascii_lowercase())
+        valid_sha256(rest.split_once('`')?.0)
     })
 }
 
-/// A path in the download below its top folder `top` ("openmohaa-vulkan-1.0.0-linux-amd64", the download's name
+fn valid_sha256(hex: &str) -> Option<String> {
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+}
+
+/// CI uploads the assets before replacing the notes. Wait if they disagree.
+fn release_sha256(asset: &Asset, notes: &str) -> Option<String> {
+    let listed = notes_sha256(notes, &asset.name);
+    let Some(digest) = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) else {
+        return listed;
+    };
+    let digest = valid_sha256(digest)?;
+    listed.is_none_or(|other| other == digest).then_some(digest)
+}
+
+/// A path in the download below its top folder `top` ("mohreloaded-1.0.0-linux", the download's name
 /// without .tar.gz or .zip): None for the top folder itself, and for a path outside it, with "..", or from the root
 fn inner_path(path: &Path, top: &str) -> Option<PathBuf> {
     let mut parts = path.components().filter(|c| *c != Component::CurDir);
@@ -169,7 +197,21 @@ fn inner_path(path: &Path, top: &str) -> Option<PathBuf> {
     let mut inner = PathBuf::new();
     for part in parts {
         match part {
-            Component::Normal(name) => inner.push(name),
+            Component::Normal(name) => {
+                let part = name.to_string_lossy();
+                if part.ends_with(['.', ' ']) || part.contains(':') {
+                    return None; // Windows may resolve a different name
+                }
+                if inner.as_os_str().is_empty() {
+                    let root = part.to_ascii_lowercase();
+                    if [LOCK, WORK_DIR, RECOVERY, ".mohlauncher-update"].contains(&root.as_str())
+                        || root.starts_with("mohlauncher-old-files-")
+                    {
+                        return None;
+                    }
+                }
+                inner.push(name);
+            }
             _ => return None,
         }
     }
@@ -222,19 +264,22 @@ fn get_json<T: serde::de::DeserializeOwned>(agent: &ureq::Agent, url: &str) -> R
     serde_json::from_str(&text).map_err(|e| format!("{url}: {e}"))
 }
 
+fn installed_commit(exe: &Path) -> Result<Option<String>, String> {
+    let binary = fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    Ok(build_commit(&binary))
+}
+
 /// A newer build than the game `exe` is, if the release has one. None too for a game whose version has no commit
 /// (built without git), one GitHub doesn't know (built locally) and one that isn't older than the release's (a branch
 /// with changes of its own); an error when the question couldn't be asked (no network, no answer).
 pub fn check(exe: &Path) -> Result<Option<Update>, String> {
     let Some((prefix, suffix)) = ASSET else { return Ok(None) };
-    let binary = fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-    let Some(installed) = build_commit(&binary) else { return Ok(None) };
-    drop(binary);
+    let Some(installed) = installed_commit(exe)? else { return Ok(None) };
 
     let agent = agent(Some(Duration::from_secs(20)), None);
     let release: Release = get_json(&agent, &format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
     let notes = release.body.unwrap_or_default();
-    let Some(asset) = release.assets.into_iter().find(|a| a.name.starts_with(prefix) && a.name.ends_with(suffix))
+    let Some(asset) = release.assets.into_iter().find(|a| is_game_download(&a.name, prefix, suffix))
     else {
         return Ok(None);
     };
@@ -250,13 +295,9 @@ pub fn check(exe: &Path) -> Result<Option<Update>, String> {
     if comparison.status != "ahead" {
         return Ok(None);
     }
-    let sha256 = asset
-        .digest
-        .as_deref()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .map(str::to_ascii_lowercase)
-        .or_else(|| notes_sha256(&notes, &asset.name));
+    let Some(sha256) = release_sha256(&asset, &notes) else { return Ok(None) };
     Ok(Some(Update {
+        installed,
         commit,
         url: asset.browser_download_url,
         size: asset.size,
@@ -265,28 +306,71 @@ pub fn check(exe: &Path) -> Result<Option<Update>, String> {
     }))
 }
 
-/// What an earlier update left in the game's folder: a download it didn't finish, or files it replaced that a program
-/// still had open (on Windows, the launcher that started the new one)
-pub fn clean_up(folder: &Path) {
-    let work = folder.join(WORK_DIR);
-    if work.exists() {
-        remove_what_can_be(&work);
+fn recovery_message(path: &Path) -> String {
+    format!(
+        "The last update did not finish. Copy this folder to a safe place before repairing the game.\n\n{}",
+        path.display()
+    )
+}
+
+/// Keep the handle through staging, install and cleanup, or until the game has started.
+pub fn lock_and_clean(folder: &Path) -> Result<File, String> {
+    let path = folder.join(LOCK);
+    let file = File::options().write(true).create(true).truncate(false).open(&path)
+        .or_else(|_| File::open(&path))
+        .map_err(|e| format!("Can't write to {}: {e}", folder.display()))?;
+    file.try_lock().map_err(|e| format!("Another launcher may be updating {}. {e}", folder.display()))?;
+    clean_locked(folder)?;
+    Ok(file)
+}
+
+/// A read-only installation without a lock file can still be played.
+pub fn before_launch(folder: &Path) -> Result<Option<File>, String> {
+    match lock_and_clean(folder) {
+        Err(_) if missing(&folder.join(LOCK)) && !needs_cleanup(folder) => Ok(None),
+        result => result.map(Some),
     }
 }
 
-/// A folder and everything in it, except what can't be removed: on Windows a file a running program has open stays
-/// (and the folders it's in), the rest goes anyway (remove_dir_all stops at the first such file)
-fn remove_what_can_be(folder: &Path) {
-    if let Ok(entries) = fs::read_dir(folder) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                remove_what_can_be(&entry.path());
-            } else {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+fn missing(path: &Path) -> bool {
+    path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+pub fn needs_cleanup(folder: &Path) -> bool {
+    !missing(&folder.join(RECOVERY)) || !missing(&folder.join(WORK_DIR))
+}
+
+/// Under the installation lock, remove only staging and committed backups. A
+/// running Windows launcher can keep its old executable open. Keep the receipt
+/// until the last old file goes, so a later startup can finish the cleanup.
+fn clean_locked(folder: &Path) -> Result<(), String> {
+    let work = folder.join(WORK_DIR);
+    if work.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        let _ = fs::remove_dir_all(work);
     }
-    let _ = fs::remove_dir(folder);
+    let recovery = folder.join(RECOVERY);
+    if missing(&recovery) {
+        return Ok(());
+    }
+    let complete = recovery.join("complete");
+    if !recovery.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(recovery_message(&recovery));
+    }
+    if !complete.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        // A crash or failed rmdir can leave the directory empty after removing
+        // the receipt. Even an empty old/ still counts as an unfinished update.
+        if fs::read_dir(&recovery).is_ok_and(|mut entries| entries.next().is_none()) {
+            let _ = fs::remove_dir(&recovery);
+            return Ok(());
+        }
+        return Err(recovery_message(&recovery));
+    }
+    let old = recovery.join("old");
+    if missing(&old) || fs::remove_dir_all(&old).is_ok() {
+        let _ = fs::remove_file(complete);
+        let _ = fs::remove_dir(recovery);
+    }
+    Ok(())
 }
 
 /// The update: `update`'s download into the folder of the game `exe`, unpacked and checked there, then its files in
@@ -300,9 +384,16 @@ pub fn run(
     report: &mut dyn FnMut(Stage, u64),
 ) -> Result<Vec<PathBuf>, String> {
     let folder = exe.parent().ok_or_else(|| format!("{} has no folder", exe.display()))?;
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let work = folder.join(WORK_DIR).join(stamp.to_string());
-    fs::create_dir_all(&work).map_err(|e| format!("Can't write to {}: {e}", folder.display()))?;
+    let _lock = lock_and_clean(folder)?;
+    if !missing(&folder.join(RECOVERY)) {
+        return Err("Close other launchers and try again. Files from the last update are still in use.".into());
+    }
+    // A second launcher may have finished an update while this offer was open.
+    if installed_commit(exe)?.as_ref() != Some(&update.installed) {
+        return Err("The installed game has changed. Restart the launcher to check for updates again.".into());
+    }
+    let work = folder.join(WORK_DIR);
+    fs::create_dir(&work).map_err(|e| format!("Can't write to {}: {e}", work.display()))?;
 
     let prepared = (|| -> Result<(PathBuf, Vec<PathBuf>), String> {
         let archive = work.join(&update.asset);
@@ -327,12 +418,10 @@ pub fn run(
         Ok(_) if !flags.begin_install() => Err(CANCELLED.to_string()),
         Ok((new, files)) => {
             report(Stage::Install, 0);
-            install(&new, &files, folder, &work.join("old"))
+            install(&new, &files, folder)
         }
     };
-    // The download and the replaced files go; a file a program still has open stays until the next check. If old
-    // files couldn't be put back, install moved them out of here first.
-    remove_what_can_be(&folder.join(WORK_DIR));
+    let _ = clean_locked(folder);
     result
 }
 
@@ -368,11 +457,9 @@ fn download(update: &Update, to: &Path, flags: &Flags, report: &mut dyn FnMut(u6
     if done != update.size {
         return Err(failed(&format!("it ended after {done} of {} bytes", update.size)));
     }
-    if let Some(want) = &update.sha256 {
-        let got: String = sha256.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        if got != *want {
-            return Err(format!("{} isn't the file the release lists: its SHA-256 is {got}, not {want}.", update.asset));
-        }
+    let got: String = sha256.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    if got != update.sha256 {
+        return Err(format!("{} doesn't match the release's SHA-256. Try again later.", update.asset));
     }
     Ok(())
 }
@@ -422,7 +509,7 @@ fn write_file(root: &Path, inner: &Path, data: &mut dyn Read, executable: bool) 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    io::copy(data, &mut File::create(&path)?)?;
+    io::copy(data, &mut File::create_new(&path)?)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -455,50 +542,75 @@ fn same_contents(a: &Path, b: &Path) -> bool {
 }
 
 /// `inner` with each folder in the case the game's folder has it: retail copies have MAIN as well as main
-fn game_case(folder: &Path, inner: &Path) -> PathBuf {
-    let parts: Vec<_> = inner.components().map(|c| c.as_os_str().to_os_string()).collect();
+fn game_case(folder: &Path, inner: &Path) -> Result<PathBuf, String> {
+    let mut dirs = inner.iter();
+    let file = dirs.next_back(); // Only directory names are matched against the installation.
     let mut at = folder.to_path_buf();
-    let mut out = PathBuf::new();
-    for (i, part) in parts.iter().enumerate() {
-        let mut name = part.clone();
-        if i + 1 < parts.len() && !at.join(&name).is_dir() {
-            let wanted = name.to_string_lossy().into_owned();
+    let mut out = PathBuf::with_capacity(inner.as_os_str().len());
+    for part in dirs {
+        let mut name = None;
+        if !at.join(part).is_dir() {
+            let wanted = part.to_string_lossy();
             let same =
                 |e: &fs::DirEntry| e.file_name().to_string_lossy().eq_ignore_ascii_case(&wanted) && e.path().is_dir();
-            let found = fs::read_dir(&at).ok().and_then(|entries| entries.flatten().find(same));
-            if let Some(found) = found {
-                name = found.file_name();
-            }
+            name = fs::read_dir(&at).ok().and_then(|entries| entries.flatten().find(same)).map(|e| e.file_name());
         }
-        at.push(&name);
-        out.push(&name);
+        let part = name.as_deref().unwrap_or(part);
+        at.push(part);
+        if at.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            return Err(format!("Can't update through the link {}.", at.display()));
+        }
+        out.push(part);
     }
-    out
+    out.extend(file);
+    Ok(out)
 }
 
 /// The unpacked files (`files`, below `new`) in place of the game's in `folder`. A file that is the same already
 /// stays; one that differs moves to `old` first (Windows lets a running program's file, or a loaded library's, be
 /// moved but not overwritten). If a file can't be put in place, the ones put so far go back. The files replaced or
 /// added, by their paths in `folder`.
-fn install(new: &Path, files: &[PathBuf], folder: &Path, old: &Path) -> Result<Vec<PathBuf>, String> {
+fn install(new: &Path, files: &[PathBuf], folder: &Path) -> Result<Vec<PathBuf>, String> {
+    // Create the recovery directory exclusively before the first move.
+    let recovery = folder.join(RECOVERY);
+    let old = recovery.join("old");
+    fs::create_dir(&recovery).and_then(|_| fs::create_dir(&old))
+        .map_err(|e| format!("Can't prepare {}: {e}", recovery.display()))?;
     // each file's path in the folder, whether the game had one (now in old), and whether the new one is in place
-    let mut moved: Vec<(PathBuf, bool, bool)> = Vec::new();
-    let mut failure = None;
+    let mut moved = Vec::new();
+    match replace_files(new, files, folder, &old, &mut moved) {
+        Ok(()) => Ok(moved.into_iter().map(|(inner, ..)| inner).collect()),
+        Err(failure) => Err(rollback(folder, &moved, &failure)),
+    }
+}
+
+fn replace_files(
+    new: &Path,
+    files: &[PathBuf],
+    folder: &Path,
+    old: &Path,
+    moved: &mut Vec<(PathBuf, bool, bool)>,
+) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
     for file in files {
         let source = new.join(file);
-        let inner = game_case(folder, file);
+        let inner = game_case(folder, file)?;
         let target = folder.join(&inner);
+        // Retail MAIN and the download's main can resolve to the same directory.
+        if !seen.insert(inner.as_os_str().to_ascii_lowercase()) {
+            return Err(format!("Duplicate file in update: {}", inner.display()));
+        }
         if same_contents(&source, &target) {
             continue;
         }
         let had = match target.symlink_metadata() {
             // a folder of the game's is never moved: the download has files only
             Ok(meta) if meta.is_dir() => {
-                failure = Some(format!("{} is a folder in the game's folder, not a file.", target.display()));
-                break;
+                return Err(format!("{} is a folder in the game's folder, not a file.", target.display()));
             }
             Ok(_) => true,
-            Err(_) => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("Could not inspect {}: {e}", target.display())),
         };
         let step = (|| -> io::Result<()> {
             if let Some(parent) = target.parent() {
@@ -509,46 +621,49 @@ fn install(new: &Path, files: &[PathBuf], folder: &Path, old: &Path) -> Result<V
                 if let Some(parent) = kept.parent() {
                     fs::create_dir_all(parent)?;
                 }
+                if !missing(&kept) {
+                    return Err(io::Error::other("backup destination is not free"));
+                }
                 fs::rename(&target, &kept)?;
             }
-            moved.push((inner.clone(), had, false));
-            fs::rename(&source, &target)?;
-            if let Some(last) = moved.last_mut() {
-                last.2 = true;
-            }
-            Ok(())
+            let placed = fs::rename(&source, &target);
+            moved.push((inner, had, placed.is_ok()));
+            placed
         })();
-        if let Err(e) = step {
-            failure = Some(format!("Couldn't put {} in place: {e}.", target.display()));
-            break;
-        }
+        step.map_err(|e| format!("Couldn't put {} in place: {e}.", target.display()))?;
     }
-    let Some(failure) = failure else {
-        return Ok(moved.into_iter().map(|(inner, ..)| inner).collect());
-    };
+    // Commit without renaming a directory containing a running program.
+    File::create_new(folder.join(RECOVERY).join("complete")).map_err(|e| format!("Could not finish the update: {e}"))?;
+    Ok(())
+}
 
-    let mut stuck = Vec::new();
+fn rollback(folder: &Path, moved: &[(PathBuf, bool, bool)], failure: &str) -> String {
+    let recovery = folder.join(RECOVERY);
+    let old = recovery.join("old");
+    let mut stuck = None;
     for (inner, had, placed) in moved.iter().rev() {
         let target = folder.join(inner);
         if *placed {
-            let _ = fs::remove_file(&target);
+            if let Err(e) = fs::remove_file(&target) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    stuck.get_or_insert_with(|| format!("remove {} ({e})", inner.display()));
+                    continue;
+                }
+            }
         }
-        if *had && fs::rename(old.join(inner), &target).is_err() {
-            stuck.push(inner.display().to_string());
+        if *had {
+            if let Err(e) = fs::rename(old.join(inner), &target) {
+                stuck.get_or_insert_with(|| format!("restore {} ({e})", inner.display()));
+            }
         }
     }
-    if stuck.is_empty() {
-        return Err(format!("{failure}\n\nThe game's files are as they were."));
+    if let Some(problem) = stuck {
+        return format!("Could not {problem}.\n\n{}", recovery_message(&recovery));
     }
-    // out of the update's folder, which is removed next
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let keep = folder.join(format!("mohlauncher-old-files-{stamp}"));
-    let kept_in = if fs::rename(old, &keep).is_ok() { keep } else { old.to_path_buf() };
-    Err(format!(
-        "{failure}\n\n{} couldn't be put back: the game's old files are in {}.",
-        stuck.join(", "),
-        kept_in.display()
-    ))
+    if let Err(e) = fs::remove_dir_all(&recovery) {
+        return format!("Files restored. Couldn't remove {}: {e}", recovery.display());
+    }
+    format!("{failure}\n\nThe game's files are as they were.")
 }
 
 #[cfg(test)]
@@ -572,6 +687,9 @@ mod tests {
         let binary = b"\x7fELF\0x+1.abcdef0\0OpenMoHAA 0.83.0-unstable+61.c2f07c2 linux-x86_64 Nov 02 2026 UTC\0";
         assert_eq!(build_commit(binary).as_deref(), Some("c2f07c2"));
         assert_eq!(build_commit(b"\x000.83.0-unstable+0.783b7414\0").as_deref(), Some("783b7414"));
+        // a release build, and the "1.12+1.0.0" (the original game's version, then this one's) servers send
+        let release = b"\x001.12+1.0.0\0MoHAA Reloaded 1.0.0+61.c2f07c2 linux-x86_64 Nov 22 2026 UTC\0";
+        assert_eq!(build_commit(release).as_deref(), Some("c2f07c2"));
         assert_eq!(build_commit(b"\x001.2.3+5.0123456789abcdef0123456789abcdef01234567\0").as_deref(),
             Some("0123456789abcdef0123456789abcdef01234567"));
         // without git's information, too short, run on, no version before it
@@ -584,43 +702,74 @@ mod tests {
     }
 
     #[test]
+    fn takes_the_games_download_only() {
+        let (p, s) = ("mohreloaded-", "-linux.tar.gz");
+        assert!(is_game_download("mohreloaded-1.0.0-linux.tar.gz", p, s));
+        assert!(is_game_download("mohreloaded-12.3.45-linux.tar.gz", p, s));
+        // the dedicated server's, another system's, upstream's and the names before 2026-11-22's split
+        assert!(!is_game_download("mohreloaded-server-1.0.0-linux.tar.gz", p, s));
+        assert!(!is_game_download("mohreloaded-1.0.0-windows.zip", p, s));
+        assert!(!is_game_download("mohreloaded-1.0.0-linux-amd64.tar.gz", p, s));
+        assert!(!is_game_download("openmohaa-vulkan-1.0.0-linux-amd64.tar.gz", p, s));
+        assert!(!is_game_download("mohreloaded-1.0-linux.tar.gz", p, s));
+        assert!(!is_game_download("mohreloaded--linux.tar.gz", p, s));
+        assert!(!is_game_download("mohreloaded-1.0.0-unstable-linux.tar.gz", p, s));
+    }
+
+    #[test]
     fn reads_the_notes() {
         let commit = "c2f07c2b122a9b0f9836f9af9c61723d04e69a40";
         let notes = format!(
             "Built from the `metal` branch at the tagged commit.\n\
              Built by this repository's CI from commit [`aaaaaaaa`](https://github.com/x/y/commit/{}) of the `metal` branch\n\
-             | `openmohaa-vulkan-1.0.0-linux-amd64.tar.gz` | 64-bit Linux |\n\
-             Built by this repository's CI from commit [`c2f07c2b`](https://github.com/fortemoh/MoHAA-Reloaded/commit/{commit}) \
+             | `mohreloaded-1.0.0-linux.tar.gz` | 64-bit Linux |\n\
+             Built by this repository's CI from commit [`c2f07c2b`](https://github.com/fortemoh/MoH-Reloaded/commit/{commit}) \
              of the `vulkan` branch, with OpenMoHAA 0.83.0 (upstream `a2f34019`) as its base.\n\
              | File | SHA-256 |\n\
-             | `openmohaa-vulkan-1.0.0-linux-amd64.tar.gz` | `EA8E48375fd9d4b1545e4a3f359c754213fa48ea60b8f87bae657a2478671876` |\n\
-             | `openmohaa-vulkan-1.0.0-windows-x64.zip` | `34251e03` |\n",
+             | `mohreloaded-1.0.0-linux.tar.gz` | `EA8E48375fd9d4b1545e4a3f359c754213fa48ea60b8f87bae657a2478671876` |\n\
+             | `mohreloaded-1.0.0-windows.zip` | `34251e03` |\n",
             "a".repeat(40)
         );
         assert_eq!(notes_commit(&notes).as_deref(), Some(commit));
         assert_eq!(notes_commit("Built by this repository's CI from commit [`c2f07c2b`] of the `vulkan` branch"), None);
         assert_eq!(
-            notes_sha256(&notes, "openmohaa-vulkan-1.0.0-linux-amd64.tar.gz").as_deref(),
+            notes_sha256(&notes, "mohreloaded-1.0.0-linux.tar.gz").as_deref(),
             Some("ea8e48375fd9d4b1545e4a3f359c754213fa48ea60b8f87bae657a2478671876")
         );
-        assert_eq!(notes_sha256(&notes, "openmohaa-vulkan-1.0.0-windows-x64.zip"), None);
+        assert_eq!(notes_sha256(&notes, "mohreloaded-1.0.0-windows.zip"), None);
         assert_eq!(notes_sha256(&notes, "other.zip"), None);
     }
 
     #[test]
+    fn requires_a_release_checksum_and_waits_for_matching_notes() {
+        let mut asset = Asset { name: "game.zip".into(), size: 1, digest: None, browser_download_url: String::new() };
+        let digest = "a".repeat(64);
+        let notes = format!("| `game.zip` | `{digest}` |");
+        assert_eq!(release_sha256(&asset, ""), None);
+        assert_eq!(release_sha256(&asset, &notes), Some(digest.clone()));
+        asset.digest = Some(format!("sha256:{}", digest.to_uppercase()));
+        assert_eq!(release_sha256(&asset, ""), Some(digest.clone()));
+        assert_eq!(release_sha256(&asset, &notes), Some(digest.clone()));
+        asset.digest = Some(format!("sha256:{}", "b".repeat(64)));
+        assert_eq!(release_sha256(&asset, &notes), None);
+        asset.digest = Some("sha256:bad".into());
+        assert_eq!(release_sha256(&asset, &notes), None);
+    }
+
+    #[test]
     fn keeps_paths_inside_the_top_folder() {
-        let top = "openmohaa-vulkan-1.0.0-linux-amd64";
+        let top = "mohreloaded-1.0.0-linux";
         let inner = |p: &str| inner_path(Path::new(p), top);
-        assert_eq!(inner("openmohaa-vulkan-1.0.0-linux-amd64/openmohaa"), Some(PathBuf::from("openmohaa")));
+        assert_eq!(inner("mohreloaded-1.0.0-linux/mohreloaded"), Some(PathBuf::from("mohreloaded")));
         assert_eq!(
-            inner("./openmohaa-vulkan-1.0.0-linux-amd64/main/sound/x.sofa"),
+            inner("./mohreloaded-1.0.0-linux/main/sound/x.sofa"),
             Some(PathBuf::from("main/sound/x.sofa"))
         );
-        assert_eq!(inner("openmohaa-vulkan-1.0.0-linux-amd64/"), None);
-        assert_eq!(inner("openmohaa"), None);
-        assert_eq!(inner("other/openmohaa"), None);
-        assert_eq!(inner("openmohaa-vulkan-1.0.0-linux-amd64/../x"), None);
-        assert_eq!(inner("/openmohaa-vulkan-1.0.0-linux-amd64/x"), None);
+        assert_eq!(inner("mohreloaded-1.0.0-linux/"), None);
+        assert_eq!(inner("mohreloaded"), None);
+        assert_eq!(inner("other/mohreloaded"), None);
+        assert_eq!(inner("mohreloaded-1.0.0-linux/../x"), None);
+        assert_eq!(inner("/mohreloaded-1.0.0-linux/x"), None);
     }
 
     /// The same files in a tarball and a zip, as misc/release/package.sh makes them
@@ -628,12 +777,12 @@ mod tests {
     fn unpacks_both_downloads() {
         let dir = temp_dir("unpack");
         let files: [(&str, &[u8], u32); 3] = [
-            ("openmohaa", b"game", 0o755),
+            ("mohreloaded", b"game", 0o755),
             ("cgame.so", b"cgame", 0o644),
             ("main/sound/prom/hrtf/README.txt", b"hrtf", 0o644),
         ];
 
-        let top = "openmohaa-vulkan-1.0.0-linux-amd64";
+        let top = "mohreloaded-1.0.0-linux";
         let tarball = dir.join(format!("{top}.tar.gz"));
         {
             let gz = flate2::write::GzEncoder::new(File::create(&tarball).unwrap(), flate2::Compression::default());
@@ -664,10 +813,10 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = |p: &str| fs::metadata(out.join(p)).unwrap().permissions().mode() & 0o777;
-            assert_eq!((mode("openmohaa"), mode("cgame.so")), (0o755, 0o644));
+            assert_eq!((mode("mohreloaded"), mode("cgame.so")), (0o755, 0o644));
         }
 
-        let top = "openmohaa-vulkan-1.0.0-windows-x64";
+        let top = "mohreloaded-1.0.0-windows";
         let zipped = dir.join(format!("{top}.zip"));
         {
             let mut zip = zip::ZipWriter::new(File::create(&zipped).unwrap());
@@ -681,13 +830,13 @@ mod tests {
         }
         let out = dir.join("zip");
         assert_eq!(unpack(&zipped, &out).unwrap().len(), 3);
-        assert_eq!(fs::read(out.join("openmohaa")).unwrap(), b"game");
+        assert_eq!(fs::read(out.join("mohreloaded")).unwrap(), b"game");
 
         // a file outside the top folder: nothing of it is used
         let bad = dir.join(format!("{top}-bad.zip"));
         {
             let mut zip = zip::ZipWriter::new(File::create(&bad).unwrap());
-            zip.start_file("elsewhere/openmohaa", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.start_file("elsewhere/mohreloaded", zip::write::SimpleFileOptions::default()).unwrap();
             zip.write_all(b"x").unwrap();
             zip.finish().unwrap();
         }
@@ -698,7 +847,8 @@ mod tests {
     #[test]
     fn installs_and_puts_back() {
         let dir = temp_dir("install");
-        let (new, game, old) = (dir.join("new"), dir.join("game"), dir.join("old"));
+        let (new, game) = (dir.join("new"), dir.join("game"));
+        let old = game.join(RECOVERY).join("old");
         for (name, text) in [("same", "same"), ("changed", "new"), ("added", "added"), ("main/sound/x", "new x")] {
             write(&new.join(name), text);
         }
@@ -710,7 +860,7 @@ mod tests {
         write(&game.join("mohlauncher.json"), "{}");
         let files: Vec<PathBuf> = ["same", "changed", "added", "main/sound/x"].iter().map(PathBuf::from).collect();
 
-        let done = install(&new, &files, &game, &old).unwrap();
+        let done = install(&new, &files, &game).unwrap();
         // the game's MAIN, in its case
         let main = if caseless { "main/sound/x" } else { "MAIN/sound/x" };
         assert_eq!(done, ["changed", "added", main].iter().map(PathBuf::from).collect::<Vec<_>>());
@@ -721,26 +871,161 @@ mod tests {
         assert_eq!(fs::read_to_string(old.join("changed")).unwrap(), "old");
         assert!(!game.join("main").exists() || caseless);
 
+        lock_and_clean(&game).unwrap();
+        assert!(!game.join(RECOVERY).exists());
+
         // a folder where the download has a file: it stays, and nothing changes
         write(&game.join("added2/inside"), "keep");
         write(&new.join("added2"), "file");
-        let error = install(&new, &[PathBuf::from("added2")], &game, &old).unwrap_err();
+        let error = install(&new, &[PathBuf::from("added2")], &game).unwrap_err();
         assert!(error.contains("is a folder") && error.contains("as they were"), "{error}");
         assert_eq!(read("added2/inside"), "keep");
 
-        // the second file can't be put aside (a file where its folder in old goes): the first goes back
-        let (new, game, old) = (dir.join("new2"), dir.join("game2"), dir.join("old2"));
+        // The second source disappeared after extraction. Both originals must go back.
+        let (new, game) = (dir.join("new2"), dir.join("game2"));
         write(&new.join("a"), "new a");
         write(&new.join("sub/b"), "new b");
         write(&game.join("a"), "old a");
         write(&game.join("sub/b"), "old b");
-        write(&old.join("sub"), "in the way");
+        fs::remove_file(new.join("sub/b")).unwrap();
         let files: Vec<PathBuf> = ["a", "sub/b"].iter().map(PathBuf::from).collect();
-        let error = install(&new, &files, &game, &old).unwrap_err();
+        let error = install(&new, &files, &game).unwrap_err();
         assert!(error.contains("as they were"), "{error}");
         assert_eq!(fs::read_to_string(game.join("a")).unwrap(), "old a");
         assert_eq!(fs::read_to_string(game.join("sub/b")).unwrap(), "old b");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_duplicate_and_reserved_destinations() {
+        for reserved in [LOCK, WORK_DIR, RECOVERY, ".mohlauncher-update", "mohlauncher-old-files-1", "mohlauncher-recovery.", "c:x"] {
+            let name = format!("game/{}/file", reserved.to_uppercase());
+            assert!(inner_path(Path::new(&name), "game").is_none());
+        }
+        let game = temp_dir("duplicates");
+        let new = game.join(WORK_DIR);
+        write(&game.join("MAIN/a"), "original");
+        write_file(&new, Path::new("main/a"), &mut &b"first"[..], false).unwrap();
+        assert!(write_file(&new, Path::new("main/a"), &mut &b"second"[..], false).is_err());
+        assert_eq!(fs::read(new.join("main/a")).unwrap(), b"first");
+        let error = install(&new, &["main/a".into(), "MAIN/a".into()], &game).unwrap_err();
+        assert!(error.contains("Duplicate"), "{error}");
+        assert_eq!(fs::read(game.join("MAIN/a")).unwrap(), b"original");
+        assert!(!game.join(RECOVERY).exists());
+        fs::remove_dir_all(game).unwrap();
+    }
+
+    #[test]
+    fn failed_restore_or_removal_keeps_recovery_and_continues_rollback() {
+        for placed in [false, true] {
+            let game = temp_dir("rollback");
+            let old = game.join(RECOVERY).join("old");
+            write(&old.join("a"), "first");
+            write(&old.join("b"), "second");
+            write(&game.join("a"), "new");
+            write(&game.join("b/blocked"), "keep");
+            let moves = [("a".into(), true, true), ("b".into(), true, placed)];
+            let error = rollback(&game, &moves, "test failure");
+            assert!(error.contains(if placed { "remove b" } else { "restore b" }), "{error}");
+            assert!(error.contains(RECOVERY) && !error.contains("as they were"), "{error}");
+            assert_eq!(fs::read(game.join("a")).unwrap(), b"first");
+            assert!(lock_and_clean(&game).is_err());
+            assert!(before_launch(&game).is_err());
+            assert_eq!(fs::read(old.join("b")).unwrap(), b"second");
+            fs::remove_dir_all(game).unwrap();
+        }
+    }
+
+    #[test]
+    fn interruption_and_legacy_backups_survive_startup() {
+        let game = temp_dir("interrupted");
+        let legacy = game.join(".mohlauncher-update/1234/old/game");
+        let saved = game.join("mohlauncher-old-files-1234/game");
+        let staging = game.join(WORK_DIR).join("new/game");
+        let old = game.join(RECOVERY).join("old").join(platform::GAME_EXE);
+        write(&legacy, "legacy");
+        write(&saved, "saved");
+        let lock = lock_and_clean(&game).unwrap();
+        write(&staging, "new");
+        assert!(lock_and_clean(&game).is_err());
+        assert!(before_launch(&game).is_err());
+        assert!(staging.exists());
+        write(&old, "original");
+        drop(lock);
+        assert!(needs_cleanup(&game));
+        for _ in 0..2 {
+            let error = lock_and_clean(&game).unwrap_err();
+            assert!(error.contains(&game.join(RECOVERY).display().to_string()), "{error}");
+        }
+        assert!(!staging.exists());
+        assert_eq!(fs::read(old).unwrap(), b"original");
+        assert_eq!(fs::read(legacy).unwrap(), b"legacy");
+        assert_eq!(fs::read(saved).unwrap(), b"saved");
+        fs::remove_dir_all(game).unwrap();
+    }
+
+    #[test]
+    fn resumes_cleanup_after_deleting_committed_backups() {
+        let game = temp_dir("completed");
+        let recovery = game.join(RECOVERY);
+        write(&recovery.join("complete"), "");
+        lock_and_clean(&game).unwrap();
+        assert!(!needs_cleanup(&game));
+
+        // Interrupted after unlinking the receipt. An old/ entry, even
+        // empty, can still represent an update that needs manual repair.
+        fs::create_dir(&recovery).unwrap();
+        before_launch(&game).unwrap();
+        assert!(!needs_cleanup(&game));
+        fs::create_dir_all(recovery.join("old")).unwrap();
+        assert!(before_launch(&game).is_err());
+        fs::remove_dir_all(game).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn links_do_not_redirect_install_or_cleanup() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("links");
+        let (game, new) = (dir.join("game"), dir.join("new"));
+        fs::create_dir(&game).unwrap();
+        write(&dir.join("outside/a"), "keep");
+        write(&new.join("main/a"), "update");
+        for link in ["main", WORK_DIR] {
+            symlink(dir.join("outside"), game.join(link)).unwrap();
+        }
+        assert!(install(&new, &["main/a".into()], &game).is_err());
+        lock_and_clean(&game).unwrap();
+        assert_eq!(fs::read(dir.join("outside/a")).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn locked_file_rolls_back_and_locked_backup_waits_for_cleanup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let game = temp_dir("locked");
+        let new = game.join("new");
+        for name in ["a", "b"] {
+            write(&game.join(name), "original");
+            write(&new.join(name), "update");
+        }
+        let hold = |p| File::options().read(true).share_mode(0).open(p).unwrap();
+        let locked = hold(game.join("b"));
+        let files = ["a".into(), "b".into()];
+        assert!(install(&new, &files, &game).unwrap_err().contains("as they were"));
+        drop(locked);
+        assert_eq!(fs::read(game.join("a")).unwrap(), b"original");
+        assert_eq!(fs::read(game.join("b")).unwrap(), b"original");
+        write(&new.join("a"), "update");
+        install(&new, &files, &game).unwrap();
+        let locked = hold(game.join(RECOVERY).join("old/a"));
+        lock_and_clean(&game).unwrap();
+        assert!(game.join(RECOVERY).join("complete").is_file());
+        drop(locked);
+        lock_and_clean(&game).unwrap();
+        assert!(!needs_cleanup(&game));
+        fs::remove_dir_all(game).unwrap();
     }
 
     #[test]
@@ -751,6 +1036,25 @@ mod tests {
         let flags = Flags::default();
         assert!(flags.stop());
         assert!(!flags.begin_install());
+    }
+
+    #[test]
+    fn refuses_an_offer_for_a_replaced_build_before_downloading() {
+        let game = temp_dir("replaced");
+        let exe = game.join(platform::GAME_EXE);
+        let update = Update {
+            installed: "abcdef0".into(),
+            commit: "c".repeat(40),
+            asset: "test.zip".into(),
+            url: String::new(),
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+        write(&exe, "1.0.0+20.1234567");
+        let err = run(&update, &exe, &Flags::default(), &mut |_, _| panic!("started")).unwrap_err();
+        assert!(err.contains("installed game has changed"), "{err}");
+        assert!(!needs_cleanup(&game));
+        fs::remove_dir_all(game).unwrap();
     }
 
     /// A game folder that can't be written (Linux; Windows' Program Files without admin rights is the same): the
@@ -765,12 +1069,16 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
         let root = File::create(dir.join("probe")).is_ok(); // writes anyway
         let update = Update {
+            installed: "abcdef0".into(),
             commit: "c".repeat(40),
-            asset: "openmohaa-vulkan-1.0.0-linux-amd64.tar.gz".into(),
+            asset: "mohreloaded-1.0.0-linux.tar.gz".into(),
             url: "http://127.0.0.1:9/".into(),
             size: 1,
-            sha256: None,
+            sha256: "0".repeat(64),
         };
+        if !root {
+            assert!(before_launch(&dir).unwrap().is_none());
+        }
         let result = run(&update, &exe, &Flags::default(), &mut |_, _| panic!("it went on"));
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         if !root {
@@ -784,11 +1092,11 @@ mod tests {
     /// Set for the copy of this test program that stands in for a running game
     const WAIT_ENV: &str = "MOHLAUNCHER_TEST_WAIT";
 
-    /// The stand-in game: waits to be killed when it's that copy, else passes at once
+    /// The stand-in game: waits until its parent closes the pipe, else passes at once
     #[test]
     fn waits_when_asked() {
         if std::env::var_os(WAIT_ENV).is_some() {
-            std::thread::sleep(Duration::from_secs(60));
+            let _ = io::stdin().read(&mut [0]);
         }
     }
 
@@ -799,28 +1107,21 @@ mod tests {
     fn replaces_a_running_program() {
         use std::process::{Command, Stdio};
         let dir = temp_dir("running");
-        let (new, game, old) = (dir.join("new"), dir.join("game"), dir.join("old"));
+        let (new, game) = (dir.join("new"), dir.join("game"));
+        let old = game.join(RECOVERY).join("old");
         let exe = game.join(platform::GAME_EXE);
         fs::create_dir_all(&game).unwrap();
-        // Linux: sleep (also from a multi-call coreutils); Windows: this test program, whose debug symbols are in a
-        // file of their own, waiting in waits_when_asked
-        #[cfg(target_os = "linux")]
-        let mut command = {
-            use std::os::unix::process::CommandExt;
-            fs::copy("/bin/sleep", &exe).unwrap();
-            let mut command = Command::new(&exe);
-            command.arg0("sleep").arg("60");
-            command
-        };
-        #[cfg(windows)]
-        let mut command = {
-            fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-            let mut command = Command::new(&exe);
-            command.args(["--exact", "update::tests::waits_when_asked"]).env(WAIT_ENV, "1");
-            command
-        };
+        // A copy of this test program works even when /bin/sleep dispatches
+        // by executable name and cannot run under the game's filename.
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
         assert!(!platform::is_running(&exe));
-        let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut child = Command::new(&exe)
+            .args(["--exact", "update::tests::waits_when_asked"])
+            .env(WAIT_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
         let started = std::time::Instant::now();
         while !platform::is_running(&exe) {
             assert!(started.elapsed() < Duration::from_secs(10), "is_running doesn't see {}", exe.display());
@@ -828,16 +1129,17 @@ mod tests {
         }
 
         write(&new.join(platform::GAME_EXE), "the new game");
-        let done = install(&new, &[PathBuf::from(platform::GAME_EXE)], &game, &old);
+        let done = install(&new, &[PathBuf::from(platform::GAME_EXE)], &game);
         let still_running = child.try_wait().unwrap().is_none();
-        let _ = child.kill();
-        let _ = child.wait();
+        assert!(child.wait().unwrap().success()); // closes stdin
         assert_eq!(done.unwrap(), [PathBuf::from(platform::GAME_EXE)]);
         assert!(still_running, "the program stopped while its file moved");
         assert_eq!(fs::read_to_string(&exe).unwrap(), "the new game");
         assert!(old.join(platform::GAME_EXE).is_file());
         assert!(!platform::is_running(&exe));
-        let _ = fs::remove_dir_all(&dir);
+        lock_and_clean(&game).unwrap();
+        assert!(!needs_cleanup(&game));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The whole update against the real release, into a folder whose game is an older build (its version names a
@@ -856,7 +1158,7 @@ mod tests {
         }
         let update = check(&exe).unwrap().expect("the release is newer than 6f4c673");
         assert_eq!(update.commit.len(), 40);
-        assert!(update.size > 1_000_000 && update.sha256.is_some(), "{update:?}");
+        assert!(update.size > 1_000_000 && update.sha256.len() == 64, "{update:?}");
 
         let mut last = (Stage::Download, 0);
         let changed = run(&update, &exe, &Flags::default(), &mut |stage, done| last = (stage, done)).unwrap();

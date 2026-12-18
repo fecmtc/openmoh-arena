@@ -692,9 +692,16 @@ static void MoHArena_FillEngine(void)
     moharenaEngine.cs_players          = CS_PLAYERS;
     moharenaEngine.cs_level_start_time = CS_LEVEL_START_TIME;
     // MoHArena_ServerCommand asks the module's filter about every "print", and in AA its kill_line_color about
-    // every death message. The cgame reads the server's first-person spectator switch (cg_spectate_fp.c).
+    // every death message. The cgame reads the server's first-person spectator switch (cg_followeyes.c).
     moharenaEngine.features            = MOHARENA_OPM_FEATURE_PRINT_FILTER | MOHARENA_OPM_FEATURE_KILL_COLORS
                                        | MOHARENA_OPM_FEATURE_SPECTATOR_FIRST_PERSON;
+    // The Reloaded UI draws a crosshair and sniper scopes of its own, with its own settings (Options), with either
+    // HUD (ui_legacy 1 changes the HUD alone): the module leaves both to it.
+    moharenaEngine.features            |= MOHARENA_OPM_FEATURE_OWN_CROSSHAIR;
+    // The Vulkan renderer keeps solid surfaces nearer than r_znear whole (r_depthClamp, 2 by default and a cheat
+    // cvar the Guard rules hold at 2), so a wide view shows nothing through walls: the module may widen the FOV
+    // past its 98-degree cap, up to what the launcher allows.
+    moharenaEngine.features            |= MOHARENA_OPM_FEATURE_DEPTH_CLAMP;
     moharenaEngine.cvar_get            = MoHArena_CvarGet;
     moharenaEngine.cvar_set            = MoHArena_CvarSet;
     moharenaEngine.cvar_register       = MoHArena_CvarRegister;

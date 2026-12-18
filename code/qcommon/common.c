@@ -44,11 +44,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #ifndef DEDICATED
 #  include "../uilib/ui_public.h"
 void CL_UIR_SyncPointerMenus(void);
+#  include "../client/keys.h"
 #endif
 
 #include "../gamespy/q_gamespy.h"
-
-qboolean CL_FinishedIntro(void);
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,7 +77,6 @@ fileHandle_t	com_journalDataFile;		// config files are written here
 cvar_t	*paused;
 cvar_t	*config;
 cvar_t	*fps;
-cvar_t	*fps_location;
 cvar_t	*com_speeds;
 cvar_t	*developer;
 cvar_t	*com_dedicated;
@@ -164,7 +162,6 @@ static const char *target_game_names[] =
 };
 
 void Com_WriteConfig_f( void );
-void CIN_CloseAllVideos(void);
 
 void Com_InitTargetGame();
 void Com_InitHunkMemory( void );
@@ -393,12 +390,6 @@ void QDECL Com_DPrintf2( const char *fmt, ...) {
 	va_end (argptr);
 
 	Com_Printf ("%s", msg);
-
-#ifndef DEDICATED
-	if (com_dedicated && !com_dedicated->integer) {
-		UI_PrintDeveloperConsole(msg);
-	}
-#endif
 }
 
 /*
@@ -486,6 +477,9 @@ void QDECL Com_Error( int code, const char *fmt, ... ) {
 			CL_AbnormalDisconnect();
 			CL_FlushMemory();
 			CL_StartHunkUsers(qfalse);
+			// Added: the screen's update this error may have ended, drawn again from the next frame (last: not
+			// while the error is handled)
+			SCR_AbortUpdate();
 		} else {
             SV_Shutdown(va("Server disconnected: %s", com_errorMessage));
 		}
@@ -501,6 +495,9 @@ void QDECL Com_Error( int code, const char *fmt, ... ) {
 			CL_AbnormalDisconnect();
 			CL_FlushMemory();
 			CL_StartHunkUsers(qfalse);
+			// Added: the screen's update this error may have ended, drawn again from the next frame (last: not
+			// while the error is handled)
+			SCR_AbortUpdate();
 		}
 #endif
 		FS_PureServerSetLoadedPaks("", "");
@@ -1292,6 +1289,11 @@ int Com_EventLoop( void ) {
 			case SE_KEY:
 				CL_KeyEvent( ev.evValue, ev.evValue2, ev.evTime );
 			break;
+			case SE_CLEAR_KEYS:
+#ifndef DEDICATED
+				Key_ClearStates();
+#endif
+			break;
 			case SE_CHAR:
 				CL_CharEvent( ev.evValue );
 			break;
@@ -1694,6 +1696,11 @@ qboolean Com_ConfigExists(const char* configname) {
 // Added in MoH Arena: qtrue when the game was started with the modern UI
 static qboolean moharenaModernUI;
 
+#ifdef MOHARENA_NO_MODERN_UI
+// Added in MoH Arena: qtrue when the Reloaded build was started with ui_legacy 1 (the stock HUD)
+static qboolean moharenaLegacyUI;
+#endif
+
 #ifndef DEDICATED
 // Added in MoH Arena: qtrue when the modern UI was asked for and its files were not found
 static qboolean moharenaModernUIFilesMissing;
@@ -1713,26 +1720,58 @@ qboolean MoHArena_ModernUI( void ) {
 
 /*
 =================
+MoHArena_LegacyUI
+
+Added in MoH Arena: qtrue when the Reloaded build (MOHARENA_MODERN_UI off) was
+started with ui_legacy 1: the stock HUD (health, ammo, compass) under the
+Reloaded menus, the stock crosshair, and the Guard module's crosshair and
+sniper scopes. qfalse, the default, is the Reloaded UI and all its features.
+Always qfalse on a build with the modern UI. The answer never changes while the game runs.
+=================
+*/
+qboolean MoHArena_LegacyUI( void ) {
+#ifdef MOHARENA_NO_MODERN_UI
+	return moharenaLegacyUI;
+#else
+	return qfalse;
+#endif
+}
+
+/*
+=================
 MoHArena_InitUIMode
 
 Added in MoH Arena: registers ui_legacy, the switch between the two UIs.
-1 is the original game and the default. The launcher passes 0 for the modern UI.
-Any other value counts as 1, so that every part of the game reads the same mode.
+With the modern UI built in: 1 is the original game and the default, and the
+launcher passes 0 for the modern UI; any other value counts as 1.
+Without it (the Reloaded build): 0 is the Reloaded UI and the default, and the
+launcher passes 1 for the stock HUD (MoHArena_LegacyUI); any other value counts as 0.
+The read-only moharena_uimode names the result there.
+Either way every part of the game reads the same mode.
 =================
 */
 static void MoHArena_InitUIMode( void ) {
 #ifndef DEDICATED
+#ifdef MOHARENA_NO_MODERN_UI
+	cvar_t *legacy = Cvar_Get( "ui_legacy", "0", CVAR_INIT );
+
+	if ( strcmp( legacy->string, "1" ) ) {
+		Cvar_Set( "ui_legacy", "0" );
+	}
+	moharenaLegacyUI = legacy->integer ? qtrue : qfalse;
+	moharenaModernUI = qfalse;
+	// The UI that runs, read-only: "reloaded", or "legacy" for the stock HUD. Guard's pin tool
+	// (pin_openmoh_arena.py) knows a build with this switch by this cvar's name.
+	Cvar_Get( "moharena_uimode", "", CVAR_ROM );
+	Cvar_Set( "moharena_uimode", moharenaLegacyUI ? "legacy" : "reloaded" );
+#else
 	cvar_t *legacy = Cvar_Get( "ui_legacy", "1", CVAR_INIT );
 
-#ifdef MOHARENA_NO_MODERN_UI
-	// built without the modern UI (MOHARENA_MODERN_UI off): always the original UI
-	if ( strcmp( legacy->string, "1" ) ) {
-#else
 	if ( strcmp( legacy->string, "0" ) ) {
-#endif
 		Cvar_Set( "ui_legacy", "1" );
 	}
 	moharenaModernUI = legacy->integer ? qfalse : qtrue;
+#endif
 #endif
 }
 
@@ -1972,7 +2011,6 @@ void Com_Init( char *commandLine ) {
 	paused = Cvar_Get( "paused", "0", 64 );
 	autopaused = Cvar_Get( "autopaused", "1", CVAR_ARCHIVE );
 	fps = Cvar_Get( "fps", "0", CVAR_ARCHIVE );
-	fps_location = Cvar_Get( "fps_location", "0", CVAR_ARCHIVE );
 	com_timescale = Cvar_Get( "timescale", "1", CVAR_CHEAT | CVAR_SYSTEMINFO );
 	com_fixedtime = Cvar_Get( "fixedtime", "0", CVAR_CHEAT );
 	com_showtrace = Cvar_Get( "com_showtrace", "0", CVAR_CHEAT );
@@ -2425,7 +2463,8 @@ before the gate of its own present (one period after the previous
 present), so that a frame after a long one is not started at once to then
 wait here for most of a period, and the time from input to present stays
 the lead, or the work when that is longer. And it counts the presents: the
-fps counter (currentfps), presents a second over the last COM_FPS_SAMPLES,
+fps counter (currentfps), presents a second counted over a quarter of a
+second (COM_FPS_WINDOW_NS: a number that holds still long enough to read),
 which no present interval below the period can push above the cap.
 
 Runs on the thread that presents (the main thread, the render thread with
@@ -2436,7 +2475,7 @@ written whole on the platforms this builds for.
 */
 #define COM_FRAME_RING		16
 #define COM_LEAD_SAMPLES	64
-#define COM_FPS_SAMPLES		16
+#define COM_FPS_WINDOW_NS	250000000
 
 typedef struct {
 	uint64_t	number;		// the frame (com_frameNumber)
@@ -2450,8 +2489,8 @@ static volatile int64_t	com_lastPresentNs;		// the last gate's release
 static volatile int64_t	com_leadNs;				// the lead (above), 0: unknown yet
 static int64_t	com_leadSamples[COM_LEAD_SAMPLES];	// the presenting thread's
 static int		com_leadIndex, com_numLeadSamples;
-static int64_t	com_fpsTimes[COM_FPS_SAMPLES];		// the last presents
-static int		com_numPresents;
+static int64_t	com_fpsStartNs;		// the present the fps count runs from, 0: none yet
+static int		com_fpsCount;		// the presents since
 
 uint64_t Com_FrameToken( void )
 {
@@ -2504,8 +2543,7 @@ void Com_PresentGate( uint64_t token )
 void Com_PresentMark( uint64_t token )
 {
 	volatile comFrame_t	*frame = &com_frames[token % COM_FRAME_RING];
-	int64_t	nowNs, oldestNs;
-	int		i;
+	int64_t	nowNs;
 
 	nowNs = Sys_Nanoseconds();
 	com_lastPresentNs = nowNs;
@@ -2515,13 +2553,16 @@ void Com_PresentMark( uint64_t token )
 
 	// the fps counter
 	if ( fps && fps->integer ) {
-		i = com_numPresents % COM_FPS_SAMPLES;
-		oldestNs = com_fpsTimes[i];
-		com_fpsTimes[i] = nowNs;
-		com_numPresents++;
-		if ( com_numPresents > COM_FPS_SAMPLES && nowNs > oldestNs ) {
-			currentfps = COM_FPS_SAMPLES * 1000000000.0 / ( nowNs - oldestNs );
+		com_fpsCount++;
+		if ( nowNs - com_fpsStartNs >= COM_FPS_WINDOW_NS ) {
+			if ( com_fpsStartNs ) {
+				currentfps = com_fpsCount * 1000000000.0 / ( nowNs - com_fpsStartNs );
+			}
+			com_fpsStartNs = nowNs;
+			com_fpsCount = 0;
 		}
+	} else {
+		com_fpsStartNs = 0;
 	}
 }
 
@@ -2833,11 +2874,8 @@ void Com_Frame( void ) {
     msec = com_frameTime - lastTime;
 
 #ifndef DEDICATED
-	if (com_dedicated->integer || CL_FinishedIntro())
-	{
-		Cbuf_Execute(0);
-		SV_CheckSaveGame();
-	}
+	Cbuf_Execute(0);
+	SV_CheckSaveGame();
 #else
 	// Fixed in OPM
 	//   On dedicated servers, the client part that runs buffered commands is never run.
@@ -2894,9 +2932,7 @@ void Com_Frame( void ) {
 		timeBeforeEvents = Sys_Milliseconds ();
 	}
 	Com_EventLoop();
-	if (CL_FinishedIntro()) {
-		Cbuf_Execute(msec);
-	}
+	Cbuf_Execute(msec);
 
 
 	//
@@ -3265,15 +3301,15 @@ Field_CompleteFilename
 ===============
 */
 void Field_CompleteFilename(const char* dir,
-    const char* ext, qboolean stripExt, qboolean allowNonPureFilesOnDisk)
+    const char* ext, qboolean stripExt, qboolean allowNonPureFilesOnDisk, qboolean wantSubs)
 {
     matchCount = 0;
     shortestMatch[0] = 0;
 
-    FS_FilenameCompletion(dir, ext, stripExt, FindMatches, allowNonPureFilesOnDisk);
+    FS_FilenameCompletion(dir, ext, stripExt, FindMatches, allowNonPureFilesOnDisk, wantSubs);
 
     if (!Field_Complete())
-        FS_FilenameCompletion(dir, ext, stripExt, PrintMatches, allowNonPureFilesOnDisk);
+        FS_FilenameCompletion(dir, ext, stripExt, PrintMatches, allowNonPureFilesOnDisk, wantSubs);
 }
 
 /*

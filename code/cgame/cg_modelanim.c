@@ -24,9 +24,12 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // Functions for doing model animation and attachments
 
 #include "cg_local.h"
+#include "cg_remotepredict.h"
 #include "../corepp/tiki.h"
 
-static qboolean cg_forceModelAllowed = qfalse;
+// Added: an animation an entity coming into the snapshots is this far into (s) began
+// too long ago for its one-time start (sounds, flashes) to be played now (CG_ModelAnim)
+#define CG_ANIM_STALE_START 0.2f
 
 /*
 ===============
@@ -50,6 +53,150 @@ const char *CG_GetPlayerLocalModelTiki(const char *modelName)
 
 /*
 ===============
+CG_TeamHeadIcon
+
+Added: a team's icon above a team mate's head: the Competitive HUD's team
+icons' (scripts/reloaded_hud.shader, the client's outlines baked)
+===============
+*/
+static const char *CG_TeamHeadIcon(qboolean allies)
+{
+    return allies ? "textures/hud/reloaded_allies_headicon.spr" : "textures/hud/reloaded_axis_headicon.spr";
+}
+
+/*
+===============
+The team tag
+
+Added in Reloaded: the player aimed at (the server's STAT_INFOCLIENT: a team
+mate, or anyone while spectating free; kept 1.5 s after looking away) shown
+CS2's way in place of their head icon: their name, their health under it and
+an arrow down to them, drawn by the client in the HUD's look
+(cgi.UI_DrawTeamTag); over their head like their head icon, its arrow just
+over their helmet, but not leaning with them (easier read). Not while
+following a player (the HUD names them),
+under the Reloaded menus, with the HUD hidden or cg_hud_targetinfo 0; not
+behind the world
+===============
+*/
+static int      cg_tagClient = -1; // the player tagged this frame, -1 none
+static qboolean cg_tagEyesSet;     // their eyes found this frame (their model added)
+static vec3_t   cg_tagEyes;        // (seen from the view: the tag drawn)
+static vec3_t   cg_tagPoint;       // the arrow's tip: 10 over their eyes, their lean left out
+
+/*
+===============
+CG_TeamTagFrame
+
+Who is tagged this frame, before the entities are added
+===============
+*/
+void CG_TeamTagFrame(void)
+{
+    static cvar_t       *targetinfo, *menucover;
+    const playerState_t *ps   = &cg.snap->ps;
+    const int            info = ps->stats[STAT_INFOCLIENT];
+
+    if (!targetinfo) {
+        targetinfo = cgi.Cvar_Get("cg_hud_targetinfo", "1", CVAR_ARCHIVE);
+        menucover  = cgi.Cvar_Get("ui_menucover", "0", 0);
+    }
+    cg_tagClient  = -1;
+    cg_tagEyesSet = qfalse;
+    if (!cg_hud->integer || !targetinfo->integer || menucover->integer
+        || (ps->pm_flags & (PMF_NO_HUD | PMF_INTERMISSION))) {
+        return;
+    }
+    // following a player: from behind, or through their eyes (the snapshot is theirs)
+    if ((ps->pm_flags & PMF_SPECTATING) && ((ps->pm_flags & PMF_CAMERA_VIEW) || ps->clientNum != cg.clientNum)) {
+        return;
+    }
+    if (info < 0 || info >= MAX_CLIENTS || info == ps->clientNum || ps->stats[STAT_INFOCLIENT_HEALTH] <= 0) {
+        return;
+    }
+    cg_tagClient = info;
+}
+
+/*
+===============
+CG_TeamTagEyes
+
+The tagged player's eyes, as their model is added (seen or not), and the
+tag's point: the eyes less their way to the player's side (a lean rolls the
+spine sideways, bg_pmove.cpp PmoveAdjustAngleSettings; the stance's head
+forward or back is kept), 10 up, a few over a helmet's top (some 7; a bare
+head's 5), under the head icon's middle (20, CG_PlayerTeamIcon)
+===============
+*/
+static void CG_TeamTagEyes(refEntity_t *pModel, entityState_t *pPlayerState)
+{
+    vec3_t d;
+    int    i, iTag;
+
+    if (pPlayerState->number != cg_tagClient) {
+        return;
+    }
+    VectorCopy(pModel->origin, cg_tagEyes);
+    iTag = cgi.Tag_NumForName(pModel->tiki, "eyes bone");
+    if (iTag == -1) {
+        cg_tagEyes[2] += 76.0f;
+    } else {
+        orientation_t oEyes = cgi.TIKI_Orientation(pModel, iTag);
+
+        for (i = 0; i < 3; ++i) {
+            VectorMA(cg_tagEyes, oEyes.origin[i], pModel->axis[i], cg_tagEyes);
+        }
+    }
+    cg_tagEyesSet = qtrue;
+    VectorSubtract(cg_tagEyes, pModel->origin, d);
+    VectorMA(cg_tagEyes, -DotProduct(d, pModel->axis[1]), pModel->axis[1], cg_tagPoint);
+    cg_tagPoint[2] += 10.0f;
+}
+
+/*
+===============
+CG_DrawTeamTag
+
+The tag at the point over the tagged player's head on the screen, if they are
+seen (nothing of the world between)
+===============
+*/
+void CG_DrawTeamTag(void)
+{
+    vec3_t  d;
+    trace_t tr;
+    float   z, tx, ty;
+    int     health;
+
+    if (cg_tagClient < 0 || !cg_tagEyesSet) {
+        return;
+    }
+    CG_Trace(
+        &tr, cg.refdef.vieworg, vec3_origin, vec3_origin, cg_tagEyes, ENTITYNUM_NONE, CONTENTS_SOLID, qfalse, qfalse,
+        "CG_DrawTeamTag"
+    );
+    if (tr.fraction < 1.0f) {
+        return;
+    }
+    VectorSubtract(cg_tagPoint, cg.refdef.vieworg, d);
+    z = DotProduct(d, cg.refdef.viewaxis[0]);
+    if (z < 1.0f) {
+        return;
+    }
+    // (the view's left and up over its forward, the half fov's tangent the screen's edge)
+    tx     = DotProduct(d, cg.refdef.viewaxis[1]) / (z * tan(DEG2RAD(cg.refdef.fov_x * 0.5f)));
+    ty     = DotProduct(d, cg.refdef.viewaxis[2]) / (z * tan(DEG2RAD(cg.refdef.fov_y * 0.5f)));
+    health = cg.snap->ps.stats[STAT_INFOCLIENT_HEALTH];
+    cgi.UI_DrawTeamTag(
+        cg_tagClient,
+        cg.refdef.x + cg.refdef.width * 0.5f * (1.0f - tx),
+        cg.refdef.y + cg.refdef.height * 0.5f * (1.0f - ty),
+        health > 100 ? 100 : health
+    );
+}
+
+/*
+===============
 CG_PlayerTeamIcon
 ===============
 */
@@ -68,6 +215,10 @@ void CG_PlayerTeamIcon(refEntity_t *pModel, entityState_t *pPlayerState)
     }
 
     if (pPlayerState->number == cg.snap->ps.clientNum) {
+        return;
+    }
+    // Added in Reloaded: the tagged player's tag is drawn in its place
+    if (pPlayerState->number == cg_tagClient && cg_tagEyesSet) {
         return;
     }
 
@@ -113,10 +264,8 @@ void CG_PlayerTeamIcon(refEntity_t *pModel, entityState_t *pPlayerState)
             if (bInArtillery) {
                 iconEnt.hModel = cgi.R_RegisterModel("textures/hud/inmenu_artilleryicon.spr");
                 bSpecialIcon   = qtrue;
-            } else if ((pPlayerState->eFlags & 0x80) != 0) {
-                iconEnt.hModel = cgi.R_RegisterModel("textures/hud/allies_headicon.spr");
             } else {
-                iconEnt.hModel = cgi.R_RegisterModel("textures/hud/axis_headicon.spr");
+                iconEnt.hModel = cgi.R_RegisterModel(CG_TeamHeadIcon((pPlayerState->eFlags & 0x80) != 0));
             }
         }
 
@@ -193,11 +342,7 @@ void CG_PlayerTeamIcon(refEntity_t *pModel, entityState_t *pPlayerState)
             cgi.R_AddRefSpriteToScene(&iconEnt);
 
             if (bSpecialIcon && bInTeam && fAlpha > 0.0f) {
-                if (pPlayerState->eFlags & EF_ALLIES) {
-                    iconEnt.hModel = cgi.R_RegisterModel("textures/hud/allies_headicon.spr");
-                } else {
-                    iconEnt.hModel = cgi.R_RegisterModel("textures/hud/axis_headicon.spr");
-                }
+                iconEnt.hModel = cgi.R_RegisterModel(CG_TeamHeadIcon((pPlayerState->eFlags & EF_ALLIES) != 0));
                 VectorMA(iconEnt.origin, 4.0f, cg.refdef.viewaxis[0], iconEnt.origin);
                 iconEnt.scale         = iconEnt.scale - 0.1;
                 iconEnt.shaderRGBA[3] = (int)(fAlpha * 255.0f);
@@ -879,7 +1024,8 @@ CG_CheckValidModels
 
 This verifies the allied player model and the german player model:
 - If they don't exist on the client, reset to the default allied player model
-- If they don't exist on the server, don't allow forceModel so the client explicitly know the skin isn't supported
+- If they don't exist on the server, force models draw that side in its default model (CG_UpdateForceModels),
+  unless the server sets sv_anyskin 1 (Added in Reloaded)
 ===============
 */
 void CG_CheckValidModels()
@@ -899,7 +1045,7 @@ void CG_CheckValidModels()
             modelpath = va("models/player/%s.tik", dm_playermodel->string);
         }
 
-        cg.serverAlliedModelValid = CG_IsValidServerModel(modelpath);
+        cg.serverAlliedModelValid = cgs.anySkin || CG_IsValidServerModel(modelpath);
     }
 
     if (dm_playergermanmodel->modified) {
@@ -907,7 +1053,7 @@ void CG_CheckValidModels()
         modelpath = va("models/player/%s.tik", dm_playergermanmodel->string);
         if (!cgi.R_RegisterModel(modelpath)) {
             cgi.Printf(
-                "Allied model '%s' is invalid, resetting to '%s'\n",
+                "Axis model '%s' is invalid, resetting to '%s'\n",
                 dm_playergermanmodel->string,
                 dm_playergermanmodel->resetString
             );
@@ -916,11 +1062,7 @@ void CG_CheckValidModels()
             modelpath = va("models/player/%s.tik", dm_playergermanmodel->string);
         }
 
-        cg.serverAxisModelValid = CG_IsValidServerModel(modelpath);
-    }
-
-    if (dm_playermodel->modified || dm_playergermanmodel->modified) {
-        cg_forceModelAllowed = cg.serverAlliedModelValid && cg.serverAxisModelValid;
+        cg.serverAxisModelValid = cgs.anySkin || CG_IsValidServerModel(modelpath);
     }
 }
 
@@ -968,6 +1110,14 @@ void CG_ServerModelUnloaded(qhandle_t handle)
 /*
 ===============
 CG_UpdateForceModels
+
+Changed in Reloaded: each side on its own. OPM forced no model at all while
+either side's model wasn't loaded on the server; now that side is drawn in
+its default model (american_army, german_wehrmacht_soldier), so force models
+work on any server. Stock servers load every stock model but four the model
+picker offers (global/DMprecache.scr names allied_oss, german_elite_gestapo,
+german_winter1 and 2, not allied_sas, german_elite_officer, german_winter_1
+and 2): those load only once a player wears them
 ===============
 */
 void CG_UpdateForceModels()
@@ -980,17 +1130,6 @@ void CG_UpdateForceModels()
     qboolean  isDirty;
 
     isDirty = dm_playermodel->modified || dm_playergermanmodel->modified || cg_forceModel->modified;
-
-    if (!cg_forceModelAllowed) {
-        if (isDirty) {
-            cgi.Printf(
-                "One or more of the selected players model don't exist on the server or are not loaded, using the "
-                "default skin\n"
-            );
-        }
-
-        return;
-    }
 
     if (cg.pAlliedPlayerModel && cg.pAxisPlayerModel && !isDirty) {
         return;
@@ -1006,6 +1145,13 @@ void CG_UpdateForceModels()
     if (!hModel) {
         Com_sprintf(szAlliesModel, sizeof(szAlliesModel), "models/player/%s.tik", dm_playermodel->resetString);
         hModel = cgi.R_RegisterModel(szAlliesModel);
+        if (hModel && Q_stricmp(pszAlliesPartial, dm_playermodel->resetString)) {
+            cgi.Printf(
+                "Force Models: the server has no '%s', the Allies drawn as '%s'\n",
+                pszAlliesPartial,
+                dm_playermodel->resetString
+            );
+        }
     }
 
     if (hModel) {
@@ -1023,6 +1169,13 @@ void CG_UpdateForceModels()
     if (!hModel) {
         Com_sprintf(szAxisModel, sizeof(szAxisModel), "models/player/%s.tik", dm_playergermanmodel->resetString);
         hModel = cgi.R_RegisterModel(szAxisModel);
+        if (hModel && Q_stricmp(pszAxisPartial, dm_playergermanmodel->resetString)) {
+            cgi.Printf(
+                "Force Models: the server has no '%s', the Axis drawn as '%s'\n",
+                pszAxisPartial,
+                dm_playergermanmodel->resetString
+            );
+        }
     }
 
     if (hModel) {
@@ -1061,6 +1214,17 @@ void CG_ProcessPlayerModel()
     cg_forceModel->modified        = qfalse;
 }
 
+// the shadow of a model to be drawn, when it casts one, in range and in view
+static void CG_ModelShadow(centity_t *cent, refEntity_t *model)
+{
+    if (!(cent->currentState.renderfx & RF_DONTDRAW) && (model->renderfx & RF_SHADOW) && cg_shadows->integer
+        && !CG_SimpleDistanceCull(model->origin, Square(1400))
+        && !CG_FrustumCullSphere(model->origin, model->radius + 64)) {
+        // add the shadow
+        CG_EntityShadow(cent, model);
+    }
+}
+
 /*
 ===============
 CG_ModelAnim
@@ -1071,15 +1235,14 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
     entityState_t *s1;
     entityState_t *sNext = NULL;
     refEntity_t    model;
+    refEntity_t    posed;
+    refEntity_t   *drawn;
     int            i;
     vec3_t         vMins, vMaxs, vTmp;
     const char    *szTagName;
     int            iAnimFlags;
     qboolean       bThirdPerson = qfalse;
-    qboolean       spectateFpHide = qfalse;
-    // Added in MoH Arena: the followed player as the hands of their first-person view, and what they hold
-    qboolean       spectateFpArms = qfalse;
-    qboolean       spectateFpHeld = qfalse;
+    qboolean       bRemotePlayer;
 
     s1 = &cent->currentState;
 
@@ -1087,27 +1250,6 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
     // Fixed in OPM
     //  Draw world model body when in camera
     bThirdPerson |= (cg.snap->ps.pm_flags & PMF_CAMERA_VIEW && !(cg.snap->ps.pm_flags & PMF_TURRET));
-
-    /*
-     * Added in Omaha: FP spectate — hide followed body / attachments / local chase
-     * ghost, but still run anims + ClientCommands so gunshot frame sounds fire.
-     * Early return previously muted weapon sounds and broke attach parents.
-     */
-    // Added in MoH Arena: in both UIs, for the server's first-person switch (CG_SpectateFP_Wanted)
-    if (CG_SpectateFP_Active()) {
-        const int followClient = CG_SpectateFP_FollowClient();
-        // Changed in MoH Arena: with a weapon in the hand the followed player is drawn as the hands of their
-        //  own view, and what they hold goes onto those hands (CG_SpectateFP_ArmsModel)
-        if (s1->number == followClient && s1->number != cg.snap->ps.clientNum && CG_SpectateFP_DrawArms()) {
-            spectateFpArms = qtrue;
-        } else if (s1->parent == followClient && s1->parent != cg.snap->ps.clientNum
-                   && CG_SpectateFP_ArmsReady()) {
-            spectateFpHeld = qtrue;
-        } else if (s1->number == followClient || s1->parent == followClient
-                   || s1->number == cg.snap->ps.clientNum || s1->parent == cg.snap->ps.clientNum) {
-            spectateFpHide = qtrue;
-        }
-    }
 
     if ((cg.snap->ps.pm_flags & PMF_INTERMISSION) && s1->number == cg.snap->ps.clientNum && !bThirdPerson) {
         // Don't render the first-person model during intermission
@@ -1172,12 +1314,7 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
     VectorSubtract(vMins, vMaxs, vTmp);
     model.radius = VectorLength(vTmp) * 0.5;
 
-    if (spectateFpArms) {
-        // Added in MoH Arena: the angles of a first-person model, from the eye of the spectator's view
-        CG_SpectateFP_ArmsPose(cent);
-        model.bone_quat = cent->bone_quat;
-        model.bone_tag  = s1->bone_tag;
-    } else if (s1->number == cg.snap->ps.clientNum) {
+    if (s1->number == cg.snap->ps.clientNum) {
         if (!bThirdPerson) {
             PmoveAdjustAngleSettings_Client(
                 cg.refdefViewAngles, cent->lerpAngles, &cg.predicted_player_state, &cent->currentState
@@ -1242,8 +1379,7 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
     model.tiki      = cgi.R_Model_GetHandle(cgs.model_draw[s1->modelindex]);
 
     if (s1->number != cg.snap->ps.clientNum && (s1->eType == ET_PLAYER || (s1->eFlags & EF_DEAD))) {
-        // Changed in MoH Arena: not for the hands of a followed player, which go with the player's own skin
-        if (!spectateFpArms && cg_forceModel->integer && cg_forceModelAllowed) {
+        if (cg_forceModel->integer) {
             //CG_UpdateForceModels();
 
             if (s1->eFlags & EF_AXIS) {
@@ -1305,8 +1441,7 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
             return;
         }
 
-        // Changed in MoH Arena: what a followed player holds goes onto the hands of their first-person view
-        if (!spectateFpHeld && (s1->parent != cg.snap->ps.clientNum || bThirdPerson)) {
+        if (s1->parent != cg.snap->ps.clientNum || bThirdPerson) {
             // attach the model to the world model
 
             // Fixed in OPM
@@ -1388,13 +1523,6 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
     // set surfaces
     memcpy(model.surfaces, s1->surfaces, MAX_MODEL_SURFACES);
 
-    /* Added in Omaha: invisible but still in the scene (attach + frame cmds). */
-    if (spectateFpHide) {
-        for (i = 0; i < MAX_MODEL_SURFACES; i++) {
-            model.surfaces[i] |= MDL_SURFACE_NODRAW;
-        }
-    }
-
     if (!(s1->renderfx & RF_ALWAYSDRAW) && s1->parent != ENTITYNUM_NONE && s1->parent == cg.snap->ps.clientNum
         && ((!cg_drawviewmodel->integer && !bThirdPerson) || cg.snap->ps.stats[STAT_INZOOM])) {
         // hide all surfaces while zooming or if the viewmodel shouldn't be shown
@@ -1403,11 +1531,15 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
         }
     }
 
-    if (!(s1->renderfx & RF_DONTDRAW) && (model.renderfx & RF_SHADOW) && cg_shadows->integer
-        && !CG_SimpleDistanceCull(model.origin, Square(1400))
-        && !CG_FrustumCullSphere(model.origin, model.radius + 64)) {
-        // add the shadow
-        CG_EntityShadow(cent, &model);
+    // Changed: another player's shadow, eye tag and team icon come after
+    // remote prediction has posed them (below), from the pose that is drawn.
+    // They came first, posing the skeleton at stock's time, so the shadow's
+    // feet, the tag and the icon lagged the drawn lean and crouch, and the
+    // skeleton was posed twice where the footsteps (stock's time) didn't need it
+    bRemotePlayer = s1->eType == ET_PLAYER && s1->number != cg.snap->ps.clientNum;
+
+    if (!bRemotePlayer) {
+        CG_ModelShadow(cent, &model);
     }
 
     iAnimFlags = 0;
@@ -1478,23 +1610,10 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
         cent->bFootOnGround_Right = qtrue;
     }
 
-    if (cent->currentState.eType == ET_PLAYER && !(cent->currentState.eFlags & EF_DEAD)) {
+    if (!bRemotePlayer && cent->currentState.eType == ET_PLAYER && !(cent->currentState.eFlags & EF_DEAD)) {
+        // Added in Reloaded
+        CG_TeamTagEyes(&model, &cent->currentState);
         CG_PlayerTeamIcon(&model, &cent->currentState);
-    }
-
-    // Added in MoH Arena: a followed player turns into the hands of their first-person view here, after the
-    //  steps and the shadow of the body. The animations the entity ran before belong to its other model, so
-    //  they are forgotten on every change, as for the own view below.
-    if (s1->eType == ET_PLAYER && s1->number != cg.snap->ps.clientNum
-        && CG_SpectateFP_ArmsChanged(s1->number, spectateFpArms)) {
-        for (i = 0; i < MAX_FRAMEINFOS; i++) {
-            cent->animLast[i] = -1;
-        }
-        cent->animLastWeight = 0;
-        cent->usageIndexLast = 0;
-    }
-    if (spectateFpArms) {
-        CG_SpectateFP_ArmsModel(cent, &model);
     }
 
     if (s1->number == cg.snap->ps.clientNum) {
@@ -1634,6 +1753,11 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
                 }
 
                 AnglesToAxis(cg.refdefViewAngles, cg.refdef.viewaxis);
+
+                if (!cg_righthand->integer && cg.snap->ps.stats[STAT_HEALTH] > 0 && !cg_animationviewmodel->integer) {
+                    // left-handed
+                    CG_MirrorViewModel(&model);
+                }
             }
 
             model.renderfx &= ~(RF_FIRST_PERSON | RF_THIRD_PERSON);
@@ -1643,6 +1767,7 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
     }
 
     model.reType = RT_MODEL;
+    drawn        = &model;
     if (!(s1->renderfx & RF_DONTDRAW)) {
         cgi.R_Model_GetHandle(model.hModel);
         if (VectorCompare(model.origin, vec3_origin)) {
@@ -1651,7 +1776,24 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
         }
 
         // add to refresh list
-        cgi.R_AddRefEntityToScene(&model, s1->parent);
+        // Changed: remote prediction poses another player for the time it draws
+        // their position for (CG_RP_PoseModel). The copy is what is drawn; the
+        // animations' commands below keep stock's times.
+        if (bRemotePlayer) {
+            if (CG_RP_PoseModel(cent, &model, &posed)) {
+                // the skeleton keeps a frame's first pose, and the footstep checks above may have made one
+                cgi.ForceUpdatePose(&posed);
+                drawn = &posed;
+            }
+            CG_ModelShadow(cent, drawn);
+        }
+        cgi.R_AddRefEntityToScene(drawn, s1->parent);
+    }
+
+    if (bRemotePlayer && !(cent->currentState.eFlags & EF_DEAD)) {
+        // (Added in Reloaded) after the pose, from the one drawn
+        CG_TeamTagEyes(drawn, &cent->currentState);
+        CG_PlayerTeamIcon(drawn, &cent->currentState);
     }
 
     CG_UpdateEntityEmitters(s1->number, &model, cent);
@@ -1671,7 +1813,20 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
         // process the entry commands of the current anim
         if (model.frameInfo[i].weight) {
             if (!((cent->animLastWeight >> i) & 1) || model.frameInfo[i].index != cent->animLast[i]) {
-                CG_ProcessEntityCommands(TIKI_FRAME_ENTRY, model.frameInfo[i].index, s1->number, &model, cent);
+                if (cent->animLastTimes[i] == -1 && s1->frameInfo[i].index == model.frameInfo[i].index
+                    && cg.snap->serverTime - s1->frameInfo[i].time * 1000 < cent->unseenBefore
+                    && (s1->frameInfo[i].time > CG_ANIM_STALE_START
+                        || s1->frameInfo[i].time >= cgi.Anim_Time(model.tiki, model.frameInfo[i].index) - 0.001f)) {
+                    // Added: just come into the snapshots (a player round a corner or
+                    // behind a wall, dropped by the server's visibility test a moment)
+                    // in an animation that began out of our sight and is well under way
+                    // or over and held (a cocked grenade's): what it started stays on,
+                    // but its one-time sounds and effects are stale (else his grenade's
+                    // pin is heard pulled again). A shot just fired still sounds.
+                    CG_ProcessEntityLastingCommands(TIKI_FRAME_ENTRY, model.frameInfo[i].index, s1->number, &model, cent);
+                } else {
+                    CG_ProcessEntityCommands(TIKI_FRAME_ENTRY, model.frameInfo[i].index, s1->number, &model, cent);
+                }
                 if (cent->animLastTimes[i] == -1) {
                     cent->animLast[i]      = model.frameInfo[i].index;
                     cent->animLastTimes[i] = model.frameInfo[i].time;

@@ -354,6 +354,14 @@ static int MoHArena_DrawTriangles(
 	R_SelectTexture( 0 );
 	R_TexEnv( TEXENV_MODULATE );
 	R_State( GLS_DEPTHTEST_DISABLE | GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA );
+	// Added in MoH Arena
+	//  Both faces: the 2D draws issued above leave their shader's culling
+	//  (most cull one face), and the module's triangles keep no winding. The
+	//  F7 cursor's arrow winds the other way from the menu's quads, so it was
+	//  culled while the menu showed. The shadows and the 2D window set the
+	//  culling past R_Cull's cache, so it is forced.
+	glState.faceCulling = -1;
+	R_Cull( CT_TWO_SIDED );
 	R_EnableTexture( qtrue );
 	moharenaDrew = qtrue;
 	RB_SetScissor( left, glConfig.vidHeight - bottom, right - left, bottom - top );

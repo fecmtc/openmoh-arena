@@ -27,6 +27,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 //  - vk.c: frames, command buffers, render state, drawing, clears, readback
 //  - vk_image.c: textures, samplers, uploads
 //  - vk_pipeline.c: pipeline cache, pipelines created before their first draw
+//  - vk_radar.c: the Competitive HUD radar's picture made on the GPU
 //  - vk_shaders.c: SPIR-V generated from shaders/ by shaders/compile_shaders.sh
 //
 // Vulkan is loaded through SDL (SDL_Vulkan_GetVkGetInstanceProcAddr), so the
@@ -54,6 +55,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #define VK_PRESENT_FENCES			16		// presents whose fence may be pending (swapchain_maintenance1)
 #define VK_MAX_RETIRED_SWAPCHAINS	8		// replaced swapchains whose presents may be pending
 #define VK_MAX_TEXTURES				4096	// live texture handles
+#define VK_TEXTURE_ARRAY_SETS		4		// bindless textures: sets of every texture slot a frame slot has (see vk_image.c)
 #define VK_MAX_DEPTH_READS			256		// vk_queue_depth_reads per frame
 #define VK_DEPTH_READ_FRAMES		300		// the depth image stays readable this many frames after the last read
 
@@ -311,6 +313,8 @@ typedef struct {
 	float	invExtent[2];	// 1 / the swapchain's size
 	float	black;			// r_hdrBlack; 0 with an SDR swapchain but for the HDR look's calibration
 	float	sdrBox;			// the HDR look's peak calibration screen: the box, linear (VK_OutputSdrBox)
+	float	contrast;		// r_contrast, 1 none (Omaha's)
+	float	vibrance;		// r_vibrance, 1 none
 } vkOutputPush_t;
 
 typedef struct {
@@ -330,7 +334,14 @@ typedef struct {
 	VkDeviceSize	stagingOffset;
 	vkBuffer_t		dlightBuffer;	// lights of vk_add_dlights (vkDlightGPU_t), set 2 of the shaders
 	VkDescriptorSet	dlightSet;		// set 2: the dlight buffer, the skin data and this frame's skin data
-	VkDescriptorSet	textureArraySet;	// bindless textures: set 0, every texture slot as of this frame's begin
+	// bindless textures: set 0, every texture slot (vk_image.c). The draws
+	// bind textureArraySet, one of textureArraySets: a slot that changes
+	// after a draw bound it goes in the next one, a copy, for the draws after
+	VkDescriptorSet	textureArraySets[VK_TEXTURE_ARRAY_SETS];
+	VkDescriptorSet	textureArraySet;
+	int				textureArrayIndex;	// of textureArraySet in textureArraySets
+	int				textureArrayCount;	// of textureArraySets in the command buffer being recorded, textureArraySet's included
+	qboolean		textureArrayBound;	// textureArraySet bound in it
 	int				numDlights;
 	// the lists of more than 32 lights, at their place in the dlight buffer
 	// (which is write-combined memory): the draws whose lights span more
@@ -369,6 +380,7 @@ typedef struct {
 	uint64_t	skinDraws;			// skinned draws (drawGeometry_t::isSkinned)
 	uint64_t	pipelineBinds;
 	uint64_t	descriptorBinds;	// descriptor sets bound
+	uint64_t	textureArrayCopies;	// bindless textures: sets copied for a slot that changed after a draw bound the set
 	uint64_t	vertexBinds;		// vkCmdBindVertexBuffers calls (the streams, the normals)
 	uint64_t	indexBinds;			// vkCmdBindIndexBuffer calls
 	uint64_t	pushConstants;		// vkCmdPushConstants calls
@@ -503,6 +515,9 @@ typedef struct {
 	uint32_t			queueFamily;
 	uint32_t			timestampValidBits;	// 0: the queue has no timestamps
 	VkQueue				queue;
+	VkResult			failure;			// first fatal check, on the main thread
+	qboolean			shuttingDown;
+	VkResult			shutdownResult;
 
 	// a queue of a compute-only family beside the graphics one, with
 	// timeline semaphores: the ambient occlusion's passes run on it beside
@@ -542,6 +557,8 @@ typedef struct {
 	VkImageView			swapchainViews[VK_MAX_SWAPCHAIN_IMAGES];
 	VkFramebuffer		swapchainFramebuffers[VK_MAX_SWAPCHAIN_IMAGES];
 	qboolean			swapchainOutOfDate;
+	qboolean			swapchainSizePending;		// surface extent differed from SDL at creation
+	VkSurfaceTransformFlagBitsKHR swapchainTransform;
 	int					swapchainDrawableWidth;		// window size the swapchain was created for
 	int					swapchainDrawableHeight;
 	vkRetiredSwapchain_t retiredSwapchains[VK_MAX_RETIRED_SWAPCHAINS];
@@ -590,6 +607,7 @@ typedef struct {
 	VkFramebuffer		framebuffer;
 	VkRenderPass		depthResolvePass;	// multisampling: resolves the depth/stencil buffer for readbacks
 	VkFramebuffer		depthResolveFramebuffer;
+	uint64_t			blurSerial;		// the frame last blurred in (vk_frame_blur)
 
 	// shared objects
 	VkDescriptorSetLayout textureSetLayout;
@@ -620,7 +638,7 @@ typedef struct {
 	VkImage				targetImage;
 	VkFramebuffer		targetFramebuffer;
 	uint32_t			targetIndex;	// swapchain image for VK_TARGET_SWAPCHAIN
-	qboolean			acquireWaitPending;	// the next submission waits for the held image's semaphore
+	qboolean			acquireWaitPending;	// the held acquire semaphore has yet to be waited on
 
 	// the swapchain image acquired for the next present (VK_AcquireNextImage),
 	// usually right after the previous present
@@ -666,14 +684,14 @@ FUNCTIONS
 void		VK_CreateDevice( void );
 void		VK_DestroyDevice( void );
 void		VK_CreateSwapchain( void );
-void		VK_DestroySwapchain( void );
-void		VK_DestroyRetiredSwapchains( qboolean wait );
+void		VK_DestroyRetiredSwapchains( void );
+VkResult	VK_ShutdownSwapchains( VkResult result );
 void		VK_PreparePresentFence( void );
 VkResult	VK_TryPreparePresentFence( void );
 void		VK_PresentFenceUsed( void );
-void		VK_DestroyPresentFences( void );
 const char	*VK_SwapchainPresentModeName( void );
 void		VK_GetDrawableSize( int *width, int *height );
+uint32_t	VK_GetWindowProperties( void );	// an SDL_PropertiesID
 const char	*VK_ResultString( VkResult result );
 uint64_t	VK_Microseconds( void );
 void		VK_Check( VkResult result, const char *what );
@@ -681,7 +699,7 @@ void		VK_Check( VkResult result, const char *what );
 
 // vk.c
 void		VK_CreateSwapchainTargets( void );
-void		VK_ReleaseHeldImage( void );
+VkResult	VK_ReleaseHeldImage( void );
 void		VK_DestroySwapchainTargets( void );
 uint32_t	VK_FindMemoryType( uint32_t typeBits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred );
 VkDeviceMemory VK_AllocateMemory( VkDeviceSize size, uint32_t memoryType );
@@ -693,6 +711,7 @@ void		VK_DeferDestroyRange( int block, VkDeviceSize offset, VkDeviceSize size );
 void		VK_BeginFrameIfNeeded( void );
 void		VK_EndRenderPass( void );
 void		VK_FlushAndWait( void );
+void		VK_ForgetBindings( void );
 VkCommandBuffer VK_GetUploadCommandBuffer( void );
 qboolean	VK_FormatHasFeatures( VkFormat format, VkFormatFeatureFlags features );
 void		VK_CreateImageShared( VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImageAspectFlags aspect,
@@ -724,10 +743,15 @@ when the surface offers it and the window is in HDR (SDL)
 
 typedef struct {
 	qboolean		enabled;		// r_hdrOutput latched on, and the instance has VK_EXT_swapchain_colorspace
-	// r_hdrOutput 2 (the HDR look in SDR): the output pass exists for the
-	// calibration screens only; the other frames go to the swapchain as
-	// without HDR output
+	// an SDR swapchain's output pass (Omaha's: always, it was the HDR look's
+	// only), for the HDR look's calibration screens and the grade (r_contrast,
+	// r_vibrance); the other frames go to the swapchain as without HDR output
 	qboolean		sdrPass;
+	qboolean		hdrLook;		// r_hdrOutput 2 (the HDR look in SDR), latched
+	// the grade of the frame being drawn (VK_OutputBeginFrame), and whether an
+	// SDR frame goes through the pass for it
+	float			contrast, vibrance;
+	qboolean		gradeFrame;
 	qboolean		metadata;		// VK_EXT_hdr_metadata is enabled
 	vkHdrMode_t		mode;			// the swapchain's
 	qboolean		windowHdr;		// SDL's HDR state of the window when the swapchain was chosen
@@ -764,6 +788,8 @@ qboolean	VK_OutputDrawsFrame( const vkFrame_t *frame );
 qboolean	VK_OutputChooseFormat( const VkSurfaceFormatKHR *formats, uint32_t count, VkSurfaceFormatKHR *chosen );
 void		VK_OutputSwapchainCreated( void );
 void		VK_OutputUpdate( void );
+void		VK_OutputBeginFrame( void );
+void		VK_OutputFillTarget( vkOutputPush_t *push );
 void		VK_OutputFillPush( vkOutputPush_t *push );
 void		VK_OutputExpansion( float *params );
 float		VK_OutputSdrBox( void );
@@ -782,6 +808,7 @@ void		VK_ChainPresentId( VkPresentInfoKHR *presentInfo, VkPresentIdKHR *presentI
 void		VK_ProbePresent( uint64_t inputUs, uint64_t presentAt, uint64_t id );
 VkResult	VK_WaitForPresentShown( uint64_t id, uint64_t *us );
 void		VK_JoinSubmittingJobs( void );
+qboolean	VK_InputFenceReady( int slot );
 void		VK_LockSubmitQueue( void );
 void		VK_UnlockSubmitQueue( void );
 void		VK_JoinSubmitJob( int slot );
@@ -808,6 +835,18 @@ void		VK_FinishUploads( VkCommandBuffer cmd, qboolean upload );
 void		VK_FreeMemoryRange( int block, VkDeviceSize offset, VkDeviceSize size );
 void		VK_MemoryBlockInfo( int *numBlocks, VkDeviceSize *size, VkDeviceSize *used );
 void		*VK_StagingAlloc( VkDeviceSize size, VkDeviceSize alignment, VkBuffer *buffer, VkDeviceSize *offset );
+void		VK_UploadTextureGPU( image_t *image, int x, int y, int width, int height, VkBuffer buffer, VkDeviceSize offset,
+				void ( *make )( VkCommandBuffer cmd, const void *data ), const void *data );
+
+// vk_radar.c
+void		VK_RadarInit( void );
+void		VK_RadarShutdown( void );
+void		VK_RadarShutdownObjects( void );
+
+// vk_blur.c
+void		VK_FrameBlurInit( void );
+void		VK_FrameBlurShutdown( void );	// the device idle
+void		VK_FrameBlurRecord( VkCommandBuffer cmd, VkImage target, const vkTexture_t *dst );
 
 // vk_framelog.c
 extern qboolean	vk_frameLog;	// r_vkFrameLog: the frame log records
@@ -931,6 +970,18 @@ extern const size_t		vk_spirv_effects_clip_vert_size;
 // vk_shaders_hdr.c
 extern const uint32_t	vk_spirv_output_frag[];
 extern const size_t		vk_spirv_output_frag_size;
+
+// vk_shaders_radar.c
+extern const uint32_t	vk_spirv_radar_comp[];
+extern const size_t		vk_spirv_radar_comp_size;
+extern const uint32_t	vk_spirv_radar_changing_comp[];
+extern const size_t		vk_spirv_radar_changing_comp_size;
+
+// vk_shaders_blur.c
+extern const uint32_t	vk_spirv_frame_blur_comp[];
+extern const size_t		vk_spirv_frame_blur_comp_size;
+extern const uint32_t	vk_spirv_frame_blur_vertical_comp[];
+extern const size_t		vk_spirv_frame_blur_vertical_comp_size;
 
 // vk_shaders_temporal.c
 extern const uint32_t	vk_spirv_generic_temporal_vert[];
@@ -1063,7 +1114,7 @@ typedef struct {
 	qboolean		enabled;
 	qboolean		active;			// a scene is being drawn (between vk_begin_scene and vk_end_scene)
 	qboolean		clearPending;	// the scene's first render pass clears its images (renderPassClear)
-	uint64_t		sceneSerial;	// the frame of the last scene, 0 for none
+	uint64_t		sceneSerial;	// the frame of the last scene (or of one left out: nothing read it), 0 for none
 	uint64_t		historySerial;	// the frame whose scene the other images hold, 0 for none
 	int				current;		// the images of VK_TEMPORAL_HISTORY this frame's scene writes
 
@@ -1254,6 +1305,10 @@ typedef struct {
 	float			prevModelview[16];
 	float			prevModelviewFor[16];	// the modelview it was given with
 	qboolean		objectMotion;	// it applies: the draws move (VK_PIPE_MOTION)
+	// the explicit last frame's projection of the perspective draws
+	// (vk_set_prev_projection: the first-person weapon's own)
+	qboolean		prevProjectionSet;
+	float			drawPrevProjection[16];
 } vkTemporal_t;
 
 extern vkTemporal_t	vkt;
@@ -1264,6 +1319,7 @@ void		VK_TemporalCreateTargets( void );
 void		VK_TemporalDestroyTargets( void );
 void		VK_TemporalDepthChanged( void );
 void		VK_TemporalUpdateFeatures( void );
+qboolean	VK_TemporalSceneWanted( void );
 void		VK_TemporalInitPipelines( void );
 void		VK_TemporalShutdownPipelines( void );
 void		VK_TemporalBeginFrame( vkFrame_t *frame, VkBuffer skinData );
@@ -1287,7 +1343,7 @@ typedef struct {
 void		VK_TemporalTakeAoSubmitInfo( uint64_t *signalValue, uint64_t *waitValue );
 void		VK_TemporalAoChainSubmit( vkAoSubmitChain_t *c, VkSubmitInfo *submit, uint64_t signalValue, uint64_t waitValue );
 void		VK_TemporalFinishAoCompute( void );
-void		VK_TemporalAbortAoCompute( void );
+VkResult	VK_TemporalAbortAoCompute( void );
 
 // cvars
 extern cvar_t	*r_vkValidation;

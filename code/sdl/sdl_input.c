@@ -90,101 +90,6 @@ static void IN_PrintKey( const SDL_KeyboardEvent *keysym, keyNum_t key, qboolean
 	Com_Printf( " Q:0x%02x(%s)\n", key, Key_KeynumToString( key ) );
 }
 
-#define MAX_CONSOLE_KEYS 16
-
-/*
-===============
-IN_IsConsoleKey
-
-TODO: If the SDL_Scancode situation improves, use it instead of
-      both of these methods
-===============
-*/
-static qboolean IN_IsConsoleKey( keyNum_t key, int character )
-{
-	typedef struct consoleKey_s
-	{
-		enum
-		{
-			QUAKE_KEY,
-			CHARACTER
-		} type;
-
-		union
-		{
-			keyNum_t key;
-			int character;
-		} u;
-	} consoleKey_t;
-
-	static consoleKey_t consoleKeys[ MAX_CONSOLE_KEYS ];
-	static int numConsoleKeys = 0;
-	int i;
-
-	// Only parse the variable when it changes
-	if( cl_consoleKeys->modified )
-	{
-		char *text_p, *token;
-
-		cl_consoleKeys->modified = qfalse;
-		text_p = cl_consoleKeys->string;
-		numConsoleKeys = 0;
-
-		while( numConsoleKeys < MAX_CONSOLE_KEYS )
-		{
-			consoleKey_t *c = &consoleKeys[ numConsoleKeys ];
-			int charCode = 0;
-
-			token = COM_Parse( &text_p );
-			if( !token[ 0 ] )
-				break;
-
-			charCode = Com_HexStrToInt( token );
-
-			if( charCode > 0 )
-			{
-				c->type = CHARACTER;
-				c->u.character = charCode;
-			}
-			else
-			{
-				c->type = QUAKE_KEY;
-				c->u.key = Key_StringToKeynum( token );
-
-				// 0 isn't a key
-				if( c->u.key <= 0 )
-					continue;
-			}
-
-			numConsoleKeys++;
-		}
-	}
-
-	// If the character is the same as the key, prefer the character
-	if( key == character )
-		key = 0;
-
-	for( i = 0; i < numConsoleKeys; i++ )
-	{
-		consoleKey_t *c = &consoleKeys[ i ];
-
-		switch( c->type )
-		{
-			case QUAKE_KEY:
-				if( key && c->u.key == key )
-					return qtrue;
-				break;
-
-			case CHARACTER:
-				if( c->u.character == character )
-					return qtrue;
-				break;
-		}
-	}
-
-	return qfalse;
-}
-
 /*
 ===============
 IN_TranslateSDLToQ3Key
@@ -194,7 +99,14 @@ static keyNum_t IN_TranslateSDLToQ3Key( const SDL_KeyboardEvent *keysym, qboolea
 {
 	keyNum_t key = 0;
 
-	if( keysym->scancode >= SDL_SCANCODE_1 && keysym->scancode <= SDL_SCANCODE_0 )
+	if( keysym->scancode == SDL_SCANCODE_GRAVE )
+	{
+		// Changed: the key left of 1 is the console key whatever the layout prints on it, as stock (MOHAA.exe
+		// 0x4898d3, 0x4365d7). It was one only where the layout printed no ASCII there: a German ^, a Hungarian
+		// 0 or an Italian \ made it an ordinary key, and the console had none
+		key = K_CONSOLE;
+	}
+	else if( keysym->scancode >= SDL_SCANCODE_1 && keysym->scancode <= SDL_SCANCODE_0 )
 	{
 		// Always map the number keys as such even if they actually map
 		// to other characters (eg, "1" is "&" on an AZERTY keyboard).
@@ -209,12 +121,6 @@ static keyNum_t IN_TranslateSDLToQ3Key( const SDL_KeyboardEvent *keysym, qboolea
 	{
 		// These happen to match the ASCII chars
 		key = (int)keysym->key;
-	}
-	else if (keysym->scancode == SDL_SCANCODE_GRAVE)
-	{
-		// Added in OPM
-		// so the console can be toggled properly
-		key = '`';
 	}
 	else
 	{
@@ -311,12 +217,6 @@ static keyNum_t IN_TranslateSDLToQ3Key( const SDL_KeyboardEvent *keysym, qboolea
 
 	if( in_keyboardDebug->integer )
 		IN_PrintKey( keysym, key, down );
-
-	if( IN_IsConsoleKey( key, 0 ) )
-	{
-		// Console keys can't be bound or generate characters
-		key = K_CONSOLE;
-	}
 
 	return key;
 }
@@ -1053,6 +953,12 @@ static void IN_ProcessEvents( void )
 				if( ( key = IN_TranslateSDLToQ3Key( &e.key, qtrue ) ) )
 					Com_QueueEvent( in_eventTime, SE_KEY, key, qtrue, 0, NULL );
 
+				// Fixed: the console key pressed while something takes what's typed (from the chat's line). As a
+				// dead key (a German ^) it was kept for the first letter typed in the console. Text input off
+				// drops it; IN_UpdateTextInput turns it on again at the next frame if a line still takes text
+				if( key == K_CONSOLE && !e.key.repeat && SDL_TextInputActive( SDL_window ) )
+					SDL_StopTextInput( SDL_window );
+
 				if( key == K_BACKSPACE )
 					Com_QueueEvent( in_eventTime, SE_CHAR, CTRL('h'), 0, 0, NULL );
 				else if (key == K_ENTER || key == K_TAB || key == K_ESCAPE) // Added in OPM: mostly used by UINotepad
@@ -1107,15 +1013,7 @@ static void IN_ProcessEvents( void )
 						}
 
 						if( utf32 != 0 )
-						{
-							if( IN_IsConsoleKey( 0, utf32 ) )
-							{
-								Com_QueueEvent( in_eventTime, SE_KEY, K_CONSOLE, qtrue, 0, NULL );
-								Com_QueueEvent( in_eventTime, SE_KEY, K_CONSOLE, qfalse, 0, NULL );
-							}
-							else
-								Com_QueueEvent( in_eventTime, SE_CHAR, utf32, 0, 0, NULL );
-						}
+							Com_QueueEvent( in_eventTime, SE_CHAR, utf32, 0, 0, NULL );
           }
         }
 				break;
@@ -1214,7 +1112,10 @@ static void IN_ProcessEvents( void )
 			case SDL_EVENT_WINDOW_MINIMIZED:    Cvar_SetValue( "com_minimized", 1 ); break;
 			case SDL_EVENT_WINDOW_RESTORED:
 			case SDL_EVENT_WINDOW_MAXIMIZED:    Cvar_SetValue( "com_minimized", 0 ); break;
-			case SDL_EVENT_WINDOW_FOCUS_LOST:   Cvar_SetValue( "com_unfocused", 1 ); break;
+			case SDL_EVENT_WINDOW_FOCUS_LOST:
+				Cvar_SetValue( "com_unfocused", 1 );
+				Com_QueueEvent( in_eventTime, SE_CLEAR_KEYS, 0, 0, 0, NULL );
+				break;
 			case SDL_EVENT_WINDOW_FOCUS_GAINED: Cvar_SetValue( "com_unfocused", 0 ); break;
 
 			default:
@@ -1238,6 +1139,28 @@ void IN_PumpEvents( void )
 {
 	if( SDL_WasInit( SDL_INIT_VIDEO ) )
 		SDL_PumpEvents( );
+}
+
+/*
+===============
+IN_UpdateTextInput
+
+Added: text input is on only while something takes what's typed (UI_TakesText), as SDL means it. On all the time,
+the platform's text system kept a dead key (a German ^, a US-International `) for the letter after it: in play that
+letter was lost, and on X11 the dead key itself gave no key event, the console key among them
+===============
+*/
+static void IN_UpdateTextInput( void )
+{
+	qboolean want = UI_TakesText( );
+
+	if( !want == !SDL_TextInputActive( SDL_window ) )
+		return;
+
+	if( want )
+		SDL_StartTextInput( SDL_window );
+	else
+		SDL_StopTextInput( SDL_window );
 }
 
 /*
@@ -1275,6 +1198,7 @@ void IN_Frame( void )
 	else
 		IN_ActivateMouse( cls.glconfig.isFullscreen );
 
+	IN_UpdateTextInput( );
 	IN_ProcessEvents( );
 
 	// Set event time for next frame to earliest possible time an event could happen
@@ -1315,8 +1239,6 @@ void IN_Init( void *windowData )
 
 	in_joystick = Cvar_Get( "in_joystick", "0", CVAR_ARCHIVE|CVAR_LATCH );
 	in_joystickThreshold = Cvar_Get( "joy_threshold", "0.15", CVAR_ARCHIVE );
-
-	SDL_StartTextInput( SDL_window );
 
 	mouseAvailable = ( in_mouse->value != 0 );
 	IN_DeactivateMouse( Cvar_VariableIntegerValue( "r_fullscreen" ) != 0 );

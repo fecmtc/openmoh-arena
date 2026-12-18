@@ -552,20 +552,19 @@ static void SetFarClip( void )
 
 /*
 ===============
-R_BuildProjection
+R_PerspectiveMatrix
 
-Added in MoH Arena, from Omaha (commit 35f58e8): the projection matrix for one
-near plane, what R_SetupProjection did in place
+A projection matrix of fields of view fovX x fovY (degrees)
 ===============
 */
-static void R_BuildProjection( float *m, float zNear, float zFar, float tanX, float tanY ) {
+static void R_PerspectiveMatrix( float fovX, float fovY, float zNear, float zFar, float *m ) {
 	float	xmin, xmax, ymin, ymax;
 	float	width, height, depth;
 
-	ymax = zNear * tanY;
+	ymax = zNear * tan( fovY * M_PI / 360.0f );
 	ymin = -ymax;
 
-	xmax = zNear * tanX;
+	xmax = zNear * tan( fovX * M_PI / 360.0f );
 	xmin = -xmax;
 
 	width = xmax - xmin;
@@ -604,8 +603,9 @@ R_SetupProjection
 ===============
 */
 void R_SetupProjection( void ) {
-	float	tanX, tanY;
-	float	zNear, zFar, maxNear;
+	float		tanX, tanY;
+	float		zNear, zFar, maxNear, worldNear;
+	qboolean	vmFov;
 
 	// dynamically compute far clip plane distance
 	SetFarClip();
@@ -613,8 +613,6 @@ void R_SetupProjection( void ) {
 	//
 	// set up projection matrix
 	//
-	tanX	= tan( tr.refdef.fov_x * M_PI / 360.0f );
-	tanY	= tan( tr.refdef.fov_y * M_PI / 360.0f );
 	zNear	= r_znear->value;
 	zFar	= tr.viewParms.zFar;
 
@@ -622,15 +620,28 @@ void R_SetupProjection( void ) {
 	// Added in MoH Arena, fixed in Omaha
 	//  Wide fovs push the near plane corners further than the eye clearance,
 	//  letting the view see through walls when leaning; pull the plane in
-	maxNear = R_NEARPLANE_RADIUS / sqrt( 1.0f + tanX * tanX + tanY * tanY );
-	if ( zNear > maxNear ) {
-		zNear = maxNear;
+	tanX		= tan( tr.refdef.fov_x * M_PI / 360.0f );
+	tanY		= tan( tr.refdef.fov_y * M_PI / 360.0f );
+	maxNear		= R_NEARPLANE_RADIUS / sqrt( 1.0f + tanX * tanX + tanY * tanY );
+	worldNear	= zNear > maxNear ? maxNear : zNear;
+
+	R_PerspectiveMatrix( tr.refdef.fov_x, tr.refdef.fov_y, worldNear, zFar, tr.viewParms.projectionMatrix );
+
+	// the first-person weapon's own (refdef_t viewmodel_fov_x/y), the same
+	// depths: only where it differs from the scene's
+	vmFov = tr.refdef.viewmodel_fov_x > 0 && tr.refdef.viewmodel_fov_x < 180
+		&& tr.refdef.viewmodel_fov_y > 0 && tr.refdef.viewmodel_fov_y < 180
+		&& ( tr.refdef.viewmodel_fov_x != tr.refdef.fov_x || tr.refdef.viewmodel_fov_y != tr.refdef.fov_y );
+	// Changed in MoH Arena, from Omaha: also where the scene's near plane was
+	// pulled in, the weapon keeping the configured one
+	tr.viewParms.vmProjection = !tr.viewParms.isPortal && !tr.viewParms.isPortalSky && ( vmFov || worldNear != zNear );
+	if ( tr.viewParms.vmProjection ) {
+		if ( vmFov ) {
+			R_PerspectiveMatrix( tr.refdef.viewmodel_fov_x, tr.refdef.viewmodel_fov_y, zNear, zFar, tr.viewParms.vmProjectionMatrix );
+		} else {
+			R_PerspectiveMatrix( tr.refdef.fov_x, tr.refdef.fov_y, zNear, zFar, tr.viewParms.vmProjectionMatrix );
+		}
 	}
-
-	R_BuildProjection( tr.viewParms.projectionMatrix, zNear, zFar, tanX, tanY );
-
-	// Added in MoH Arena, from Omaha: view model keeps the configured near plane
-	R_BuildProjection( tr.viewParms.weaponProjectionMatrix, r_znear->value, zFar, tanX, tanY );
 }
 
 /*
@@ -1262,7 +1273,7 @@ void R_AddSpriteSurf(surfaceType_t* surface, shader_t* shader, float zDistance)
 		zDistance = MAX_SPRITE_DIST_SQUARED;
 	}
 
-	index = tr.refdef.numSpriteSurfs % MAX_SPRITES;
+	index = tr.refdef.numSpriteSurfs % MAX_SPRITESURFS;	// the array's size, which R_SortDrawSurfs clamps the count to
     tr.refdef.spriteSurfs[index].sort = (int)(MAX_SPRITE_DIST_SQUARED - zDistance) | (shader->sortedIndex << QSORT_SHADERNUM_SHIFT);
     tr.refdef.spriteSurfs[index].surface = surface;
     tr.refdef.numSpriteSurfs++;
@@ -1829,6 +1840,9 @@ void R_RenderView (viewParms_t *parms) {
 
 	// the lens flares' traces for this view, for the back end
 	R_FlareTraces();
+	// and the sun and lights of the entities it lights by sphere, chosen
+	// with traces too
+	R_SphereLights(firstDrawSurf);
 
     R_SortDrawSurfs(
 		tr.refdef.drawSurfs + firstDrawSurf, tr.refdef.numDrawSurfs - firstDrawSurf,

@@ -27,7 +27,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "cg_parsemsg.h"
 #include "cg_specialfx.h"
 #include "cg_radar.h"
-#include "cg_hitmarker.h"
 
 #include "../corepp/str.h"
 
@@ -334,6 +333,12 @@ static void CG_MakeBulletHole(
         return;
     }
 
+    if (cg_protocol < protocol_e::PROTOCOL_MOHTA_MIN && !CG_CheckMakeMarkOnEntity(trace.entityNum)) {
+        // AA 1.11 makes no puff or sound either on an entity that takes no
+        // marks (cgamex86.dll 0x3002de06-0x3002de31)
+        return;
+    }
+
     VectorAdd(trace.endpos, trace.plane.normal, vFrom);
     fRadius     = 2.0f;
     sBulletHole = "bhole_";
@@ -406,6 +411,13 @@ static void CG_MakeBulletHole(
         break;
     }
 
+    if (iLarge && cg_protocol < protocol_e::PROTOCOL_MOHTA_MIN) {
+        // AA 1.11's large bullet makes a hole 1.5 times bigger
+        // (cgamex86.dll 0x3002e0fe-0x3002e116); the effect's step up is in
+        // CG_MakeBulletHoleType
+        fRadius *= 1.5f;
+    }
+
     if (fRadius && CG_CheckMakeMarkOnEntity(trace.entityNum)) {
         fRadius *= 1.f + crandom() * 0.2f;
 
@@ -426,7 +438,15 @@ static void CG_MakeBulletHole(
         );
     }
 
-    CG_MakeBulletHoleType(vFrom, i_vNorm, iLarge, iEffect, fRadius, bMakeSound);
+    if (cg_protocol < protocol_e::PROTOCOL_MOHTA_MIN) {
+        // AA 1.11 aims the hit effect along the surface the trace found
+        // (cgamex86.dll 0x3002e1bf), not the normal passed in, which for a
+        // server's wall impact is rounded to one of 162 directions;
+        // Spearhead and Breakthrough use the one passed in
+        CG_MakeBulletHoleType(vFrom, trace.plane.normal, iLarge, iEffect, fRadius, bMakeSound);
+    } else {
+        CG_MakeBulletHoleType(vFrom, i_vNorm, iLarge, iEffect, fRadius, bMakeSound);
+    }
 }
 
 static void CG_MakeBubbleTrail(const vec3_t i_vStart, const vec3_t i_vEnd, int iLarge, float alpha = 1.0f)
@@ -816,8 +836,9 @@ static void CG_MakeBulletTracerInternal(
         }
     } else {
         for (iBullet = 0; iBullet < iNumImpacts; iBullet++) {
+            // the shot's own large flag, as stock (cgamex86.dll 0x3002eee7)
             CG_MakeBulletHole(
-                tImpacts[iBullet].endpos, tImpacts[iBullet].plane.normal, iNumImpacts, &tImpacts[iBullet], qtrue, -1
+                tImpacts[iBullet].endpos, tImpacts[iBullet].plane.normal, iLarge, &tImpacts[iBullet], qtrue, -1
             );
         }
     }
@@ -856,6 +877,12 @@ static void CG_MakeBulletTracer(
 {
     bullet_tracer_t *bullet_tracer;
     int              i;
+
+    // Added in Reloaded
+    //  where a hit on a player watched through their eyes came from (cg_followeyes.c)
+    for (i = 0; i < i_iNumBullets; i++) {
+        CG_FollowEyes_Shot(i_vStart, i_vEnd[i]);
+    }
 
     if (bullet_tracer_bullets_count >= MAX_BULLET_TRACERS) {
         Com_Printf("CG_MakeBulletTracer: MAX_BULLET_TRACERS exceeded\n");
@@ -1085,6 +1112,10 @@ void CG_MakeExplosionEffect(const vec3_t vPos, int iType)
     vEnd[2] = vPos[2] - 64.0;
     fRadius = 64.0;
 
+    // Added in Reloaded
+    //  where a hit on a player watched through their eyes came from (cg_followeyes.c)
+    CG_FollowEyes_Blast(vPos);
+
     if ((CG_PointContents(vPos, 0)) & MASK_WATER) {
         iBaseEffect = SFX_EXP_GREN_PUDDLE;
         sfxManager.MakeEffect_Normal(iBaseEffect, vPos, Vector(0, 0, 1));
@@ -1144,9 +1175,13 @@ void CG_MakeExplosionEffect(const vec3_t vPos, int iType)
             iSurfEffect = SFX_EXP_TANK_SNOW;
             break;
         case SFX_EXP_BAZOOKA_BASE:
-            iSurfEffect = SFX_EXP_BAZOOKA_SNOW;
             if (cg_protocol >= protocol_e::PROTOCOL_MOHTA_MIN) {
+                iSurfEffect = SFX_EXP_BAZOOKA_SNOW;
                 iBaseEffect = -1;
+            } else {
+                // AA 1.11 has only the grenade's ground effects
+                // (cgamex86.dll 0x30030146)
+                iSurfEffect = SFX_EXP_GREN_SNOW;
             }
             break;
         case SFX_EXP_HEAVYSHELL_BASE:
@@ -1189,9 +1224,12 @@ void CG_MakeExplosionEffect(const vec3_t vPos, int iType)
             iSurfEffect = SFX_EXP_TANK_DIRT;
             break;
         case SFX_EXP_BAZOOKA_BASE:
-            iSurfEffect = SFX_EXP_BAZOOKA_DIRT;
             if (cg_protocol >= protocol_e::PROTOCOL_MOHTA_MIN) {
+                iSurfEffect = SFX_EXP_BAZOOKA_DIRT;
                 iBaseEffect = -1;
+            } else {
+                // AA 1.11 (cgamex86.dll 0x300300be)
+                iSurfEffect = SFX_EXP_GREN_DIRT;
             }
             break;
         case SFX_EXP_HEAVYSHELL_BASE:
@@ -1204,7 +1242,8 @@ void CG_MakeExplosionEffect(const vec3_t vPos, int iType)
             }
             break;
         }
-        fRadius = 0;
+        // dirt keeps the blast mark, in 1.11, Spearhead and Breakthrough
+        // (cgamex86.dll 0x300300be)
         break;
     case SURF_GRILL:
         iSurfEffect = SFX_EXP_GREN_GRILL;
@@ -1216,7 +1255,8 @@ void CG_MakeExplosionEffect(const vec3_t vPos, int iType)
             iSurfEffect = SFX_EXP_TANK_DIRT;
             break;
         case SFX_EXP_BAZOOKA_BASE:
-            iSurfEffect = SFX_EXP_BAZOOKA_DIRT;
+            // AA 1.11 (cgamex86.dll 0x300300dd)
+            iSurfEffect = cg_protocol >= protocol_e::PROTOCOL_MOHTA_MIN ? SFX_EXP_BAZOOKA_DIRT : SFX_EXP_GREN_GRASS;
             break;
         case SFX_EXP_HEAVYSHELL_BASE:
             iSurfEffect = SFX_EXP_HEAVYSHELL_DIRT;
@@ -1236,9 +1276,12 @@ void CG_MakeExplosionEffect(const vec3_t vPos, int iType)
             iSurfEffect = SFX_EXP_TANK_STONE;
             break;
         case SFX_EXP_BAZOOKA_BASE:
-            iSurfEffect = SFX_EXP_BAZOOKA_STONE;
             if (cg_protocol >= protocol_e::PROTOCOL_MOHTA_MIN) {
+                iSurfEffect = SFX_EXP_BAZOOKA_STONE;
                 iBaseEffect = -1;
+            } else {
+                // AA 1.11 (cgamex86.dll 0x300300b2)
+                iSurfEffect = SFX_EXP_GREN_STONE;
             }
             break;
         case SFX_EXP_HEAVYSHELL_BASE:
@@ -1664,26 +1707,21 @@ void CG_ParseCGMessage_ver_15()
 
         case CGM_NOTIFY_HIT:
         case CGM_NOTIFY_KILL:
-            if (cg.snap) {
-                // Changed in MoH Arena: hitmarkers belong to the modern UI
-                /* Added in Omaha: hitmarker uses stock notify; suppress retail ding when enabled. */
-                if (CG_ModernUI() && CG_Hitmarker_SuppressRetailNotify()) {
-                    CG_Hitmarker_OnNotify(iType == CGM_NOTIFY_KILL ? qtrue : qfalse);
+            // Changed: the hitmarker's X and sound in place of the dings when it's on (Project: Omaha's)
+            if (cg.snap && !CG_Hitmarker_Hit()) {
+                const char *soundName;
+                int         iOldEnt;
+
+                iOldEnt = current_entity_number;
+
+                current_entity_number = cg.snap->ps.clientNum;
+                if (iType == CGM_NOTIFY_KILL) {
+                    commandManager.PlaySound("dm_kill_notify", NULL, CHAN_LOCAL, 2.0, -1, -1, 1);
                 } else {
-                    const char *soundName;
-                    int         iOldEnt;
-
-                    iOldEnt = current_entity_number;
-
-                    current_entity_number = cg.snap->ps.clientNum;
-                    if (iType == CGM_NOTIFY_KILL) {
-                        commandManager.PlaySound("dm_kill_notify", NULL, CHAN_LOCAL, 2.0, -1, -1, 1);
-                    } else {
-                        commandManager.PlaySound("dm_hit_notify", NULL, CHAN_LOCAL, 2.0, -1, -1, 1);
-                    }
-
-                    current_entity_number = iOldEnt;
+                    commandManager.PlaySound("dm_hit_notify", NULL, CHAN_LOCAL, 2.0, -1, -1, 1);
                 }
+
+                current_entity_number = iOldEnt;
             }
             break;
 
@@ -2072,25 +2110,20 @@ void CG_ParseCGMessage_ver_6()
 
         case CGM6_NOTIFY_HIT:
         case CGM6_NOTIFY_KILL:
-            if (cg.snap) {
-                // Changed in MoH Arena: hitmarkers belong to the modern UI
-                /* Added in Omaha: hitmarker uses stock notify; suppress retail ding when enabled. */
-                if (CG_ModernUI() && CG_Hitmarker_SuppressRetailNotify()) {
-                    CG_Hitmarker_OnNotify(iType == CGM6_NOTIFY_KILL ? qtrue : qfalse);
+            // Changed: the hitmarker's X and sound in place of the dings when it's on (Project: Omaha's)
+            if (cg.snap && !CG_Hitmarker_Hit()) {
+                int iOldEnt;
+
+                iOldEnt = current_entity_number;
+
+                current_entity_number = cg.snap->ps.clientNum;
+                if (iType == CGM6_NOTIFY_KILL) {
+                    commandManager.PlaySound("dm_kill_notify", NULL, CHAN_LOCAL, 2.0, -1, -1, 1);
                 } else {
-                    int iOldEnt;
-
-                    iOldEnt = current_entity_number;
-
-                    current_entity_number = cg.snap->ps.clientNum;
-                    if (iType == CGM6_NOTIFY_KILL) {
-                        commandManager.PlaySound("dm_kill_notify", NULL, CHAN_LOCAL, 2.0, -1, -1, 1);
-                    } else {
-                        commandManager.PlaySound("dm_hit_notify", NULL, CHAN_LOCAL, 2.0, -1, -1, 1);
-                    }
-
-                    current_entity_number = iOldEnt;
+                    commandManager.PlaySound("dm_hit_notify", NULL, CHAN_LOCAL, 2.0, -1, -1, 1);
                 }
+
+                current_entity_number = iOldEnt;
             }
             break;
 

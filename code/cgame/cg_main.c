@@ -24,13 +24,12 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // Init functions for the cgame
 
 #include "cg_local.h"
-#include "cg_hitmarker.h"
 #include "cg_parsemsg.h"
 #include "cg_archive.h"
 #include "cg_radar.h"
+#include "cg_remotepredict.h"
+#include "cg_viewkick.h"
 #include "../corepp/tiki.h"
-// Added in MoH Arena: the limit of cg_shadows in the modern UI
-#include "../qcommon/moharena_limits.h"
 
 #ifdef _WIN32
 #    include <windows.h>
@@ -85,14 +84,19 @@ cvar_t *cg_animationviewmodel;
 cvar_t *cg_hitmessages;
 cvar_t *cg_acidtrip;
 cvar_t *cg_hud;
-cvar_t *cg_hud_push_cache; /* Added in Omaha: Phase 4.5 */
 cvar_t *cg_huddraw_force;
 cvar_t *cg_drawsvlag;
-cvar_t *cg_crosshair;
-cvar_t *cg_crosshair_friend;
 cvar_t *ui_crosshair;
-cvar_t *ui_legacy;
-cvar_t *ui_om_hud;
+cvar_t *cg_crosshair_length;
+cvar_t *cg_crosshair_gap;
+cvar_t *cg_crosshair_thickness;
+cvar_t *cg_crosshair_color;
+cvar_t *cg_crosshair_alpha;
+cvar_t *cg_crosshair_outline;
+cvar_t *cg_crosshair_outline_color;
+cvar_t *cg_crosshair_outline_alpha;
+cvar_t *cg_crosshair_dot;
+cvar_t *cg_crosshair_t;
 cvar_t *vm_offset_max;
 cvar_t *vm_offset_speed;
 cvar_t *vm_sway_front;
@@ -116,20 +120,38 @@ cvar_t *vm_offset_vel_side;
 cvar_t *vm_offset_vel_up;
 cvar_t *vm_offset_upvel;
 cvar_t *vm_lean_lower;
+cvar_t *cg_viewmodel_movedrop;
+cvar_t *cg_righthand;
 cvar_t *voiceChat;
 cvar_t *cg_shadowscount;
 cvar_t *cg_shadowdebug;
-cvar_t *ui_timemessage;
 
 //
 // Added in OPM
 //
 cvar_t *cg_fov;
-cvar_t *cg_zoomSensitivity; /* Added in Omaha: off | legacy | screen */
 cvar_t *cg_cheats;
 cvar_t *cg_precache;
 cvar_t *cg_csAppend;
 cvar_t *cg_tauntsounds;
+static cvar_t *ui_legacy; // Added in MoH Arena
+
+/*
+=================
+CG_LegacyUI
+
+Added in MoH Arena: qtrue when the client runs the stock HUD (ui_legacy 1, the
+launcher's "Use legacy UI"): the cgame draws the stock HUD's pieces (the vote,
+the spectator's keys, the stopwatch, the team's icon, the player aimed at, the
+attacker) in place of the Competitive HUD's. The crosshair, the scopes and the
+hitmarker are Reloaded's in both. The client fixes ui_legacy at start, so the
+answer never changes while the game runs
+=================
+*/
+qboolean CG_LegacyUI(void)
+{
+    return ui_legacy && !strcmp(ui_legacy->string, "1") ? qtrue : qfalse;
+}
 
 /*
 =================
@@ -157,7 +179,7 @@ void CG_RegisterCvars(void)
     cg_hidetempmodels             = cgi.Cvar_Get("cg_hidetempmodels", "0", 0);
     cg_synchronousClients         = cgi.Cvar_Get("g_synchronousClients", "0", 0);
     cg_stereoSeparation           = cgi.Cvar_Get("cg_stereosep", "0.4", CVAR_ARCHIVE);
-    cg_lagometer                  = cgi.Cvar_Get("cg_lagometer", "0", 0);
+    cg_lagometer                  = cgi.Cvar_Get("cg_lagometer", "0", CVAR_ARCHIVE);
     paused                        = cgi.Cvar_Get("paused", "0", 0);
     r_lerpmodels                  = cgi.Cvar_Get("r_lerpmodels", "1", 0);
     cg_3rd_person                 = cgi.Cvar_Get("cg_3rd_person", "0", CVAR_CHEAT);
@@ -185,29 +207,24 @@ void CG_RegisterCvars(void)
     cg_hitmessages                = cgi.Cvar_Get("cg_hitmessages", "1", CVAR_ARCHIVE);
     cg_acidtrip                   = cgi.Cvar_Get("cg_acidtrip", "0", CVAR_CHEAT);
     cg_hud                        = cgi.Cvar_Get("cg_hud", "0", 0);
+    // Added in MoH Arena: the client's switch between the two HUDs, set at start (CVAR_INIT, MoHArena_InitUIMode)
+    ui_legacy                     = cgi.Cvar_Get("ui_legacy", "0", 0);
     cg_huddraw_force              = cgi.Cvar_Get("cg_huddraw_force", "0", CVAR_SAVEGAME);
     cg_drawsvlag                  = cgi.Cvar_Get("cg_drawsvlag", "1", CVAR_ARCHIVE);
-    cg_crosshair                  = cgi.Cvar_Get("cg_crosshair", "textures/hud/crosshair", CVAR_ARCHIVE);
-
-    // 1.11 and below will fallback to cg_crosshair if the texture doesn't exist
-    // as it doesn't have crosshair_friend texture
-    cg_crosshair_friend = cgi.Cvar_Get("cg_crosshair_friend", "textures/hud/crosshair_friend", CVAR_ARCHIVE);
+    // the crosshair (CG_UpdateCrosshair): by default CS2's default crosshair without its outline, white, in pixels at 1080 lines
     ui_crosshair                  = cgi.Cvar_Get("ui_crosshair", "1", CVAR_ARCHIVE);
-
-    // Added in MoH Arena: the original UI is the default
-    ui_legacy                     = cgi.Cvar_Get("ui_legacy", "1", CVAR_INIT);
-    // Added in MoH Arena: what the modern UI adds is registered only for the modern UI
-    if (CG_ModernUI()) {
-        ui_om_hud = cgi.Cvar_Get("ui_om_hud", "classic", CVAR_ARCHIVE);
-        /* Added in Omaha: Phase 4.5 — skip unchanged ui_om_hud_* Cvar_Set. */
-        cg_hud_push_cache = cgi.Cvar_Get("cg_hud_push_cache", "1", 0);
-        /* Added in Omaha: off | legacy | screen */
-        cg_zoomSensitivity = cgi.Cvar_Get("cg_zoomSensitivity", "legacy", CVAR_ARCHIVE);
-        CG_Hitmarker_RegisterCvars(); /* Added in Omaha */
-        CG_SpectateFP_RegisterCvars();
-        // the highest cg_shadows of the modern UI
-        cgi.Cvar_CheckRange(cg_shadows, 0, MOHARENA_SHADOWS_MAX, qtrue);
-    }
+    cg_crosshair_length           = cgi.Cvar_Get("cg_crosshair_length", "8", CVAR_ARCHIVE);
+    cg_crosshair_gap              = cgi.Cvar_Get("cg_crosshair_gap", "4", CVAR_ARCHIVE);
+    cg_crosshair_thickness        = cgi.Cvar_Get("cg_crosshair_thickness", "2", CVAR_ARCHIVE);
+    cg_crosshair_color            = cgi.Cvar_Get("cg_crosshair_color", "FFFFFF", CVAR_ARCHIVE);
+    cg_crosshair_alpha            = cgi.Cvar_Get("cg_crosshair_alpha", "255", CVAR_ARCHIVE);
+    // 0 none, 1 around every box, 2 above and left of them only (CS2's half outline)
+    cg_crosshair_outline          = cgi.Cvar_Get("cg_crosshair_outline", "0", CVAR_ARCHIVE);
+    cg_crosshair_outline_color    = cgi.Cvar_Get("cg_crosshair_outline_color", "000000", CVAR_ARCHIVE);
+    cg_crosshair_outline_alpha    = cgi.Cvar_Get("cg_crosshair_outline_alpha", "255", CVAR_ARCHIVE);
+    // the center square, and the T style (no top arm); crosshair_import/export (client) read CS2's share codes
+    cg_crosshair_dot              = cgi.Cvar_Get("cg_crosshair_dot", "0", CVAR_ARCHIVE);
+    cg_crosshair_t                = cgi.Cvar_Get("cg_crosshair_t", "0", CVAR_ARCHIVE);
     vm_offset_max                 = cgi.Cvar_Get("vm_offset_max", "8.0", 0);
     vm_offset_speed               = cgi.Cvar_Get("vm_offset_speed", "8.0", 0);
     vm_sway_front                 = cgi.Cvar_Get("vm_sway_front", "0.1", 0);
@@ -231,9 +248,13 @@ void CG_RegisterCvars(void)
     vm_offset_vel_up              = cgi.Cvar_Get("vm_offset_vel_up", "-4.0", 0);
     vm_offset_upvel               = cgi.Cvar_Get("vm_offset_upvel", "0.0025", 0);
     vm_lean_lower                 = cgi.Cvar_Get("vm_lean_lower", "0.1", 0);
+    // how far the first-person weapon dips and pulls back while moving (Options' Weapon Dip), from 0 (not at
+    // all, like CS2) to 1 (the game's own; CG_ViewModelSettings)
+    cg_viewmodel_movedrop         = cgi.Cvar_Get("cg_viewmodel_movedrop", "1", CVAR_ARCHIVE);
+    // 0: the first-person weapon in the left hand (mirrored, CG_MirrorViewModel)
+    cg_righthand                  = cgi.Cvar_Get("cg_righthand", "1", CVAR_ARCHIVE);
     voiceChat                     = cgi.Cvar_Get("cg_voicechat", "1", 0);
 
-    ui_timemessage = cgi.Cvar_Get("ui_timemessage", "", 0);
 
     // see if we are also running the server on this machine
     temp            = cgi.Cvar_Get("sv_running", "0", 0);
@@ -251,6 +272,14 @@ void CG_RegisterCvars(void)
     // 0: other players' taunts (the instant messages' voices) aren't played; their radar icon and text stay
     // (MoHAA Reloaded, as on the metal branch)
     cg_tauntsounds = cgi.Cvar_Get("cg_tauntsounds", "1", CVAR_ARCHIVE);
+    // Added: remote prediction's (cg_remotePrediction, cg_remotePredictionMaxLead)
+    CG_RP_RegisterCvars();
+    // Added: the view kick on the server's clock (cg_viewkickPrediction)
+    CG_ViewKick_RegisterCvars();
+    // Added: the hitmarker's (cg_hitmarker, cg_hitmarker_sound)
+    CG_Hitmarker_RegisterCvars();
+    // Added: a followed player watched through their eyes (cg_spectatefirstperson)
+    CG_FollowEyes_Init();
 }
 /*
 ===============
@@ -390,6 +419,7 @@ void CG_ProcessConfigString(int num, qboolean modelOnly)
 
         index     = num - CS_MODELS;
         hOldModel = cgs.model_draw[index];
+        CG_RP_ModelChanged((int)index);
 
         if (str && str[0] && !modelOnly) {
             qhandle_t hModel = cgi.R_RegisterServerModel(str);
@@ -474,15 +504,7 @@ void CG_ProcessConfigString(int num, qboolean modelOnly)
             }
             return;
         case CS_CURRENT_OBJECTIVE:
-            cg.ObjectivesCurrentIndex = atoi(str);
             return;
-        }
-
-        if (num >= CS_OBJECTIVES && num < CS_OBJECTIVES + MAX_OBJECTIVES) {
-            cobjective_t *objective = &cg.Objectives[num - CS_OBJECTIVES];
-
-            objective->flags = atoi(Info_ValueForKey(str, "flags"));
-            Q_strncpyz(objective->text, Info_ValueForKey(str, "text"), sizeof(objective->text));
         }
 
         switch (num) {
@@ -504,6 +526,7 @@ void CG_ProcessConfigString(int num, qboolean modelOnly)
             return;
         case CS_SERVERINFO:
             CG_ParseServerinfo();
+            CG_ViewKick_Configure(qfalse);
             return;
         case CS_LEVEL_START_TIME:
             cgs.levelStartTime = atoi(str);
@@ -835,13 +858,10 @@ player models and the precache scripts, 2 the map's models, 4 cgame's own.
 */
 static void CG_PrecacheMatch(void)
 {
-    static const char *shaders[] = {
-        "blastmark", "textures/hud/allies", "textures/hud/axis", "textures/hud/radar_allies.tga",
-        "textures/hud/radar_axis.tga", "gfx/2d/net.tga"
-    };
     static const char *sprites[] = {
-        "textures/hud/allies_headicon.spr", "textures/hud/axis_headicon.spr", "textures/hud/talking_headicon.spr",
-        "textures/hud/inmenu_headicon.spr"
+        "textures/hud/talking_headicon.spr", "textures/hud/inmenu_headicon.spr",
+        // Added: the Competitive HUD's (CG_TeamHeadIcon)
+        "textures/hud/reloaded_allies_headicon.spr", "textures/hud/reloaded_axis_headicon.spr"
     };
     char  level[MAX_QPATH];
     char  script[MAX_QPATH];
@@ -878,9 +898,7 @@ static void CG_PrecacheMatch(void)
     }
 
     if (cg_precache->integer & 4) {
-        for (i = 0; i < ARRAY_LEN(shaders); i++) {
-            cgi.R_RegisterShader(shaders[i]);
-        }
+        cgi.R_RegisterShader("blastmark");
         for (i = 0; i < ARRAY_LEN(sprites); i++) {
             cgi.R_RegisterModel(sprites[i]);
         }
@@ -925,20 +943,15 @@ void CG_PrepRefresh(void)
     cgs.media.shadowMarkShader         = cgi.R_RegisterShader("markShadow");
     cgs.media.footShadowMarkShader     = cgi.R_RegisterShader("footShadow");
     cgs.media.wakeMarkShader           = cgi.R_RegisterShader("ripple.spr");
-    cgs.media.lagometerShader          = cgi.R_RegisterShaderNoMip("gfx/2d/blank");
-    cgs.media.levelExitShader          = cgi.R_RegisterShaderNoMip("textures/menu/exit");
-    cgs.media.pausedShader             = cgi.R_RegisterShaderNoMip("textures/menu/paused");
     cgs.media.backTileShader           = cgi.R_RegisterShader("gfx/2d/backtile");
+    // Added in MoH Arena: the pictures of the custom sniper scopes (MoHArena_DrawScope, cg_drawtools.cpp)
+    cgs.media.lagometerShader          = cgi.R_RegisterShaderNoMip("gfx/2d/blank");
     cgs.media.zoomOverlayShader        = cgi.R_RegisterShaderNoMip("textures/hud/zoomoverlay");
     cgs.media.kar98TopOverlayShader    = cgi.R_RegisterShaderNoMip("textures/hud/kartop.tga");
     cgs.media.kar98BottomOverlayShader = cgi.R_RegisterShaderNoMip("textures/hud/karbottom.tga");
-    cgs.media.binocularsOverlayShader  = cgi.R_RegisterShaderNoMip("textures/hud/binocularsoverlay");
     cgs.media.hudDrawFont              = cgi.R_LoadFont("verdana-14");
+    // Added back in MoH Arena: the stock HUD's text (ui_legacy 1, CG_LegacyUI)
     cgs.media.attackerFont             = cgi.R_LoadFont("facfont-20");
-    cgs.media.objectiveFont            = cgi.R_LoadFont("facfont-20"); // was courier-16 before 2.0
-    cgs.media.objectivesBackShader     = cgi.R_RegisterShaderNoMip("textures/hud/objectives_backdrop");
-    cgs.media.checkedBoxShader         = cgi.R_RegisterShaderNoMip("textures/objectives/filledbox");
-    cgs.media.uncheckedBoxShader       = cgi.R_RegisterShaderNoMip("textures/objectives/emptybox");
 
     // go through all the configstrings and process them
     for (i = CS_SYSTEMINFO + 1; i < MAX_CONFIGSTRINGS; i++) {
@@ -972,6 +985,7 @@ void CG_GetRendererConfig(void)
     cgs.screenXScale = cgs.glconfig.vidWidth / 640.0;
     cgs.screenYScale = cgs.glconfig.vidHeight / 480.0;
     cgi.UI_GetHighResolutionScale(cgs.uiHiResScale);
+    CG_UpdateCrosshair();
 }
 
 /*
@@ -985,9 +999,14 @@ void CG_GameStateReceived(void)
 {
     const char *s;
     int checksum;
+    int clientNum;
 
     // clear everything
+    // Fixed in Reloaded
+    //  Keep our client number (set by CG_Init just before), it was always 0
+    clientNum = cg.clientNum;
     memset(&cg, 0, sizeof(cg));
+    cg.clientNum = clientNum;
     memset(cg_entities, 0, sizeof(cg_entities));
 
     // clear the light styles
@@ -1019,6 +1038,7 @@ void CG_GameStateReceived(void)
     CG_InitMarks();
 
     CG_RegisterSounds();
+    CG_Hitmarker_RegisterSound(); // Added
 
     CG_PrepRefresh();
 
@@ -1042,6 +1062,7 @@ void CG_ServerRestarted(void)
     cgs.levelStartTime = atoi(s);
 
     CG_ParseServerinfo();
+    CG_ViewKick_Configure(qtrue);
 
     cg.thisFrameTeleport = qtrue;
     // free up any temp models currently spawned
@@ -1056,8 +1077,6 @@ void CG_ServerRestarted(void)
     CG_ResetVSSSources();
     // Reset objectives
     CG_InitializeObjectives();
-    // Added in MoH Arena: a new round changes the scores that the HUD shows
-    CG_HudTeamScoresWanted();
 }
 
 /*
@@ -1090,10 +1109,6 @@ void CG_Init(clientGameImport_t *imported, int serverMessageNum, int serverComma
     cgs.serverCommandSequence = serverCommandSequence;
 
     CG_RegisterCvars();
-    // Added in MoH Arena: the HUD cache belongs to the modern UI
-    if (CG_ModernUI()) {
-        CG_HudPushCacheReset(); /* Added in Omaha: Phase 4.5 */
-    }
 
     L_InitEvents();
 
@@ -1103,6 +1118,9 @@ void CG_Init(clientGameImport_t *imported, int serverMessageNum, int serverComma
     CG_InitializeCommandManager();
 
     CG_GameStateReceived();
+    // Added: remote prediction starts again
+    CG_RP_Init();
+    CG_ViewKick_Configure(qtrue);
 
     CG_InitConsoleCommands();
 
@@ -1163,11 +1181,6 @@ int CG_GetParent(int entnum)
     return cg_entities[entnum].currentState.parent;
 }
 
-float CG_GetObjectiveAlpha()
-{
-    return cg.ObjectivesCurrentAlpha;
-}
-
 /*
 ================
 GetCGameAPI
@@ -1183,8 +1196,6 @@ clientGameExport_t *GetCGameAPI(void)
     cge.CG_ConsoleCommand           = CG_ConsoleCommand;
     cge.CG_GetRendererConfig        = CG_GetRendererConfig;
     cge.CG_Draw2D                   = CG_Draw2D;
-    cge.CG_DrawZoomOverlay          = CG_DrawZoomOverlay; /* Added in Omaha */
-    cge.CG_SyncModernHudCvars       = CG_SyncModernHudCvars;
     cge.CG_EyePosition              = CG_EyePosition;
     cge.CG_EyeOffset                = CG_EyeOffset;
     cge.CG_EyeAngles                = CG_EyeAngles;
@@ -1199,7 +1210,6 @@ clientGameExport_t *GetCGameAPI(void)
     cge.CG_ProcessInitCommands      = CG_ProcessInitCommands;
     cge.CG_EndTiki                  = CG_EndTiki;
     cge.CG_GetParent                = CG_GetParent;
-    cge.CG_GetObjectiveAlpha        = CG_GetObjectiveAlpha;
     cge.CG_WeaponCommandButtonBits  = CG_WeaponCommandButtonBits;
     cge.CG_CheckCaptureKey          = CG_CheckCaptureKey;
     cge.CG_ReadNonPVSClient         = CG_ReadNonPVSClient;
@@ -1207,6 +1217,8 @@ clientGameExport_t *GetCGameAPI(void)
     cge.CG_SaveStateToBuffer        = CG_SaveStateToBuffer;
     cge.CG_LoadStateToBuffer        = CG_LoadStateToBuffer;
     cge.CG_CleanUpTempModels        = CG_CleanUpTempModels;
+    // Added in Reloaded
+    cge.CG_FollowEyesPlayerState = CG_FollowEyes_PlayerState;
 
     // FIXME
     //cge.profStruct = NULL;
