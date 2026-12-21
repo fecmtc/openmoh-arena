@@ -61,6 +61,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #    define MOHARENA_CLIP_LIMIT 65536.0f
 // The Windows virtual-key code of F7.
 #    define MOHARENA_VK_F7 0x76
+// The Windows virtual-key code of F11, which opens the module's RCON tab.
+#    define MOHARENA_VK_F11 0x7A
 
 static_assert((int)TG_MOH == (int)MOHARENA_OPM_GAME_AA, "target game");
 static_assert((int)TG_MOHTA == (int)MOHARENA_OPM_GAME_SH, "target game");
@@ -1148,15 +1150,17 @@ qboolean MoHArena_KeyEvent(int key, qboolean down, unsigned time)
     }
 
     // F7 always goes to the module, which toggles its menu once per press.
-    if (key == K_F7) {
-        if (down && keys[K_F7].repeats > 1) {
+    // F11 does too: it opens the menu on its RCON tab. A press the module
+    // does not take (no RCON there) goes on to the game's own binding.
+    if (key == K_F7 || key == K_F11) {
+        if (down && keys[key].repeats > 1) {
             return qtrue;
         }
 
         used = moharenaModule.on_input(
             moharenaModule.module_context,
             down ? MOHARENA_INPUT_KEY_DOWN : MOHARENA_INPUT_KEY_UP,
-            MOHARENA_VK_F7,
+            key == K_F7 ? MOHARENA_VK_F7 : MOHARENA_VK_F11,
             0,
             MoHArena_Modifiers()
         );
