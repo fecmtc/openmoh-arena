@@ -54,6 +54,9 @@ void MoHArena_CGameUnloaded(void);
 qboolean MoHArena_KeyEvent(int key, qboolean down, unsigned time);
 qboolean MoHArena_CharEvent(int ch);
 qboolean MoHArena_MouseEvent(int dx, int dy);
+// qtrue while the module's menu has the keyboard and the console is closed:
+// what is typed then goes to the menu, so the platform's text input is on.
+qboolean MoHArena_TakesText(void);
 
 // A server command the cgame is about to read, already split into Cmd_Argv.
 // Returns qtrue when the module dropped it: the cgame must not read it.

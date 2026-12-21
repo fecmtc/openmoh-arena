@@ -10,7 +10,7 @@ OpenMoH Arena's `main` branch stays on OpenMoHAA's renderers. This branch is a s
 
 * MoH Reloaded's `vulkan` branch, merged with OpenMoH Arena's `main`. Since `v0.5.0-reloaded` it is MoH Reloaded 1.0.0.
 * The Vulkan renderer is linked into the game, so the SHA-256 that MoH Arena Guard checks covers it. OpenMoHAA's GL renderers are not built.
-* The MoH Arena Guard module and its F7 pages, drawn through `code/renderervk/tr_moharena.c`. Since `v0.5.1-reloaded` F11 goes to the module too: on a server where it can use the remote console it opens Guard's RCON tab, and otherwise the game's own F11 binding runs.
+* The MoH Arena Guard module and its F7 pages, drawn through `code/renderervk/tr_moharena.c`. Since `v0.5.1-reloaded` F11 goes to the module too: on a server where it can use the remote console it opens Guard's RCON tab, and otherwise the game's own F11 binding runs. Since `v0.5.2-reloaded` the text fields of the module's menu take typing.
 * The gameplay work of `main`: kill colours, personal mute, the terrain collision of grenades, the weapon commands. First-person spectating is MoH Reloaded's (`cg_spectatefirstperson`); a server turns it on for everyone with the serverinfo key `moharena_firstperson` set to `1`.
 * MoH Reloaded's movement, input timing and defaults (`com_maxfps 125`, `cl_maxpackets 125`, `cl_movefps 100`, `cl_movesubgrid 1`, `r_uselod 0`). `cl_nullbinds` is allowed and off by default.
 * Two in-game looks, picked with `ui_legacy` when the game starts (on the command line, or with MoH Arena Guard's "Use the legacy UI" box):

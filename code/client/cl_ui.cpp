@@ -32,6 +32,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../uilib/uibake.h"
 #include "cl_uicomp.h"
 #include "cl_uimenus.h"
+#include "cl_moharena.h" // Added in MoH Arena
 #include "cl_uiextras.h"
 
 #include <chrono>
@@ -1119,6 +1120,12 @@ hands it on: the input code turns the platform's text input on only then
 */
 qboolean UI_TakesText(void)
 {
+    // Added in MoH Arena
+    //  Guard's menu takes what is typed too, while it has the keyboard.
+    if (MoHArena_TakesText()) {
+        return qtrue;
+    }
+
     return (Key_GetCatcher() & KEYCATCH_UI) && uWinMan.TakesText() ? qtrue : qfalse;
 }
 

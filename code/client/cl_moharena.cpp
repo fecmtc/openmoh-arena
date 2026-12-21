@@ -1250,6 +1250,11 @@ qboolean MoHArena_CharEvent(int ch)
     return qtrue;
 }
 
+qboolean MoHArena_TakesText(void)
+{
+    return moharenaRunning && moharenaCaptured && !UI_ConsoleIsOpen() ? qtrue : qfalse;
+}
+
 qboolean MoHArena_MouseEvent(int dx, int dy)
 {
     uint32_t used;
@@ -1391,6 +1396,11 @@ qboolean MoHArena_KeyEvent(int key, qboolean down, unsigned time)
 qboolean MoHArena_CharEvent(int ch)
 {
     (void)ch;
+    return qfalse;
+}
+
+qboolean MoHArena_TakesText(void)
+{
     return qfalse;
 }
 
