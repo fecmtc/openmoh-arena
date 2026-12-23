@@ -43,8 +43,7 @@ CLASS_DECLARATION(UIWidget, UIRadar, NULL) {
 
 UIRadar::UIRadar()
 {
-    m_fRadius      = 32.f;
-    g_radarClients = NULL;
+    m_fRadius = 32.f;
 }
 
 UIRadar::~UIRadar() {}

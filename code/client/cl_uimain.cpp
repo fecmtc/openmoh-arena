@@ -2192,11 +2192,12 @@ static const char *const rl_oKhzValues[]   = {"22", "44", "48", NULL};
 static const char *const rl_oWeapon[]      = {"OFF", "WEAPON", "WEAPON & HANDS", NULL};
 static const char *const rl_oMoveRates[]   = {"STOCK", "100", "125", NULL};
 static const char *const rl_oMoveValues[]  = {"0", "100", "125", NULL};
-static const char *const rl_oHudStyles[]   = {"CS:GO", "CS2", "CLASSIC", NULL};
-static const char *const rl_oHudValues[]   = {"1", "2", "3", NULL};
+// cg_hudstyle's values, in the order the row shows them
+static const char *const rl_oHudStyles[]   = {"ORIGINAL", "CLASSIC", "CS:GO", "CS2", NULL};
+static const char *const rl_oHudValues[]   = {"0", "3", "1", "2", NULL};
 static const char *const rl_oClassicKills[] = {"CHAT", "BESIDE", "UNDER", NULL}; // cg_hud_classic_kills 0, 1, 2
 static const char *const rl_oTopLeft[]       = {"MINIMAP", "COMPASS", NULL};
-static const char *const rl_oTopLeftValues[] = {"1", "0", NULL}; // cg_hud_radar 1, 0 (the compass: cg_hud_compass_style's)
+static const char *const rl_oTopLeftValues[] = {"1", "0", NULL}; // cg_hud_radar 1, 0
 static const char *const rl_oLagometer[]   = {"OFF", "GRAPH", "COMPACT", NULL};
 // the accent's: 12 hues (red to pink) and a grey across, pastel, vivid and deep down; with the five before
 // (f6f67a, deb250, 78c8f0, 96dc8c, f0f0f0) in their places
@@ -2300,11 +2301,14 @@ static const rlOpt_t rl_opts[] = {
     O_SECTION(OT_GAMEPLAY, "SPECTATING", OF_RIGHT),
     O_TOGGLE("First-Person Spectating", "The player you follow, through their eyes. Any server.", "cg_spectatefirstperson", "0", 0),
     O_SECTION(OT_HUD, "HUD", 0),
-    O_SEG("HUD Style", "Classic: the chat along the top, as the original.", "cg_hudstyle", "1", rl_oHudStyles, rl_oHudValues, OF_RELOADED),
+    // original HUD: styles switch immediately, including during a match.
+    // (MoH Arena: OF_RELOADED, the rows that do nothing with ui_legacy 1)
+    O_SEG("HUD Style", "Classic moves chat to the top. Original uses the stock HUD.", "cg_hudstyle", "1", rl_oHudStyles, rl_oHudValues, OF_RELOADED),
     O_SEG("Classic Kills", "Classic only: in the chat, or beside or under the timer.", "cg_hud_classic_kills", "0", rl_oClassicKills, NULL, OF_RELOADED),
     O_CYCLE("HUD Font", "Chat, messages, kill feed and names.", "cg_hud_font", "oswald", NULL, NULL, OF_FONT | OF_RELOADED),
     O_SLIDER("HUD Scale", "Bigger or smaller, the whole HUD.", "cg_hud_scale", "1", 0.25f, 2, 0.05f, OF_RELOADED),
-    O_SEG("Radar", "Top left: the minimap, or the compass pointing at your nearest teammate.", "cg_hud_radar", "1", rl_oTopLeft, rl_oTopLeftValues, OF_RELOADED),
+    // stock compass: use the current game's own compass.
+    O_SEG("Radar", "Show the minimap or the original game compass at the top left.", "cg_hud_radar", "1", rl_oTopLeft, rl_oTopLeftValues, OF_RELOADED),
     O_SLIDER("Radar Size", "Bigger or smaller, the radar alone.", "cg_hud_radar_size", "1", 0.5f, 1.5f, 0.05f, OF_PCT | OF_RELOADED),
     O_SLIDER("Radar Map Zoom", "Lower shows more of the map.", "cg_hud_radar_zoom", "0.5", 0.25f, 1, 0.05f, OF_RELOADED),
     O_TOGGLE("Radar Centers The Player", "Off: near the map's edge, more map.", "cg_hud_radar_centered", "1", OF_RELOADED),
@@ -4987,7 +4991,7 @@ void UIReloadedMenu::MainTick(bool opened)
         }
     }
     if (page == PAGE_VOTE && !(rl_vote.got && rl_vote.level == cl.serverId) && clc.state == CA_ACTIVE && !clc.demoplaying
-        && (!rl_vote.askedAt || (unsigned)(cls.realtime - rl_vote.askedAt) >= 3000)) {
+        && (!rl_vote.askedAt || (unsigned)(cls.realtime - rl_vote.askedAt) >= 3000) && CL_CanSendCommand()) {
         // the server's votes asked for (again a while on: a server asked too soon sends none)
         rl_vote.askedAt = cls.realtime;
         CL_AddReliableCommand("gvo", qfalse);

@@ -8,14 +8,14 @@ OpenMoH Arena's `main` branch stays on OpenMoHAA's renderers. This branch is a s
 
 ## What this branch is
 
-* MoH Reloaded's `vulkan` branch, merged with OpenMoH Arena's `main`. Since `v0.5.0-reloaded` it is MoH Reloaded 1.0.0.
+* MoH Reloaded's `vulkan` branch, merged with OpenMoH Arena's `main`. `v0.5.0-reloaded` to `v0.5.2-reloaded` are MoH Reloaded 1.0.0, and `v1.0.1-reloaded` is MoH Reloaded 1.0.1. From 1.0.1 on, a release takes the number of the MoH Reloaded release it is built on.
 * The Vulkan renderer is linked into the game, so the SHA-256 that MoH Arena Guard checks covers it. OpenMoHAA's GL renderers are not built.
 * The MoH Arena Guard module and its F7 pages, drawn through `code/renderervk/tr_moharena.c`. Since `v0.5.1-reloaded` F11 goes to the module too: on a server where it can use the remote console it opens Guard's RCON tab, and otherwise the game's own F11 binding runs. Since `v0.5.2-reloaded` the text fields of the module's menu take typing.
 * The gameplay work of `main`: kill colours, personal mute, the terrain collision of grenades, the weapon commands. First-person spectating is MoH Reloaded's (`cg_spectatefirstperson`); a server turns it on for everyone with the serverinfo key `moharena_firstperson` set to `1`.
 * MoH Reloaded's movement, input timing and defaults (`com_maxfps 125`, `cl_maxpackets 125`, `cl_movefps 100`, `cl_movesubgrid 1`, `r_uselod 0`). `cl_nullbinds` is allowed and off by default.
 * Two in-game looks, picked with `ui_legacy` when the game starts (on the command line, or with MoH Arena Guard's "Use the legacy UI" box):
-  * `0` (default): MoH Reloaded's UI as it is, with its HUD (`cg_hudstyle`), menus, crosshair, sniper scopes and hitmarker.
-  * `1`: the stock in-game HUD in the stock font, and the stock team, weapon and score screens. The other menus stay MoH Reloaded's, and so do the crosshair, the sniper scope style, the hitmarker, the grenade-charge bar and the damage indicator, all set from its menus.
+  * `0` (default): MoH Reloaded's UI as it is, with its HUD (`cg_hudstyle`, whose Original style is the stock HUD since 1.0.1), menus, crosshair, sniper scopes and hitmarker.
+  * `1`: the stock in-game HUD in the stock font (the Original style plus the stopwatch, the spectator's keys, the team and the vote), and the stock team, weapon and score screens. The other menus stay MoH Reloaded's, and so do the crosshair, the sniper scope style, the hitmarker, the grenade-charge bar and the damage indicator, all set from its menus.
 
   The optional modern UI of `main` is not built. The read-only cvar `moharena_uimode` names the look that runs (`reloaded` or `legacy`).
 * The crosshair and sniper scopes are MoH Reloaded's with either look, so F7 has no crosshair or scope pages in this build.

@@ -396,6 +396,7 @@ void UIWindowManager::ActivateControl(UIWidget *control)
                 m_activeControl = NULL;
                 active->SendSignal(W_Deactivated);
                 active->SetHovermaterialActive(false);
+                active->SetPressedmaterialActive(false);
             }
 
             if (!active || !ActiveControl()) {
@@ -460,19 +461,25 @@ qboolean UIWindowManager::KeyEvent(int key, unsigned int time)
     return true;
 }
 
-void UIWindowManager::CreateMenus(void)
+void UIWindowManager::CreateMenus(UILayout *layout)
 {
     int i;
     int n;
 
-    menuManager.DeleteAllMenus();
+    // stock compass: loadmenu adds one layout without invalidating live Menu pointers.
+    if (!layout) {
+        menuManager.DeleteAllMenus();
+    }
 
     n = uWinMan.m_children.NumObjects();
     for (i = 1; i <= n; i++) {
         UIWidget *w = uWinMan.m_children.ObjectAt(i);
         if (w->isSubclassOf(UIWidgetContainer)) {
             UIWidgetContainer *wid = (UIWidgetContainer *)w;
-            Menu              *m   = new Menu(w->getName());
+            if (layout && wid->m_layout != layout) {
+                continue;
+            }
+            Menu *m = new Menu(w->getName());
 
             m->setFullscreen(wid->isFullscreen());
             m->AddMenuItem(w);
@@ -630,6 +637,41 @@ void UIWindowManager::DeactiveFloatingWindows(void)
 
         if (pWidg->isSubclassOf(UIFloatingWindow)) {
             pWidg->SendSignal(W_Deactivated);
+        }
+
+        if (pWidg->isSubclassOf(UIPopupMenu)) {
+            pWidg->ProcessEvent(W_Deactivated);
+        }
+    }
+}
+
+bool UIWindowManager::DialogExists(void)
+{
+    int       i;
+    UIWidget *pWidg;
+
+    for (i = 1; i <= m_children.NumObjects(); i++) {
+        pWidg = m_children.ObjectAt(i);
+        if (pWidg->isSubclassOf(UIDialog)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void UIWindowManager::RemoveAllDialogBoxes(void)
+{
+    int       i;
+    UIWidget *pWidg;
+
+    for (i = m_children.NumObjects(); i > 0; i--) {
+        pWidg = m_children.ObjectAt(i);
+        if (pWidg->isSubclassOf(UIDialog)) {
+            UIDialog *pDlg = (UIDialog *)pWidg;
+
+            pDlg->m_cancel->m_command += "\n";
+            uii.Cmd_Stuff(pDlg->m_cancel->m_command);
         }
     }
 }

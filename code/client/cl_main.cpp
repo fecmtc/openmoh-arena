@@ -260,6 +260,63 @@ void CL_AddReliableCommand( const char *cmd, qboolean isDisconnectCmd ) {
 }
 
 /*
+======================
+CL_FloodProtected
+
+The server ignores a command within a second of the last one, ignored or not (SV_ClientCommand; not in its own process)
+======================
+*/
+qboolean CL_FloodProtected( void ) {
+	return !com_sv_running->integer && atoi( Info_ValueForKey( CL_ConfigString( CS_SERVERINFO ), "sv_floodProtect" ) );
+}
+
+/*
+======================
+CL_CanSendCommand
+
+A command sent now isn't ignored. The second counts from the last one's acknowledgement, as it may have reached the
+server late, and has a server frame more, the steps the server's clock moves in
+======================
+*/
+qboolean CL_CanSendCommand( void ) {
+	return !CL_FloodProtected()
+		|| ( clc.reliableAcknowledge == clc.reliableSequence && cls.realtime - clc.reliableAcknowledgeTime >= 1050 );
+}
+
+/*
+======================
+CL_HoldChoice
+
+A side, a weapon or a vote waits until the server takes it, in place of one waiting; qfalse: another command
+======================
+*/
+static qboolean CL_HoldChoice( const char *name, const char *cmd ) {
+	char	*held;
+
+	if ( !Q_stricmp( name, "join_team" ) || !Q_stricmp( name, "auto_join_team" ) || !Q_stricmp( name, "spectator" ) ) {
+		held = cl.heldSide;
+		cl.heldWeapon[0] = 0;	// the last side's
+	} else if ( !Q_stricmp( name, "primarydmweapon" ) || !Q_stricmp( name, "pickweapon" ) ) {
+		held = cl.heldWeapon;
+	} else if ( !Q_stricmp( name, "callvote" ) || !Q_stricmp( name, "vote" ) ) {
+		held = cl.heldVote;
+	} else {
+		return qfalse;
+	}
+	Q_strncpyz( held, cmd, MAX_STRING_CHARS );
+	return qtrue;
+}
+
+static void CL_SendHeldChoices( void ) {
+	for ( char *held : { cl.heldSide, cl.heldWeapon, cl.heldVote } ) {
+		if ( held[0] && CL_CanSendCommand() ) {
+			CL_AddReliableCommand( held, qfalse );
+			held[0] = 0;
+		}
+	}
+}
+
+/*
 =======================================================================
 
 CLIENT SIDE DEMO RECORDING
@@ -1014,10 +1071,11 @@ void CL_ForwardCommandToServer( const char *string ) {
 		return;
 	}
 
-	if ( Cmd_Argc() > 1 ) {
+	if ( Cmd_Argc() <= 1 ) {
+		string = cmd;
+	}
+	if ( !CL_FloodProtected() || !CL_HoldChoice( cmd, string ) ) {
 		CL_AddReliableCommand( string, qfalse );
-	} else {
-		CL_AddReliableCommand( cmd, qfalse );
 	}
 }
 
@@ -2620,6 +2678,9 @@ void CL_Frame ( int msec ) {
 	// see if we need to update any userinfo
 	CL_CheckUserinfo();
 
+	// after the userinfo: the server picks the weapon page by the soldier in it
+	CL_SendHeldChoices();
+
 	// if we haven't gotten a packet in a long time,
 	// drop the connection
 	CL_CheckTimeout();
@@ -3070,9 +3131,6 @@ void CL_InitRef( void ) {
 	ri.Printf = CL_RefPrintf;
 	ri.Error = Com_Error;
 	ri.Milliseconds = CL_ScaledMilliseconds;
-	ri.FrameToken = Com_FrameToken;
-	ri.PresentGate = Com_PresentGate;
-	ri.PresentMark = Com_PresentMark;
 	ri.LV_ConvertString = Sys_LV_CL_ConvertString;
 	ri.Malloc = CL_RefMalloc;
 	ri.Free = CL_RefFree;
@@ -3481,6 +3539,7 @@ void CL_Init( void ) {
 	Cmd_AddCommand ("tiki", CL_TikiInfoCommand_f );
 	Cmd_AddCommand ("vidmode", CL_VidMode_f );
 	Cmd_AddCommand ("saveshot", CL_SaveShot_f );
+	Cmd_AddCommand ("dialog", CL_Dialog_f );
 	Cmd_AddCommand ("aliasdump", Alias_Dump );
 	Cmd_AddCommand ("fastconnect", CL_FastConnect_f );
 	Cmd_AddCommand ("serverstatus", CL_ServerStatus_f );
@@ -4190,6 +4249,61 @@ void CL_SaveShot_f( void ) {
 	UpdateStereoSide( STEREO_CENTER );
 	Cbuf_ExecuteText( EXEC_NOW, expanded );
 	cls.no_menus = qfalse;
+}
+
+/*
+==================
+CL_Dialog_f
+==================
+*/
+void CL_Dialog_f( void ) {
+	char		title[ 64 ];
+	char		cvar[ 64 ];
+	char		command[ 64 ];
+	char		cancelCommand[ 64 ];
+	char		shader[ 64 ];
+	char		okshader[ 64 ];
+	char		cancelshader[ 64 ];
+	int			width, height;
+
+	if( Cmd_Argc() <= 3 ) {
+		Com_Printf( "usage: dialog title cvar_name command [width] [height]\n" );
+		return;
+	}
+
+	Q_strncpyz( title, Cmd_Argv( 1 ), sizeof( title ) );
+	Q_strncpyz( cvar, Cmd_Argv( 2 ), sizeof( cvar ) );
+	Q_strncpyz( command, Cmd_Argv( 3 ), sizeof( command ) );
+	Q_strncpyz( cancelCommand, Cmd_Argv( 4 ), sizeof( cancelCommand ) );
+
+	if( Cmd_Argc() > 5 ) {
+		width = atoi( Cmd_Argv( 5 ) );
+	} else {
+		width = 300;
+	}
+	if( Cmd_Argc() > 6 ) {
+		height = atoi( Cmd_Argv( 6 ) );
+	} else {
+		height = 200;
+	}
+
+	if( Cmd_Argc() > 7 ) {
+		Q_strncpyz( shader, Cmd_Argv( 7 ), sizeof( shader ) );
+	} else {
+		shader[ 0 ] = 0;
+	}
+	if( Cmd_Argc() > 8 ) {
+		Q_strncpyz( okshader, Cmd_Argv( 8 ), sizeof(okshader) );
+	} else {
+		okshader[ 0 ] = 0;
+	}
+	if( Cmd_Argc() > 9 ) {
+		Q_strncpyz( cancelshader, Cmd_Argv( 9 ), sizeof(cancelshader) );
+	} else {
+		cancelshader[ 0 ] = 0;
+	}
+
+	UI_CreateDialog( title, cvar, command, cancelCommand, width, height, shader, okshader, cancelshader );
 }
 
 /*

@@ -265,6 +265,22 @@ extern "C" {
         qboolean      validPPS; // clear until the first call to CG_PredictPlayerState
         int           predictedErrorTime;
         vec3_t        predictedError;
+        struct {
+            vec3_t origin;
+            int    commandTime;
+        } lastPredicted;
+
+        // the top speed the server gave for each way of moving, 0 when not seen
+        // yet. Only the server can work it out (Player::ClientMove), and its
+        // snapshot tells it a ping later
+        struct {
+            int      ground[MAX_WEAPONS + 1][2][2][2]; // [weapon + 1][zoomed][running][crouched]
+            int      sprint[MAX_WEAPONS + 1];
+            int      air;
+            qboolean sprinting;
+            int     *lastSlot;
+            int      lastTime;
+        } topSpeed;
 
         // input state sent to server
         int iWeaponCommand;
@@ -540,6 +556,7 @@ extern "C" {
     extern cvar_t *voiceChat;
     extern cvar_t *cg_shadowscount;
     extern cvar_t *cg_shadowdebug;
+    extern cvar_t *ui_timemessage;
 
     //
     // Added in OPM
@@ -573,9 +590,6 @@ extern "C" {
     void CG_ServerModelLoaded(const char* name, qhandle_t handle);
     void CG_ServerModelUnloaded(qhandle_t handle);
     void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime);
-    // Added in Reloaded: the player aimed at's tag: who, each frame before the entities; drawn
-    void CG_TeamTagFrame(void);
-    void CG_DrawTeamTag(void);
     void CG_AttachEntity(
         refEntity_t *entity, refEntity_t *parent, dtiki_t *tiki, int tagnum, qboolean use_angles, vec3_t attach_offset
     );
@@ -735,6 +749,7 @@ extern "C" {
         const char  *description
     );
     void CG_PredictPlayerState(void);
+    void CG_AddPredictedError(vec3_t origin);
 
     //
     // cg_ents.c
@@ -990,7 +1005,6 @@ qboolean CG_LightStyleColor(int style, int realtime, vec4_t color, qboolean clam
     void CG_MessageMode_f(void);
     void CG_MessageSingleAll_f(void);
     void CG_MessageSingleTeam_f(void);
-    void CG_MessageSingleClient_f(void);
     void CG_InstaMessageMain_f(void);
     void CG_InstaMessageGroupA_f(void);
     void CG_InstaMessageGroupB_f(void);

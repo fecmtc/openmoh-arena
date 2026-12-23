@@ -234,7 +234,8 @@ static void RL_Info(rlInfo_t *in)
 static void RL_WantScores(void)
 {
     // (not in a demo: nothing acknowledges the commands there, and 64 unacknowledged drop the client)
-    if (clc.state == CA_ACTIVE && !clc.demoplaying && (!rl_sb.requested || (unsigned)(cls.realtime - rl_sb.requested) >= 2000)) {
+    if (clc.state == CA_ACTIVE && !clc.demoplaying
+        && (!rl_sb.requested || (unsigned)(cls.realtime - rl_sb.requested) >= 2000) && CL_CanSendCommand()) {
         rl_sb.requested = cls.realtime;
         CL_AddReliableCommand("score", qfalse);
     }
@@ -1257,7 +1258,7 @@ static bool RL_LegacyStock(const char *ours)
 }
 
 // the menu shown for a stock menu's name, NULL: none (the menu of that name)
-static const char *UI_Menus_Alias(const char *name)
+static const char *RL_Alias(const char *name)
 {
     if (!name) {
         return NULL;
@@ -1316,6 +1317,14 @@ static bool RL_LegacyTeamOrWeapon(const char *name)
     return false;
 }
 
+// original HUD: use the stock team and weapon screens while Original is selected.
+static const char *UI_Menus_Alias(const char *name)
+{
+    const char *ours = RL_Alias(name);
+
+    return ours && !UI_CompHud_Active() && (!strcmp(ours, "reloaded_team") || !strcmp(ours, "reloaded_weapon")) ? NULL : ours;
+}
+
 qboolean UI_Menus_Scoreboard(const char *name)
 {
     return UI_Menus_Alias(name) && menuManager.FindMenuNamed("reloaded_scoreboard") ? qtrue : qfalse;
@@ -1372,7 +1381,7 @@ static void RL_Page(int what)
 
 qboolean UI_Menus_Replacing(const char *name)
 {
-    const char *alias = UI_Menus_Alias(name);
+    const char *alias = RL_Alias(name); // original HUD: replace reloaded_esc with stock screens too
     Menu *const up    = menuManager.CurrentMenu();
 
     // Added in MoH Arena: ui_legacy 1's stock team and weapon menus in the Esc menu's place too (their "popmenu 0"
@@ -2148,6 +2157,7 @@ void UIReloadedMenu::Tick(void)
     // shown again: nothing hot this frame (its hits are the last show's until it is drawn), from the next what the
     // mouse rests on, as when it moves (CS's: a side under the cursor lit as the team page opens)
     if (opened) {
+        m_scores   = rl_sb.stamp;
         m_focus    = -1;
         m_mouse[0] = m_mouse[1] = -1;
         if (!m_back) {
@@ -2166,8 +2176,9 @@ void UIReloadedMenu::Tick(void)
         m_focus = rl_hot[m_screen];
         return;
     }
-    if (m_screen == SCR_SCOREBOARD || m_screen == SCR_TEAM) {
-        // (the teams' players on stock servers, the scores)
+    if (m_screen == SCR_SCOREBOARD || (m_screen == SCR_TEAM && (m_scores == rl_sb.stamp || !CL_FloodProtected()))) {
+        // (the teams' players on stock servers, the scores; the team page's once with flood protection, as a side
+        // clicked waits for each)
         RL_WantScores();
     }
     if (m_screen == SCR_SCOREBOARD) {

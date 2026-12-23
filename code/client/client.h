@@ -146,6 +146,11 @@ typedef struct {
 	// and teleport direction changes
 	vec3_t		viewangles;
 
+	// the player's choices waiting for the server's flood protection (CL_HoldChoice), empty: none
+	char		heldSide[MAX_STRING_CHARS];
+	char		heldWeapon[MAX_STRING_CHARS];
+	char		heldVote[MAX_STRING_CHARS];
+
 	int			serverId;			// included in each client message so the server
 												// can tell if it is for a prior map_restart
 	// big stuff at end of structure so most offsets are 15 bits or less
@@ -192,6 +197,7 @@ typedef struct {
 	// these are our reliable messages that go to the server
 	int			reliableSequence;
 	int			reliableAcknowledge;		// the last one the server has executed
+	int			reliableAcknowledgeTime;	// cls.realtime when it last went up
 	char		reliableCommands[MAX_RELIABLE_COMMANDS][MAX_STRING_CHARS];
 
 	// server message (unreliable) and command (reliable) sequence
@@ -508,6 +514,8 @@ extern	cvar_t* j_up_axis;
 void CL_Init (void);
 void CL_InitClientSavedData(void);
 void CL_AddReliableCommand(const char *cmd, qboolean isDisconnectCmd);
+qboolean CL_FloodProtected( void );
+qboolean CL_CanSendCommand( void );
 
 void CL_StartHunkUsers( qboolean rendererOnly );
 
@@ -620,6 +628,7 @@ void	CL_GlobalServers_f( void );
 void	CL_FavoriteServers_f( void );
 void	CL_Ping_f( void );
 void	CL_SaveShot_f( void );
+void	CL_Dialog_f( void );
 void	CL_ServerRestarted( void );
 
 

@@ -22,10 +22,25 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #pragma once
 
+class linkstring
+{
+public:
+    str value;
+    str string;
+
+    linkstring(str value, str string);
+};
+
+inline linkstring::linkstring(str value, str string)
+{
+    this->value  = value;
+    this->string = string;
+}
+
 class UILabel : public UIWidget
 {
     str                     label;
-    // Added back (ui_legacy 1): the stock scoreboard's map picture, a cvar's shader
+    Container<linkstring *> m_linkstrings;
     qboolean                m_bLinkCvarToShader;
     str                     m_sCurrentShaderName;
     str                     m_sOneShotSoundName;
@@ -54,7 +69,7 @@ protected:
     str                     m_linkText;
 
 protected:
-    qboolean m_bOutlinedText; // Added in MoH Arena: back for the stock HUD (outlinedtext)
+    qboolean m_bOutlinedText;
 
 public:
     CLASS_PROTOTYPE(UILabel);
@@ -62,12 +77,16 @@ public:
 private:
     void MouseEntered(Event *ev);
     void MouseExited(Event *ev);
+    void LinkString(Event *ev);
+    int  FindLinkString(str val);
+    void LabelLayoutShader(Event *ev);
+    void LabelLayoutTileShader(Event *ev);
     // Added in 2.0
     //====
     void OneShotSound(Event *ev);
     void LoopingSound(Event *ev);
+    void EventSetOutlinedText(Event *ev);
     //====
-    void EventSetOutlinedText(Event *ev); // Added in MoH Arena
     void SetLinkCvarToShader(Event *ev);
     void FrameInitialized() override; // Added in 2.0
     void ProcessSounds();             // Added in 2.0
@@ -75,5 +94,6 @@ private:
 public:
     UILabel();
 
+    void SetLabel(str lab);
     void Draw(void) override;
 };

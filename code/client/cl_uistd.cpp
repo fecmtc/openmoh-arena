@@ -23,8 +23,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110EV_DEFAULT301  U
 #include "cl_ui.h"
 #include "../qcommon/localization.h"
 
-// Added in MoH Arena: the stock HUD's stat labels and bars (playerstat, itemstat, statbar...), which
-// upstream removed with the stock HUD; the stock HUD is back with ui_legacy 1
 Event EV_Layout_PlayerStat
 (
     "playerstat",
@@ -139,7 +137,6 @@ Event EV_Layout_Statbar_RotatorSize
     "width",
     "Sets the width of the needle for a needle statbar"
 );
-
 Event EV_Layout_RenderModel
 (
     "rendermodel",
@@ -207,29 +204,29 @@ Event EV_Layout_RenderModelStudio
     "Light the model with a studio's light of its own (else with the map's where the player is)"
 );
 CLASS_DECLARATION(UILabel, UIFakkLabel, NULL) {
-    {&EV_Layout_PlayerStat,              &UIFakkLabel::LayoutPlayerStat             },
-    {&EV_Layout_PlayerStatAlpha,         &UIFakkLabel::LayoutPlayerStatAlpha        },
-    {&EV_Layout_PlayerStatConfigstring,  &UIFakkLabel::LayoutPlayerStatConfigstring },
-    {&EV_Layout_MaxPlayerStat,           &UIFakkLabel::LayoutMaxPlayerStat          },
-    {&EV_Layout_ItemIndex,               &UIFakkLabel::LayoutItemIndex              },
-    {&EV_Layout_Statbar,                 &UIFakkLabel::LayoutStatbar                },
-    {&EV_Layout_StatbarTileShader,       &UIFakkLabel::LayoutStatbarTileShader      },
-    {&EV_Layout_StatbarShader,           &UIFakkLabel::LayoutStatbarShader          },
-    {&EV_Layout_StatbarTileShader_Flash, &UIFakkLabel::LayoutStatbarTileShader_Flash},
-    {&EV_Layout_StatbarShader_Marker,    &UIFakkLabel::LayoutStatbarShader_Marker   },
-    {&EV_Layout_StatbarShader_Flash,     &UIFakkLabel::LayoutStatbarShader_Flash    },
-    {&EV_Layout_Statbar_EndAngles,       &UIFakkLabel::LayoutStatbarEndAngles       },
-    {&EV_Layout_Statbar_NeedleWidth,     &UIFakkLabel::LayoutStatbarNeedleWidth     },
-    {&EV_Layout_Statbar_RotatorSize,     &UIFakkLabel::LayoutStatbarRotatorSize     },
-    {&EV_Layout_RenderModel,             &UIFakkLabel::LayoutRenderModel            },
-    {&EV_Layout_RenderModelOffset,       &UIFakkLabel::LayoutRenderModelOffset      },
-    {&EV_Layout_RenderModelRotateOffset, &UIFakkLabel::LayoutRenderModelRotateOffset},
-    {&EV_Layout_RenderModelAngles,       &UIFakkLabel::LayoutRenderModelAngles      },
-    {&EV_Layout_RenderModelScale,        &UIFakkLabel::LayoutRenderModelScale       },
-    {&EV_Layout_RenderModelAnim,         &UIFakkLabel::LayoutRenderModelAnim        },
-    {&EV_Layout_RenderModelAspect,       &UIFakkLabel::LayoutRenderModelAspect      },
-    {&EV_Layout_RenderModelStudio,       &UIFakkLabel::LayoutRenderModelStudio      },
-    {NULL,                               NULL                                       }
+    {&EV_Layout_PlayerStat,                &UIFakkLabel::LayoutPlayerStat             },
+    {&EV_Layout_PlayerStatAlpha,           &UIFakkLabel::LayoutPlayerStatAlpha        },
+    {&EV_Layout_PlayerStatConfigstring,    &UIFakkLabel::LayoutPlayerStatConfigstring },
+    {&EV_Layout_MaxPlayerStat,             &UIFakkLabel::LayoutMaxPlayerStat          },
+    {&EV_Layout_ItemIndex,                 &UIFakkLabel::LayoutItemIndex              },
+    {&EV_Layout_Statbar,                   &UIFakkLabel::LayoutStatbar                },
+    {&EV_Layout_StatbarTileShader,         &UIFakkLabel::LayoutStatbarTileShader      },
+    {&EV_Layout_StatbarShader,             &UIFakkLabel::LayoutStatbarShader          },
+    {&EV_Layout_StatbarTileShader_Flash,   &UIFakkLabel::LayoutStatbarTileShader_Flash},
+    {&EV_Layout_StatbarShader_Marker,      &UIFakkLabel::LayoutStatbarShader_Marker   },
+    {&EV_Layout_StatbarShader_Flash,       &UIFakkLabel::LayoutStatbarShader_Flash    },
+    {&EV_Layout_Statbar_EndAngles,         &UIFakkLabel::LayoutStatbarEndAngles       },
+    {&EV_Layout_Statbar_NeedleWidth,       &UIFakkLabel::LayoutStatbarNeedleWidth     },
+    {&EV_Layout_Statbar_RotatorSize,       &UIFakkLabel::LayoutStatbarRotatorSize     },
+    {&EV_Layout_RenderModel,               &UIFakkLabel::LayoutRenderModel            },
+    {&EV_Layout_RenderModelOffset,         &UIFakkLabel::LayoutRenderModelOffset      },
+    {&EV_Layout_RenderModelRotateOffset,   &UIFakkLabel::LayoutRenderModelRotateOffset},
+    {&EV_Layout_RenderModelAngles,         &UIFakkLabel::LayoutRenderModelAngles      },
+    {&EV_Layout_RenderModelScale,          &UIFakkLabel::LayoutRenderModelScale       },
+    {&EV_Layout_RenderModelAnim,           &UIFakkLabel::LayoutRenderModelAnim        },
+    {&EV_Layout_RenderModelAspect,         &UIFakkLabel::LayoutRenderModelAspect      },
+    {&EV_Layout_RenderModelStudio,         &UIFakkLabel::LayoutRenderModelStudio      },
+    {NULL,                                 NULL                                       }
 };
 
 UIFakkLabel::UIFakkLabel()
@@ -240,16 +237,13 @@ UIFakkLabel::UIFakkLabel()
     m_stat_configstring           = -1;
     m_maxstat                     = -1;
     m_itemindex                   = -1;
+    m_rendermodel                 = false;
+    m_modelaspect                 = false;
+    m_modelstudio                 = false;
     m_statbar_or                  = L_STATBAR_NONE;
     m_statbar_material            = NULL;
     m_statbar_material_flash      = NULL;
     m_statbar_material_marker     = NULL;
-    m_lastfrac                    = 0;
-    m_flashtime                   = 0;
-    m_statbar_tile                = false;
-    m_rendermodel = false;
-    m_modelaspect = false;
-    m_modelstudio = false;
 }
 
 void UIFakkLabel::LayoutPlayerStat(Event *ev)
@@ -345,7 +339,7 @@ void UIFakkLabel::LayoutStatbarShader(Event *ev)
 void UIFakkLabel::LayoutStatbarTileShader(Event *ev)
 {
     m_statbar_material = uWinMan.RegisterShader(ev->GetString(1));
-    m_statbar_tile = true; // WF_TILESHADER, upstream removed with the widget's own tiling
+    AddFlag(WF_TILESHADER);
 }
 
 void UIFakkLabel::LayoutStatbarShader_Flash(Event *ev)
@@ -383,9 +377,8 @@ void UIFakkLabel::LayoutStatbarRotatorSize(Event *ev)
 void UIFakkLabel::LayoutStatbarTileShader_Flash(Event *ev)
 {
     m_statbar_material_flash = uWinMan.RegisterShader(ev->GetString(1));
-    m_statbar_tile = true; // WF_TILESHADER, upstream removed with the widget's own tiling
+    AddFlag(WF_TILESHADER);
 }
-
 
 void UIFakkLabel::LayoutRenderModel(Event *ev)
 {
@@ -476,7 +469,7 @@ void UIFakkLabel::DrawStatbar(float frac)
     col[3] = alpha;
 
     if (m_statbar_material) {
-        if (m_statbar_tile) {
+        if (m_flags & WF_TILESHADER) {
             switch (m_statbar_or) {
             case L_STATBAR_HORIZONTAL:
                 {
@@ -776,7 +769,11 @@ void UIFakkLabel::DrawStatCircle(float frac)
     vTexCoords[0][0] = 0.5f;
     vTexCoords[0][1] = 0.5f;
 
-    // the ui_health_start and ui_health_end overrides went upstream (their cvars too, never set): the URC's angles
+    if (ui_health_start->value && ui_health_end->value) {
+        m_angles[0] = ui_health_start->value;
+        m_angles[1] = ui_health_end->value;
+    }
+
     fCurrAng = m_angles[0];
     fEndAng  = frac * (m_angles[1] - fCurrAng) + fCurrAng;
     if (m_angles[1] > fCurrAng) {
@@ -1151,17 +1148,18 @@ void UIFakkLabel::DrawStatCompass(float frac)
         fYawOffset     = 0;
         fYawSpeed      = 0;
         iLastTimeDelta = 0;
+        fNeedleOffset  = 0;
+        fNeedleSpeed   = 0;
     }
 
     fLastPitch       = vViewAngles[0];
     fLastYaw         = vViewAngles[1];
     iLastCompassTime = uid.time;
 
+    // Fixed: every turn counts, also under 0.1 degrees a frame, and a frame in the same millisecond no longer puts
+    // the needle straight on the view: it jumped at high frame rates
+    fNeedleOffset -= fLastYawDelta;
     if (iLastTimeDelta) {
-        if (fabs(fLastYawDelta) > 0.1) {
-            fNeedleOffset -= fLastYawDelta;
-        }
-
         iTimeCount = iLastTimeDelta;
         while (iTimeCount > 0) {
             iTimeDelta = iTimeCount;
@@ -1197,14 +1195,10 @@ void UIFakkLabel::DrawStatCompass(float frac)
                     }
                 }
             } else {
-                iTimeCount    = 0;
-                fNeedleOffset = 0.0;
-                fNeedleSpeed  = 0.0;
+                iTimeCount   = 0;
+                fNeedleSpeed = 0.0;
             }
         }
-    } else {
-        fNeedleOffset = 0.0;
-        fNeedleSpeed  = 0.0;
     }
 
     fSinVal = sin(anglemod(fNeedleOffset + fLastYaw) / (180 / M_PI));
@@ -1378,9 +1372,7 @@ void UIFakkLabel::StatCircleTexCoord(float fAng, vec3_t vTexCoord)
     }
 }
 
-
-// Added in MoH Arena: a stock HUD label (a player stat, an item's name or a stat bar)
-void UIFakkLabel::DrawHudStat(void)
+void UIFakkLabel::Draw(void)
 {
     if (m_stat_alpha != -1) {
         float frac;
@@ -1391,13 +1383,33 @@ void UIFakkLabel::DrawHudStat(void)
         m_alpha = frac;
     }
 
-    if (m_stat == -1 && m_itemindex == -1 && m_stat_configstring == -1 && m_statbar_or == L_STATBAR_NONE) {
+    if (m_stat == -1 && m_itemindex == -1 && m_stat_configstring == -1
+        && !m_rendermodel && m_statbar_or == L_STATBAR_NONE) {
         UILabel::Draw();
         return;
     }
 
     if (m_stat_configstring != -1) {
-        DrawHudText(Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(cl.snap.ps.stats[m_stat_configstring]))));
+        m_font->setColor(m_foreground_color);
+
+        if (m_bOutlinedText) {
+            m_font->PrintOutlinedJustified(
+                getClientFrame(),
+                m_iFontAlignmentHorizontal,
+                m_iFontAlignmentVertical,
+                Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(cl.snap.ps.stats[m_stat_configstring]))),
+                UBlack,
+                getVirtualScale()
+            );
+        } else {
+            m_font->PrintJustified(
+                getClientFrame(),
+                m_iFontAlignmentHorizontal,
+                m_iFontAlignmentVertical,
+                Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(cl.snap.ps.stats[m_stat_configstring]))),
+                getVirtualScale()
+            );
+        }
         return;
     }
 
@@ -1405,7 +1417,26 @@ void UIFakkLabel::DrawHudStat(void)
         int delta = cl.snap.ps.stats[m_stat];
 
         if (m_statbar_or == L_STATBAR_NONE) {
-            DrawHudText(va("%d", delta));
+            m_font->setColor(m_foreground_color);
+
+            if (m_bOutlinedText) {
+                m_font->PrintOutlinedJustified(
+                    getClientFrame(),
+                    m_iFontAlignmentHorizontal,
+                    m_iFontAlignmentVertical,
+                    va("%d", delta),
+                    UBlack,
+                    getVirtualScale()
+                );
+            } else {
+                m_font->PrintJustified(
+                    getClientFrame(),
+                    m_iFontAlignmentHorizontal,
+                    m_iFontAlignmentVertical,
+                    va("%d", delta),
+                    getVirtualScale()
+                );
+            }
             return;
         }
 
@@ -1468,54 +1499,56 @@ void UIFakkLabel::DrawHudStat(void)
             return;
         }
 
-        DrawHudText(Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[m_itemindex]))));
+        m_font->setColor(m_foreground_color);
+
+        if (m_bOutlinedText) {
+            m_font->PrintOutlinedJustified(
+                getClientFrame(),
+                m_iFontAlignmentHorizontal,
+                m_iFontAlignmentVertical,
+                Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[m_itemindex]))),
+                UBlack,
+                getVirtualScale()
+            );
+        } else {
+            m_font->PrintJustified(
+                getClientFrame(),
+                m_iFontAlignmentHorizontal,
+                m_iFontAlignmentVertical,
+                Sys_LV_CL_ConvertString(va("%s", CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[m_itemindex]))),
+                getVirtualScale()
+            );
+        }
+
         return;
     }
 
-    // a stat bar of the label's cvar
-    float frac = 0.0;
+    if (!m_rendermodel) {
+        float frac = 0.0;
 
-    if (m_cvarname.length()) {
-        frac = Cvar_VariableValue(m_cvarname) / (m_statbar_max - m_statbar_min);
+        if (m_statbar_or == L_STATBAR_NONE) {
+            return;
+        }
+
+        if (m_cvarname.length()) {
+            frac = Cvar_VariableValue(m_cvarname) / (m_statbar_max - m_statbar_min);
+        }
+
+        if (frac > 1.0) {
+            frac = 1.0;
+        }
+        if (frac < 0.0) {
+            frac = 0.0;
+        }
+
+        DrawStatbar(frac);
+        return;
     }
 
-    if (frac > 1.0) {
-        frac = 1.0;
-    }
-    if (frac < 0.0) {
-        frac = 0.0;
-    }
-
-    DrawStatbar(frac);
-}
-
-// Added in MoH Arena: a stock HUD label's text, outlined when the label asks (outlinedtext)
-void UIFakkLabel::DrawHudText(const char *text)
-{
-    m_font->setColor(m_foreground_color);
-
-    if (m_bOutlinedText) {
-        m_font->PrintOutlinedJustified(
-            getClientFrame(), m_iFontAlignmentHorizontal, m_iFontAlignmentVertical, text, UBlack, getVirtualScale()
-        );
-    } else {
-        m_font->PrintJustified(
-            getClientFrame(), m_iFontAlignmentHorizontal, m_iFontAlignmentVertical, text, getVirtualScale()
-        );
-    }
-}
-
-void UIFakkLabel::Draw(void)
-{
     qhandle_t handle;
     vec3_t    origin;
     vec4_t    color;
     str       sAnimName;
-
-    if (!m_rendermodel) {
-        DrawHudStat();
-        return;
-    }
 
     VectorSet4(color, 255, 255, 255, 255);
 

@@ -30,6 +30,13 @@ typedef struct {
 } static_media_t;
 
 //
+// cvars
+//
+extern cvar_t *ui_health_start;
+extern cvar_t *ui_health_end;
+extern cvar_t *ui_compass_scale; // original HUD: chat offset
+
+//
 // initialization
 //
 void CL_FillUIDef(void);
@@ -66,12 +73,21 @@ qboolean UI_BindActive(void);
 void     UI_ActivateView3D(void);
 void     UI_MenuEscape(const char *name);
 void     UI_CreateScoreboard(void);
-// Added in MoH Arena: the stock compass's frame on the screen while it shows (ui_legacy 1)
-qboolean UI_LegacyCompass(UIRect2D *frame);
 qboolean UI_MenuActive(void);
 qboolean UI_MenuUp(void);
 void     UI_FocusMenuIfExists(void);
 void     UI_DrawConnect(void);
+void     UI_CreateDialog(
+        const char *title,
+        char       *cvarname,
+        const char *command,
+        const char *cancelCommand,
+        int         width,
+        int         height,
+        const char *shader,
+        const char *okshader,
+        const char *cancelshader
+    );
 void UI_ToggleDMConsole(int iMode);
 void UI_ShowScoreboard_f(const char *pszMenuName);
 void UI_HideScoreboard_f(void);
@@ -136,6 +152,7 @@ void     UI_PrintConsole(const char *msg);
 // callbacks
 //
 void UI_Update(void);
+void UI_HideOriginalHUD(void); // original HUD: clear the stock menus on a style change
 void UI_ServerLoaded(void);
 void UI_ResolutionChange(void);
 void UI_KeyEvent(int key, unsigned int time);

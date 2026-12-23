@@ -22,7 +22,16 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "ui_local.h"
 
-// Added back in MoH Arena (upstream removed it in a895f420): the stock scoreboard's map picture (ui_legacy 1)
+Event EV_UILabel_LinkString
+(
+    "linkstring",
+    EV_DEFAULT,
+    "is",
+    "value string",
+    "Creates a link from the specified value to a string. "
+    "Use this if you want the label to display a string different from the value of the cvar"
+
+);
 Event EV_UILabel_LinkCvarToShader
 (
     "linkcvartoshader",
@@ -50,7 +59,6 @@ Event EV_UILabel_LoopingSound
     "Set the sound to play"
 
 );
-// Added in MoH Arena: back for the stock HUD (ui_legacy 1)
 Event EV_UILabel_OutlinedText
 (
     "outlinedtext",
@@ -64,9 +72,12 @@ Event EV_UILabel_OutlinedText
 CLASS_DECLARATION(UIWidget, UILabel, NULL) {
     {&W_MouseEntered,              &UILabel::MouseEntered         },
     {&W_MouseExited,               &UILabel::MouseExited          },
+    {&EV_UILabel_LinkString,       &UILabel::LinkString           },
     {&EV_UILabel_LinkCvarToShader, &UILabel::SetLinkCvarToShader  },
     {&EV_UILabel_OneShotSound,     &UILabel::OneShotSound         },
     {&EV_UILabel_LoopingSound,     &UILabel::LoopingSound         },
+    {&EV_Layout_Shader,            &UILabel::LabelLayoutShader    },
+    {&EV_Layout_TileShader,        &UILabel::LabelLayoutTileShader},
     {&EV_UILabel_OutlinedText,     &UILabel::EventSetOutlinedText },
     {NULL,                         NULL                           }
 };
@@ -92,6 +103,61 @@ void UILabel::MouseEntered(Event *ev)
 void UILabel::MouseExited(Event *ev)
 {
     SetHovermaterialActive(false);
+    SetPressedmaterialActive(false);
+}
+
+void UILabel::LinkString(Event *ev)
+{
+    linkstring *ls;
+    str         value;
+    str         string;
+
+    value  = ev->GetString(1);
+    string = ev->GetString(2);
+
+    ls = new linkstring(value, string);
+
+    m_linkstrings.AddObject(ls);
+}
+
+void UILabel::SetLabel(str lab)
+{
+    label = lab;
+}
+
+int UILabel::FindLinkString(str val)
+{
+    int i;
+
+    for (i = 1; i <= m_linkstrings.NumObjects(); i++) {
+        if (val == m_linkstrings.ObjectAt(i)->value) {
+            return i;
+        }
+    }
+
+    return 0;
+}
+
+void UILabel::LabelLayoutShader(Event *ev)
+{
+    m_sCurrentShaderName = ev->GetString(1);
+    setMaterial(uWinMan.RegisterShader(m_sCurrentShaderName));
+
+    m_flags &= ~WF_TILESHADER;
+}
+
+void UILabel::LabelLayoutTileShader(Event *ev)
+{
+    m_sCurrentShaderName = ev->GetString(1);
+    if (m_sCurrentShaderName.length() > 1) {
+        setMaterial(uWinMan.RegisterShader(m_sCurrentShaderName));
+    } else {
+        // Added in 2.0
+        //  Don't set the material if the shader name is considered empty
+        m_sCurrentShaderName = "";
+    }
+
+    m_flags |= WF_TILESHADER;
 }
 
 void UILabel::SetLinkCvarToShader(Event *ev)
@@ -140,8 +206,17 @@ void UILabel::LoopingSound(Event *ev)
     }
 }
 
+void UILabel::EventSetOutlinedText(Event *ev)
+{
+    if (ev->NumArgs() > 0) {
+        m_bOutlinedText = ev->GetInteger(1) ? true : false;
+    } else {
+        m_bOutlinedText = true;
+    }
+}
+
 // Added: the linked cvar's text: the cvar found once, its text made again
-// only when it changed
+// only when it changed (localized, a link string)
 const char *UILabel::LinkedText(void)
 {
     const char *string;
@@ -160,6 +235,13 @@ const char *UILabel::LinkedText(void)
 
         m_linkText  = string;
         m_linkCount = m_linkVar->modificationCount;
+    }
+    if (m_linkstrings.NumObjects()) {
+        const int ret = FindLinkString(m_linkVar->latchedString ? m_linkVar->latchedString : m_linkVar->string);
+
+        if (ret) {
+            return m_linkstrings.ObjectAt(ret)->string;
+        }
     }
     return m_linkText.c_str();
 }
@@ -270,16 +352,6 @@ void UILabel::Draw(void)
             );
         }
         m_font->setFit(1.0f);
-    }
-}
-
-// Added in MoH Arena: back for the stock HUD (ui_legacy 1)
-void UILabel::EventSetOutlinedText(Event *ev)
-{
-    if (ev->NumArgs() > 0) {
-        m_bOutlinedText = ev->GetInteger(1) ? true : false;
-    } else {
-        m_bOutlinedText = true;
     }
 }
 

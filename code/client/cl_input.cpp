@@ -104,7 +104,8 @@ qboolean	in_mlooking;
 void IN_MouseOn( void ) {
 	if( !in_guimouse )
 	{
-		for( int k = 0; k <= K_MWHEELUP; k++ )
+		// Fixed: the mouse buttons alone, as stock (MOHAA.exe 0x433b60): held keys keep the player moving
+		for( int k = K_MOUSE1; k <= K_MOUSE5; k++ )
 		{
 			if( keys[ k ].down )
 			{
@@ -1325,6 +1326,7 @@ void CL_EyeInfo(usereyes_t* info) {
 
 	if (cge) {
 		// copy the eye offset
+		//  Rounded as stock: the server reads each value as the middle of what it stands for (G_ClientEyeOffset)
 		cge->CG_EyeOffset(&vOfs);
 
 		for (i = 0; i < 3; i++) {
